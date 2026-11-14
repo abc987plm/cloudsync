@@ -240,7 +240,7 @@ func TestDoNoRetryOnPost(t *testing.T) {
 }
 
 // TestDoRetryPropfindOn503 PROPFIND 只读不落库，必须允许自动重试
-//（WebDAV 驱动的目录枚举在 503 瞬断时不得直接失败）。
+// （WebDAV 驱动的目录枚举在 503 瞬断时不得直接失败）。
 func TestDoRetryPropfindOn503(t *testing.T) {
 	var calls int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
