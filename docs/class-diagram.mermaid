@@ -1,0 +1,349 @@
+%% CloudSync Drive 领域模型与服务类关系（对应 internal/model + 各服务包）
+classDiagram
+    direction LR
+
+    class Capability {
+        +string DriveID
+        +string DriveVer
+        +bool SupportsMultipart
+        +int64 MinChunkSize
+        +int64 MaxChunkSize
+        +int64 ChunkSizeAlignment
+        +int32 MaxChunks
+        +int64 MaxFileSize
+        +int64 SingleShotMaxSize
+        +bool SupportsRange
+        +bool SupportsMove
+        +bool SupportsCopy
+        +bool SupportsHash
+        +string HashAlgo
+        +bool SupportsRapidUpload
+        +bool SupportsQuota
+        +bool SupportsTrash
+        +bool SupportsDelta
+        +int MaxConcurrentUpload
+        +int MaxConcurrentDownload
+        +RateLimitHints RateLimitHints
+        +bool CaseSensitive
+        +string IllegalNameChars
+        +Validate() error
+    }
+
+    class RateLimitHints {
+        +int QueriesPerSecond
+        +int Burst
+        +[]int RetryAfterCodes
+        +[]string BusinessCodes
+        +int64 DailyQuotaBytes
+    }
+
+    class Driver {
+        <<interface>>
+        +Meta() Meta
+        +Init(ctx, AccountConfig) error
+        +Close() error
+        +Capability() Capability
+        +Probe(ctx) (Capability, error)
+        +AuthFlow(ctx, AuthRequest) (AuthSession, error)
+        +Quota(ctx) (Quota, error)
+        +List(ctx, CloudPath, Page) (ListResult, error)
+        +Stat(ctx, CloudPath) (CloudEntry, error)
+        +Delta(ctx, DeltaCursor) (DeltaResult, error)
+        +Mkdir(ctx, CloudPath, string) (CloudEntry, error)
+        +Move(ctx, CloudPath, CloudPath) error
+        +Copy(ctx, CloudPath, CloudPath) error
+        +Delete(ctx, CloudPath, DeleteOptions) error
+        +Upload(ctx, UploadSession, io.ReaderAt) (CloudEntry, error)
+        +Download(ctx, CloudPath, io.Writer, DownloadOptions) error
+        +DownloadRange(ctx, CloudPath, int64, int64, []byte) (int, error)
+        +CreateUploadSession(ctx, CloudPath, int64, Plan) (UploadSessionData, error)
+        +ResumeUploadSession(ctx, UploadSessionData, CloudPath, int64) (bool, error)
+        +CompleteUpload(ctx, UploadSessionData) (CloudEntry, error)
+        +AbortUpload(ctx, UploadSessionData) error
+    }
+
+    class PutParter {
+        <<interface>>
+        +PutPart(ctx, UploadSessionData, int32, int64, []byte) (string, error)
+    }
+
+    class Registry {
+        +Register(d, meta)
+        +All() []Meta
+        +Get(id) (Driver, Meta, bool)
+        +New(ctx, AccountConfig) (Driver, error)
+        +CapabilityMatrix(ctx) []CapabilityRow
+    }
+
+    class Account {
+        +string ID
+        +string DriveID
+        +string Alias
+        +string Nickname
+        +AccountStatus Status
+        +string SecretRef
+        +int64 TokenExpiresAt
+        +Capability Caps
+        +Quota Quota
+        +bool Readonly
+    }
+
+    class Node {
+        +int64 ID
+        +string AccountID
+        +int64 ParentID
+        +string RelPath
+        +string Name
+        +string NameLower
+        +string LocalName
+        +bool IsDir
+        +int64 Size
+        +bool SizeKnown
+        +int64 MtimeCloud
+        +string CloudID
+        +string HashCloud
+        +int64 ChildCount
+    }
+
+    class SyncState {
+        <<enumeration>>
+        cloud_only
+        pending_download
+        downloading
+        synced
+        local_only
+        pending_upload
+        uploading
+        conflict
+        failed
+        ignored
+        pending_delete
+    }
+
+    class SyncRoot {
+        +string ID
+        +string AccountID
+        +string CloudRelPath
+        +string LocalPath
+        +int64 VolumeID
+        +int64 RootFRN
+        +Direction Direction
+        +ConflictPolicy ConflictPolicy
+        +DeletePolicy DeletePolicy
+        +PlaceholderEngine Engine
+        +int64 USNJournalID
+        +int64 USNCursor
+    }
+
+    class SyncEntry {
+        +string SyncRootID
+        +int64 NodeID
+        +SyncState State
+        +TransferSubState TransferState
+        +CacheState CacheState
+        +int64 CachedBytes
+        +BaseVersion Base
+        +string ConflictGroup
+        +string ErrorCode
+        +int32 RetryCount
+        +int64 NextRetryAt
+        +int64 HitCount
+        +int64 PinExpireAt
+    }
+
+    class BaseVersion {
+        +int64 MtimeLocal
+        +int64 MtimeCloud
+        +string Hash
+        +string CloudVersion
+    }
+
+    class TransferTask {
+        +string ID
+        +TaskKind Kind
+        +Priority Priority
+        +string AccountID
+        +string FileKey
+        +int64 Size
+        +ChunkPlan Plan
+        +[]byte ChunkBitmap
+        +UploadSessionData Session
+        +TaskState State
+        +int Attempt
+        +int64 NextRetryAt
+    }
+
+    class ChunkPlan {
+        +int64 ChunkSize
+        +int32 ChunkCount
+        +int64 LastSize
+        +PlanMode Mode
+    }
+
+    class CacheEntry {
+        +string KeyHash
+        +string AccountID
+        +string CloudID
+        +string Version
+        +int64 Size
+        +CacheState State
+        +string StorePath
+        +int64 BlockSize
+        +[]byte BlockBitmap
+        +int RefCount
+        +int OpenHandles
+        +int64 HitCount
+        +int64 PinExpireAt
+    }
+
+    class WriteTicket {
+        +uint64 ID
+        +uint64 VolumeID
+        +uint64 FRN
+        +TicketKind Kind
+        +int64 ExpectSize
+        +int64 ExpectMtime
+        +int64 FloorUSN
+        +int64 SealUSN
+        +int64 Deadline
+        +Close()
+    }
+
+    class SyncEngine {
+        +Start(syncRootID) error
+        +Stop(syncRootID) error
+        +StartReconcile(syncRootID, Mode) (JobID, error)
+        +pollCloud(syncRootID)
+        +apply(ChangeSet) error
+    }
+
+    class Intake {
+        -map pending
+        -RenamePairer pairer
+        -Suppressor suppressor
+        +Submit(RawEvent)
+        +Run(ctx)
+    }
+
+    class Suppressor {
+        +Begin(Ticket) WriteTicket
+        +ShouldDrop(NormEvent, size, mtime) bool
+    }
+
+    class Reconciler {
+        +Run(ctx, SyncRoot, Mode) (Report, error)
+        +fullStatReconcile(sr) error
+        +replayFrom(cursor, nextUSN) error
+    }
+
+    class TransportEngine {
+        +Submit(Task) (TaskID, error)
+        +Pause(id) error
+        +Resume(id) error
+        +Cancel(id) error
+        +Settings() TransferSettings
+        +ApplySettings(TransferSettings) error
+    }
+
+    class Scheduler {
+        -globalGate
+        -accountGates
+        +next() *Task
+        +acquire(t) error
+    }
+
+    class Breaker {
+        +string AccountID
+        +BreakerState State
+        +Check() error
+        +OnSuccess()
+        +OnFailure(ErrClass)
+    }
+
+    class CacheManager {
+        +Reserve(ctx, Key, int64, ReserveOpts) (Lease, error)
+        +Status() CacheStatus
+        +SetLimit(int64)
+        +Release(keys)
+    }
+
+    class Evictor {
+        +Run(ctx, target int64) (EvictReport, error)
+        +score(CacheEntry) float64
+    }
+
+    class FsProvider {
+        <<interface>>
+        +Kind() ProviderKind
+        +Lookup(ctx, rel) (Attr, error)
+        +ReadDir(ctx, rel, cursor, limit) (DirPage, error)
+        +EnsureRange(ctx, rel, off, len) error
+        +Materialize(ctx, rel) error
+        +Release(ctx, rel) error
+        +ApplyRemoteChange(ctx, RemoteChange) error
+    }
+
+    class CfapiProvider {
+        +RegisterSyncRoot()
+        +ConnectSyncRoot()
+        +onFetchData(cbInfo, cbParams)
+        +onFetchPlaceholders(cbInfo, cbParams)
+        +onNotifyDelete(cbInfo)
+        +onNotifyRename(cbInfo)
+    }
+
+    class WinFspProvider {
+        +Mount(letter, opts)
+        +Unmount()
+        +Getattr(path, stat)
+        +Readdir(path, fill)
+        +Read(path, buf, off)
+        +Write(path, buf, off)
+    }
+
+    class HydrateManager {
+        +Hydrate(ctx, nodeID, off, len) error
+        +Materialize(ctx, nodeID) error
+        +gate(processID) bool
+    }
+
+    class HttpApi {
+        +Serve()
+        +Router() chi.Router
+        +SseHub() Hub
+    }
+
+    %% 分片驱动额外实现 PutParter（能力断言：Capability.SupportsMultipart）
+    Registry o-- Driver
+    Registry o-- Capability
+    Capability *-- RateLimitHints
+    Account --> Capability
+    Account "1" --> "0..*" SyncRoot
+    Account "1" --> "0..*" Node
+    Node "1" --> "0..*" SyncEntry
+    SyncRoot "1" --> "0..*" SyncEntry
+    SyncEntry *-- BaseVersion
+    SyncEntry --> SyncState
+    CacheEntry --> CacheState
+    Node "0..1" --> "0..*" CacheEntry
+    TransferTask *-- ChunkPlan
+    TransferTask o-- CacheEntry
+    SyncEngine o-- Intake
+    SyncEngine o-- Reconciler
+    Intake o-- Suppressor
+    Suppressor ..> WriteTicket
+    SyncEngine --> TransportEngine
+    TransportEngine o-- Scheduler
+    TransportEngine o-- Breaker
+    TransportEngine --> Driver
+    TransportEngine --> CacheManager
+    CacheManager o-- Evictor
+    HydrateManager --> TransportEngine
+    HydrateManager --> CacheManager
+    FsProvider <|.. CfapiProvider
+    FsProvider <|.. WinFspProvider
+    CfapiProvider --> HydrateManager
+    WinFspProvider --> HydrateManager
+    HttpApi --> SyncEngine
+    HttpApi --> TransportEngine
+    HttpApi --> CacheManager

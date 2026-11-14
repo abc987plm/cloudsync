@@ -1,0 +1,211 @@
+// Package store 定义索引与元数据存储的唯一门面（SDD §7.1）。
+//
+// 分层约束：
+//   - store 只依赖 model；具体实现在 internal/store/sqlite（或未来的 memory）；
+//   - 上层（sync / transport / api）只通过本包的接口访问数据库，
+//     禁止出现 *sql.DB，从而保证"换实现只改一处"（§3.3 的可逆性论证）。
+//
+// 并发模型（P0 约束 §17.2）：所有写操作必须经单写者，读走独立连接池。
+package store
+
+import (
+	"context"
+	"errors"
+
+	"github.com/cloudsync/drive/internal/model"
+)
+
+// 存储层哨兵错误（调用方用 errors.Is 判别，避免字符串比对）。
+//
+// 为什么单独定义而不是直接用 model.ErrNotFound：
+// "没查到"与"查到了但已被软删"在同步语义上是两件事——
+// 前者要新建本地条目，后者说明云端/本地有一侧删过，必须走删除传播而不是重建。
+var (
+	// ErrNodeNotFound 表示该 (account_id, cloud_id) 在索引里不存在。
+	ErrNodeNotFound = errors.New("store: 节点不存在")
+	// ErrNodeTrashed 表示节点存在但已被软删（is_trashed=1）。
+	ErrNodeTrashed = errors.New("store: 节点已软删")
+	// ErrTransferNotFound 表示传输任务不存在。
+	ErrTransferNotFound = errors.New("store: 传输任务不存在")
+	// ErrConcurrentModified 表示乐观并发校验失败（updated_at 已被别人改过）。
+	ErrConcurrentModified = errors.New("store: 记录已被并发修改")
+)
+
+// NodePage 是一页目录枚举结果（游标分页，禁止 OFFSET）。
+type NodePage struct {
+	Items      []model.Node
+	NextCursor string
+	HasMore    bool
+}
+
+// ListQuery 是目录枚举的查询参数。
+//
+// ParentID 为 nil 表示账号根（对应 DDL 的 parent_id IS NULL）。
+type ListQuery struct {
+	AccountID string
+	ParentID  *int64
+	Cursor    string
+	Limit     int
+	// WithTotal 为 true 时额外返回精确总数（仅对 ≤2 万条目开放，FR-72）。
+	WithTotal bool
+}
+
+// NodeStore 是 nodes 表的读写接口。
+type NodeStore interface {
+	// Upsert 按 (account_id, rel_path_hash) 幂等写入，返回节点自增 ID。
+	Upsert(ctx context.Context, n *model.Node) (int64, error)
+	// UpsertBatch 在一个事务内批量写入（批量大小由实现按 500 切分）。
+	UpsertBatch(ctx context.Context, nodes []model.Node) error
+	// GetByID 按主键读取。
+	GetByID(ctx context.Context, id int64) (*model.Node, error)
+	// GetByPath 按 (account_id, rel_path) 读取。
+	GetByPath(ctx context.Context, accountID, relPath string) (*model.Node, error)
+	// List 游标分页枚举某个父目录下的子项。
+	List(ctx context.Context, q ListQuery) (*NodePage, error)
+	// CountChildren 返回某目录的直接子项数（用作 child_count 兜底）。
+	CountChildren(ctx context.Context, accountID string, parentID *int64) (int64, error)
+	// DeleteByID 删除单个节点（级联删除 sync_state）。
+	DeleteByID(ctx context.Context, id int64) error
+	// DeleteByAccount 清空某账号的全部节点（重建索引用）。
+	DeleteByAccount(ctx context.Context, accountID string) (int64, error)
+	// GetByCloudID 按 (account_id, cloud_id) 读取（走 idx_nodes_cloud_id）。
+	//
+	// 返回约定：
+	//   - 不存在        → (nil, ErrNodeNotFound)
+	//   - 存在但已软删  → (node, ErrNodeTrashed)，node 仍返回，便于上层读 size/hash 做墓碑比对
+	//   - 存在且有效    → (node, nil)
+	GetByCloudID(ctx context.Context, accountID, cloudID string) (*model.Node, error)
+	// SoftDelete 软删（is_trashed=1，updated_at=deletedAt）。
+	//
+	// 目录会连带整棵子树一起软删（按 rel_path 前缀，同账号内），
+	// 否则子项会变成"父级已删但自己还在"的孤儿，后续 List 会返回幽灵条目。
+	SoftDelete(ctx context.Context, id int64, deletedAt int64) error
+	// RestoreSoftDeleted 撤销软删（ConflictService 的"保留云端版本"会用到）。
+	RestoreSoftDeleted(ctx context.Context, id int64) error
+	// UpdateChildCount 写入目录的子项数与枚举时刻（child_count=-1 表示未完全加载）。
+	UpdateChildCount(ctx context.Context, id int64, childCount int64, loadedAt int64, etag string) error
+}
+
+// AccountStore 是 accounts 表的读写接口。凭证本体不在此（见 secrets.dat）。
+type AccountStore interface {
+	Create(ctx context.Context, a *model.Account) error
+	Get(ctx context.Context, id string) (*model.Account, error)
+	GetByAlias(ctx context.Context, alias string) (*model.Account, error)
+	List(ctx context.Context) ([]model.Account, error)
+	// UpdateStatus 只更新状态与说明（由 AccountService.applyAccountStatus 统一调用）。
+	UpdateStatus(ctx context.Context, id string, status model.AccountStatus, detail string) error
+	// UpdateCaps 写入探测后的能力快照与探测时刻。
+	UpdateCaps(ctx context.Context, id string, caps *model.Capability, probedAt int64) error
+	UpdateQuota(ctx context.Context, id string, q model.Quota) error
+	Delete(ctx context.Context, id string) error
+}
+
+// SyncRootStore 是 sync_roots 表的读写接口。
+type SyncRootStore interface {
+	Create(ctx context.Context, r *model.SyncRoot) error
+	Get(ctx context.Context, id string) (*model.SyncRoot, error)
+	List(ctx context.Context) ([]model.SyncRoot, error)
+	ListByAccount(ctx context.Context, accountID string) ([]model.SyncRoot, error)
+	UpdateState(ctx context.Context, id string, state model.SyncRootState, pausedBy model.PausedBy, code, detail string) error
+	UpdateUSNCursor(ctx context.Context, id string, journalID uint64, cursor int64, at int64) error
+	Delete(ctx context.Context, id string) error
+}
+
+// SettingStore 是 settings 表的 KV 接口（运行期设置，事务化热更新）。
+type SettingStore interface {
+	Get(ctx context.Context, key, scope string) (string, error)
+	Set(ctx context.Context, key, scope, value string) error
+	List(ctx context.Context, scope string) (map[string]string, error)
+	Delete(ctx context.Context, key, scope string) error
+}
+
+// AuditLogStore 是 audit_log 表的追加/查询接口。
+type AuditLogStore interface {
+	Append(ctx context.Context, e *model.AuditEntry) error
+	List(ctx context.Context, limit int) ([]model.AuditEntry, error)
+}
+
+// USNIndexStore 是 usn_frn_index 表的读写接口（ADR-02 的 FRN 上溯索引）。
+type USNIndexStore interface {
+	// Upsert 批量写入 FRN 条目（同一 (volume_id, frn) 覆盖写）。
+	Upsert(ctx context.Context, entries []model.USNFrnEntry) error
+	// LookupByFRN 按 (volume_id, frn) 读取单条。
+	LookupByFRN(ctx context.Context, volumeID, frn uint64) (*model.USNFrnEntry, error)
+	// LookupChildren 返回某目录 FRN 下的直接子项（建立整目录索引时用）。
+	LookupChildren(ctx context.Context, volumeID, parentFRN uint64) ([]model.USNFrnEntry, error)
+	// DeleteByVolume 清理整卷（卷卸载或换盘时必须调用，否则 FRN 会串卷）。
+	DeleteByVolume(ctx context.Context, volumeID uint64) (int64, error)
+	// Count 返回行数（自检与容量估算）。
+	Count(ctx context.Context) (int64, error)
+}
+
+// TransferQuery 是传输任务查询参数。
+type TransferQuery struct {
+	// AccountID 为空表示不过滤账号。
+	AccountID string
+	// States 为空表示不过滤状态。
+	States []model.TransferState
+	// Limit 为 0 用默认 100，上限 1000。
+	Limit int
+}
+
+// TransferTaskStore 是 transfer_tasks 表的读写接口（单线程引擎的持久化层）。
+type TransferTaskStore interface {
+	// Create 写入新任务（id 已存在则返回错误，便于发现重复入队）。
+	Create(ctx context.Context, t *model.TransferTask) error
+	// Get 读取单个任务。
+	Get(ctx context.Context, id string) (*model.TransferTask, error)
+	// List 按查询条件列举（按 priority DESC, created_at ASC，即队列顺序）。
+	List(ctx context.Context, q TransferQuery) ([]model.TransferTask, error)
+	// NextQueued 取下一个可执行任务（state=queued 且 next_retry_at 已到）。
+	//
+	// 单线程引擎只在"当前空闲"时调用一次，因此不需要 SKIP LOCKED 语义。
+	NextQueued(ctx context.Context, now int64) (*model.TransferTask, error)
+	// MarkRunning 把任务置为 running 并写 started_at（乐观并发：要求当前非 running）。
+	MarkRunning(ctx context.Context, id string, startedAt int64) error
+	// SaveProgress 写入已传字节数与分片位图（断点续传的关键落盘点）。
+	SaveProgress(ctx context.Context, id string, uploadedBytes int64, bitmap []byte, session string, attempt int, nextRetryAt *int64) error
+	// SetState 写入终态/中间态与错误信息。
+	SetState(ctx context.Context, id string, state model.TransferState, code, detail string, finishedAt int64) error
+	// ResetRunningToQueued 把遗留的 running 全部降级为 queued（进程重启恢复）。
+	//
+	// 返回受影响行数。为什么不继续跑 running：那个 goroutine 已经随进程消失，
+	// 数据库里的 running 是"幽灵状态"，不降级会让任务永远卡住。
+	ResetRunningToQueued(ctx context.Context) (int64, error)
+	// CountByState 返回各状态任务数（托盘/UI 的总量展示）。
+	CountByState(ctx context.Context) (map[model.TransferState]int64, error)
+	// Delete 删除任务（连带 transfer_chunks）。
+	Delete(ctx context.Context, id string) error
+}
+
+// TransferChunkStore 是 transfer_chunks 表的读写接口。
+type TransferChunkStore interface {
+	// PutChunks 批量写入分片明细（按 (task_id, part_no) 覆盖写）。
+	PutChunks(ctx context.Context, chunks []model.Chunk) error
+	// ListChunks 按 part_no 升序返回任务的全部分片。
+	ListChunks(ctx context.Context, taskID string) ([]model.Chunk, error)
+	// UpdateChunk 更新单个分片状态（done 时写 etag）。
+	UpdateChunk(ctx context.Context, taskID string, partNo int32, state, etag string, attempts int, now int64) error
+	// CountByState 返回某任务各状态的分片数。
+	CountByState(ctx context.Context, taskID string) (map[string]int64, error)
+}
+
+// Store 是索引存储的聚合根：一个实例对应一个 index.db。
+type Store interface {
+	// UpsertDrive 写入/更新驱动注册镜像（drives 表；账号行的外键目标）。
+	UpsertDrive(ctx context.Context, driveID, name, implVersion string, caps model.Capability) error
+	Nodes() NodeStore
+	Accounts() AccountStore
+	SyncRoots() SyncRootStore
+	Settings() SettingStore
+	AuditLog() AuditLogStore
+	USNIndex() USNIndexStore
+	Transfers() TransferTaskStore
+	Chunks() TransferChunkStore
+	// SchemaVersion 返回当前库的 PRAGMA user_version。
+	SchemaVersion(ctx context.Context) (int, error)
+	// Ping 检查读写连通性（健康检查用）。
+	Ping(ctx context.Context) error
+	// Close 关闭写队列与连接池（幂等）。
+	Close() error
+}

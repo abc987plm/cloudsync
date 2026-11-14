@@ -1,0 +1,67 @@
+// params.go：handler 的公共参数解析与响应辅助（T-09）。
+//
+// 规则：参数错误一律 400 + PARAM_*；解析层绝不 panic（有 recover 兜底但别依赖它）。
+
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/cloudsync/drive/internal/model"
+)
+
+// maxBodyBytes 是 JSON 请求体的上限（账号配置等都是小对象；上传走 raw 流不经这里）。
+const maxBodyBytes = 1 << 20 // 1MB
+
+// decodeJSON 解析请求体到 v（空体 → 400；超限 → 413）。
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return model.E(model.CodeParamInvalid, "请求体为空")
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err := dec.Decode(v); err != nil {
+		return model.Wrap(model.CodeParamInvalid, err, "请求体不是合法 JSON")
+	}
+	return nil
+}
+
+// pathParam 取 URL 路径参数（Go 1.22 风格 {id}）。
+func pathParam(r *http.Request, name string) string { return r.PathValue(name) }
+
+// queryParam 取查询参数（去空白）。
+func queryParam(r *http.Request, name string) string {
+	return strings.TrimSpace(r.URL.Query().Get(name))
+}
+
+// queryInt 取整型查询参数（缺省/非法 → def）。
+func queryInt(r *http.Request, name string, def, max int) int {
+	raw := queryParam(r, name)
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return def
+	}
+	if n > max {
+		return max
+	}
+	return n
+}
+
+// requirePath 校验必填的 path 查询参数。
+func requirePath(r *http.Request) (string, error) {
+	p := queryParam(r, "path")
+	if p == "" {
+		return "", model.E(model.CodeParamInvalid, "缺少 path 参数")
+	}
+	return p, nil
+}
+
+// writeMsg 写一条纯文本消息的响应（诊断/测试端点用）。
+func writeMsg(w http.ResponseWriter, r *http.Request, msg string) {
+	WriteOK(w, r, map[string]string{"message": msg})
+}

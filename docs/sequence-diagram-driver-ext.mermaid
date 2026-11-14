@@ -1,0 +1,74 @@
+%% CloudSync Drive v1.1 增量时序图 A：天翼云盘扫码接入
+%% 对应《增量设计-驱动扩展.md》§7.3
+%% 覆盖：sidecar 首次拉起、189pc 优先 / 189 降级、双空间枚举、能力探测、凭证不落盘
+
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant UI as Web UI（账号页）
+    participant API as 主进程 HTTP API
+    participant REG as Registry v2
+    participant HM as driverhost.Supervisor
+    participant HC as hostclient.DriverAdapter
+    participant HOST as csd-driverhost（AGPL）
+    participant SEL as driver189/selector
+    participant SP as driver189/space
+    participant TY as 天翼云盘服务端
+
+    U->>UI: 点击「天翼云盘」
+    UI->>API: GET /drivers/189
+    API->>REG: Get("189")
+    REG-->>API: tier=optional, available=true, accessMode=qr_oauth, riskLevel=high, provenance=AGPL-3.0
+    API-->>UI: 驱动详情（含「受限接入」角标文案）
+
+    U->>UI: 选择「扫码登录」（默认展开）
+    UI->>API: POST /auth/sessions {driveId:"189", alias:"天翼"}
+    API->>HM: EnsureHost("alist-host")
+    alt 宿主未安装
+        HM-->>API: ErrHostNotInstalled
+        API-->>UI: 提示安装驱动包（约 12MB）→ POST /drivers/189/install
+    else 宿主已就绪
+        HM->>HOST: Hello(contractVersion:"v1")
+        HOST-->>HM: ok（协商通过）
+        API->>HC: AuthFlow(kind=QRCode)
+        HC->>HOST: AuthFlow（gRPC over npipe）
+        HOST->>SEL: 优先尝试 189pc 扫码通道
+        SEL->>TY: 请求 189pc 登录二维码（含客户端标识）
+        TY-->>SEL: qrKey + qrImage
+        SEL-->>HOST: AuthSession{sessionId, qrPng, expiresAt:+120s}
+        HOST-->>HC: AuthSession
+        HC-->>API: sessionId, qrPngBase64, expiresAt
+        API-->>UI: 展示二维码 + 120s 倒计时
+
+        loop 每 1.5s 轮询，最多 120s
+            UI->>API: GET /auth/sessions/{sid}
+            API->>HC: AuthFlowStatus
+            HC->>HOST: AuthFlowStatus
+            HOST->>SEL: 轮询
+            SEL->>TY: poll status
+            TY-->>SEL: pending / scanned / authorized / denied / expired
+            SEL-->>HOST: status
+            HOST-->>HC: status
+            HC-->>API: status
+            API-->>UI: status
+        end
+
+        TY-->>SEL: authorized（返回会话凭证）
+        Note over SEL: 189pc 握手失败 → 自动降级 189<br/>写 protocol_events(reason=handshake_fail)
+        SEL-->>HOST: credential（仅内存，不落盘、不进日志）
+        HOST->>SP: Spaces()
+        SP->>TY: 空间列表 + 家庭组信息
+        TY-->>SP: [{personal, rootId}, {family:张家, rootId, role:member}]
+        SP-->>HOST: []SpaceInfo（pathSegment 不含组名）
+        HOST->>SEL: Probe(spaceID="personal") / Probe(spaceID="family")
+        SEL->>TY: 轻量能力探测（≤3 请求 / ≤8s 预算）
+        TY-->>SEL: 分片 / 秒传 / Range / 单文件上限 / 并发上限
+        SEL-->>HOST: Capability × 2（含降级原因码）
+
+        API->>HC: InitAccount(credential_blob, spaces)
+        HC->>HOST: InitAccount
+        HOST-->>HC: ok（凭证仅驻内存，退出即丢）
+        API->>API: 写 accounts(cred_kind=session_cookie, protocol=189pc)<br/>写 account_spaces(personal, family)<br/>写 auth_probes(trigger=after_reauth)<br/>凭证 DPAPI 加密落盘（主进程唯一入口）
+        API-->>UI: accountId, spaces=[个人云,家庭云], protocol=189pc, caps
+        U->>UI: 账号卡：昵称 / 协议徽标 189pc / 家庭云徽标 / 非会员限速徽标
+    end

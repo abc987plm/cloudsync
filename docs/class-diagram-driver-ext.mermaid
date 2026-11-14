@@ -1,0 +1,301 @@
+%% CloudSync Drive v1.1 增量类图（对应《增量设计-驱动扩展.md》§4/§6/§7/§8）
+%% 关注：驱动宿主边界、Capability 扩展、多空间模型、凭证模型、分级注册
+
+classDiagram
+    direction LR
+
+    %% ---------------- 驱动契约（v2） ----------------
+    class Driver {
+        <<interface>>
+        +Meta() Meta
+        +Init(ctx, cfg AccountConfig) error
+        +Close() error
+        +Capability() Capability
+        +Probe(ctx, spaceID string) Capability
+        +Spaces(ctx) []SpaceInfo
+        +AuthFlow(ctx, req AuthRequest) AuthSession
+        +Quota(ctx, spaceID string) Quota
+        +AuthProbe(ctx) AuthProbeResult
+        +List(ctx, dir CloudPath, page Page) ListResult
+        +Stat(ctx, p CloudPath) CloudEntry
+        +Delta(ctx, cursor DeltaCursor, budget DeltaBudget) DeltaResult
+        +Mkdir(ctx, dir CloudPath, name string) CloudEntry
+        +Move(ctx, from CloudPath, to CloudPath) error
+        +Copy(ctx, from CloudPath, to CloudPath) error
+        +Delete(ctx, p CloudPath, opts DeleteOptions) error
+        +Upload(ctx, sess UploadSession, r io.ReaderAt) CloudEntry
+        +Download(ctx, p CloudPath, w io.Writer, opts DownloadOptions) error
+        +DownloadRange(ctx, p CloudPath, offset int64, length int64, dst []byte) int
+        +CreateUploadSession(ctx, p CloudPath, size int64, plan Plan) UploadSessionData
+        +ResumeUploadSession(ctx, d UploadSessionData, p CloudPath, size int64) bool
+        +CompleteUpload(ctx, d UploadSessionData) CloudEntry
+        +AbortUpload(ctx, d UploadSessionData) error
+    }
+
+    class PutParter {
+        <<interface>>
+        +PutPart(ctx, d UploadSessionData, partNo int32, offset int64, data []byte) string
+    }
+    class RapidUploader {
+        <<interface>>
+        +TryRapidUpload(ctx, p CloudPath, size int64, hashes HashSet) bool
+    }
+    class ProtocolSwitcher {
+        <<interface>>
+        +CurrentProtocol() ProtocolID
+        +TryUpgradeProtocol(ctx) bool
+        +LockProtocol(lock bool)
+    }
+
+    Driver <|.. PutParter : 可选 trait
+    Driver <|.. RapidUploader : 可选 trait
+    Driver <|.. ProtocolSwitcher : 同账号多协议（189/189pc）
+
+    %% ---------------- 元信息与来源 ----------------
+    class Meta {
+        +string ID
+        +string Name
+        +string Version
+        +AuthKind[] AuthKinds
+        +string IconSVG
+        +Tier Tier
+        +Category Category
+        +string[] SearchKeys
+        +RiskLevel RiskLevel
+        +Provenance Provenance
+    }
+    class Provenance {
+        +Origin Origin
+        +License License
+        +string UpstreamURL
+        +string UpstreamCommit
+        +bool Derived
+        +string CleanRoomDoc
+        +HostKind Host
+        +string SourceOffer
+    }
+    class Tier {
+        <<enumeration>>
+        TierCore
+        TierOptional
+        TierExperimental
+    }
+    Meta --> Provenance
+    Meta --> Tier
+
+    %% ---------------- 能力声明（v1.1 加 9 字段） ----------------
+    class Capability {
+        +string DriveID
+        +string DriveVer
+        +bool SupportsMultipart
+        +bool SupportsRange
+        +bool SupportsDelta
+        +bool SupportsRapidUpload
+        +int MaxConcurrentUpload
+        +int MaxConcurrentDownload
+        +RateLimitHints RateLimitHints
+        %% v1.1 新增 9 字段 / 6 组语义
+        +SpaceSpec[] Spaces
+        +bool SupportsMultiSpace
+        +bool SpeedTieredByMembership
+        +int64 ExpectedSpeedBps
+        +bool MembershipProbeable
+        +ContractLevel ProtocolContract
+        +AccessKind AccessMode
+        +RiskLevel RiskLevel
+        +CapScope CapabilityScope
+        +Validate() error
+        +validateV11() error
+    }
+    class SpaceSpec {
+        +string ID
+        +SpaceKind Kind
+        +string DisplayName
+        +string PathSegment
+        +bool Readonly
+        +bool QuotaScoped
+        +bool RateScoped
+        +bool Hidden
+        +bool Optional
+    }
+    class SpaceInfo {
+        +SpaceState State
+        +string StateDetail
+        +Quota Quota
+    }
+    class RateLimitHints {
+        +int QueriesPerSecond
+        +int Burst
+        +int[] RetryAfterCodes
+        +string[] BusinessCodes
+    }
+    Capability *-- SpaceSpec
+    Capability *-- RateLimitHints
+    SpaceInfo --|> SpaceSpec
+
+    %% ---------------- 路径与多空间 ----------------
+    class CloudPath {
+        +string DriveID
+        +string AccountID
+        +string[] Segments
+        +SpaceSegment() string
+        +SpaceID(spaces AccountSpaces) string
+        +InSpace(n int) CloudPath
+        +RootInSpace() CloudPath
+        +IsSpaceRoot() bool
+        +CloudString() string
+        +String() string
+    }
+    class AccountSpace {
+        +string AccountID
+        +string SpaceID
+        +string Kind
+        +string DisplayName
+        +string PathSegment
+        +string ParentCloudID
+        +bool Readonly
+        +bool Hidden
+        +Quota Quota
+        +Capability Caps
+        +SpaceState State
+    }
+    AccountSpace ..> CloudPath : 第 3 段来源
+    CloudPath ..> SpaceSpec : Segments[0] 语义
+
+    %% ---------------- 凭证模型（v1.1） ----------------
+    class Credential {
+        <<abstraction>>
+        +CredentialKind Kind
+    }
+    class RefreshTokenCred {
+        +string AccessToken
+        +string RefreshToken
+        +int64 ExpiresAt
+        +RefreshIfNeeded(ctx) error
+    }
+    class StaticSecretCred {
+        +string Username
+        +string Password
+        +string APIKey
+    }
+    class SessionCookieCred {
+        +string CookieBlob
+        +AuthProbePolicy Policy
+        +AuthProbe(ctx) AuthProbeResult
+        +MarkReauthRequired()
+    }
+    class AuthProbePolicy {
+        +Duration Interval
+        +Duration MaxInterval
+        +string Action
+        +Duration Timeout
+        +int FailStreakStop
+        +Duration CaptchaWindow
+        +int CaptchaLimit
+    }
+    class AuthProbeResult {
+        +ProbeVerdict Verdict
+        +string ErrorCode
+        +int HTTPStatus
+        +string BizCode
+        +int LatencyMs
+        +Duration RetryAfter
+        +string Suggest
+    }
+    Credential <|-- RefreshTokenCred
+    Credential <|-- StaticSecretCred
+    Credential <|-- SessionCookieCred
+    SessionCookieCred *-- AuthProbePolicy
+    SessionCookieCred ..> AuthProbeResult
+
+    class AuthProbeLoop {
+        +Tick(ctx) error
+        +SingleflightKey() string
+        +AdaptInterval(result AuthProbeResult)
+    }
+    class TokenSource {
+        +RoundTrip(req) Response
+        +RefreshSerialized(accountID string) error
+    }
+    AuthProbeLoop ..> SessionCookieCred
+    AuthProbeLoop ..> TokenSource : 共用同一把每账号 singleflight 锁
+    TokenSource ..> RefreshTokenCred
+
+    %% ---------------- 注册与宿主 ----------------
+    class Registry {
+        +All() DriverDescriptor[]
+        +Available() DriverDescriptor[]
+        +Get(id string) DriverDescriptor
+        +New(ctx, acc AccountConfig) Driver
+        +CapabilityMatrix(ctx, sel MatrixSelector) CapabilityRow[]
+    }
+    class DriverDescriptor {
+        +Meta Meta
+        +Tier Tier
+        +bool Available
+        +string Unavailable
+        +Capability DefaultCaps
+        +Provenance Provenance
+    }
+    class CapabilityRow {
+        +string DriveID
+        +string AccountID
+        +string SpaceID
+        +Capability Caps
+        +bool CapsStale
+        +UnsupportedItem[] Unsupported
+    }
+    class HostManager {
+        +EnsureHost(kind HostKind) HostRef
+        +Prewarm(kind HostKind)
+        +Restart(hostID string) error
+        +OnCrash(hostID string)
+    }
+    class DriverHostClient {
+        +Hello(ctx) HandshakeReply
+        +InitAccount(ctx, blob []byte) error
+        +PutPartStream(ctx, r io.Reader) error
+        +Health(ctx) HealthReply
+    }
+    class DriverAdapter {
+        +implementsDriver() bool
+        +forward(call) Reply
+    }
+
+    Registry --> DriverDescriptor
+    Registry ..> HostManager : TierOptional 走宿主
+    HostManager --> DriverHostClient
+    DriverHostClient ..> DriverAdapter : 同一套契约单测
+    DriverAdapter ..|> Driver : 对上层完全透明
+    Registry ..> CapabilityRow
+
+    %% ---------------- 天翼双协议（sidecar 内） ----------------
+    class ProtocolSelector {
+        +string State
+        +Current() ProtocolID
+        +TryUpgrade(ctx) bool
+        +Degrade(reason string)
+        +Lock(lock bool)
+    }
+    class SpaceResolver {
+        +Enumerate(ctx) []SpaceInfo
+        +RootCloudID(spaceID string) string
+        +FamilyRole() string
+    }
+    class CapabilitySpec189 {
+        +PC() Capability
+        +Web() Capability
+        +Degrade(from Capability) Capability
+    }
+    class ErrMap189 {
+        +Classify(httpStatus int, bizCode string, body []byte) Error
+    }
+    class Probe189 {
+        +Action() string
+        +Budget() AuthProbePolicy
+    }
+    ProtocolSelector --> SpaceResolver
+    ProtocolSelector --> CapabilitySpec189
+    ProtocolSelector --> ErrMap189
+    ProtocolSelector --> Probe189
+    DriverAdapter ..> ProtocolSelector : host=alist-host 时

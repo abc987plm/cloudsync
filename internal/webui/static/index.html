@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CloudSync Drive</title>
+<style>
+:root{--bg:#111418;--panel:#1a1f26;--line:#2a323c;--fg:#e6ebf0;--muted:#8a97a5;--acc:#4f9cf9;--ok:#3fb96f;--warn:#e0a83c;--err:#e05a5a}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--fg);font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif;height:100vh;display:flex;flex-direction:column}
+header{background:var(--panel);border-bottom:1px solid var(--line);padding:10px 20px;display:flex;align-items:center;gap:16px}
+header h1{font-size:16px;font-weight:600}
+header .tabs{display:flex;gap:4px}
+header .tabs button{background:none;border:1px solid transparent;color:var(--muted);padding:6px 14px;border-radius:6px;cursor:pointer}
+header .tabs button.on{color:var(--fg);background:var(--bg);border-color:var(--line)}
+header .sys{margin-left:auto;color:var(--muted);font-size:12px}
+main{flex:1;overflow:auto;padding:20px;max-width:1100px;width:100%;margin:0 auto}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.panel h2{font-size:14px;margin-bottom:12px;color:var(--muted);font-weight:600}
+button{background:var(--acc);border:none;color:#fff;padding:8px 14px;border-radius:6px;cursor:pointer;font-size:13px}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--fg)}
+button.danger{background:transparent;border:1px solid var(--err);color:var(--err)}
+button:disabled{opacity:.45;cursor:not-allowed}
+input,select{background:var(--bg);border:1px solid var(--line);color:var(--fg);padding:8px 10px;border-radius:6px;font-size:13px;width:100%}
+label{display:block;font-size:12px;color:var(--muted);margin:10px 0 4px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{text-align:left;color:var(--muted);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:6px 8px;border-bottom:1px solid rgba(42,50,60,.5)}
+tr:hover td{background:rgba(79,156,249,.06)}
+.badge{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px}
+.b-ok{background:rgba(63,185,111,.15);color:var(--ok)}
+.b-err{background:rgba(224,90,90,.15);color:var(--err)}
+.b-run{background:rgba(79,156,249,.15);color:var(--acc)}
+.b-warn{background:rgba(224,168,60,.15);color:var(--warn)}
+.b-off{background:rgba(138,151,165,.15);color:var(--muted)}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.crumb{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin-bottom:12px;font-size:13px}
+.crumb a{color:var(--acc);cursor:pointer;text-decoration:none}
+.crumb .sep{color:var(--muted)}
+.muted{color:var(--muted);font-size:12px}
+dialog{background:var(--panel);border:1px solid var(--line);border-radius:10px;color:var(--fg);padding:24px;min-width:420px}
+dialog::backdrop{background:rgba(0,0,0,.6)}
+.err-tip{color:var(--err);font-size:12px;min-height:18px;margin-top:8px}
+.progress{height:6px;background:var(--bg);border-radius:3px;overflow:hidden;width:180px}
+.progress i{display:block;height:100%;background:var(--acc)}
+.actions{margin-left:auto;display:flex;gap:6px}
+.filename{cursor:pointer;color:var(--acc)}
+.filename:hover{text-decoration:underline}
+.bar{position:fixed;bottom:0;left:0;right:0;background:var(--panel);border-top:1px solid var(--line);padding:8px 20px;display:none}
+.bar .inner{max-width:1100px;margin:0 auto;display:flex;gap:20px;align-items:center;font-size:12px;color:var(--muted)}
+.empty{color:var(--muted);text-align:center;padding:30px 0}
+</style>
+</head>
+<body>
+<header>
+  <h1>☁ CloudSync Drive</h1>
+  <div class="tabs">
+    <button id="tab-files" class="on" onclick="showTab('files')">文件</button>
+    <button id="tab-accounts" onclick="showTab('accounts')">账号</button>
+    <button id="tab-transfers" onclick="showTab('transfers')">传输</button>
+  </div>
+  <div class="sys" id="sysinfo">连接中…</div>
+</header>
+<main id="main"></main>
+<div class="bar" id="bar"><div class="inner" id="bar-inner"></div></div>
+
+<dialog id="dlg-account">
+  <form id="form-account" style="display:flex;flex-direction:column">
+    <h2 style="margin-bottom:12px">添加云盘账号</h2>
+    <label>驱动</label><select id="acc-drive" required></select>
+    <label>别名（用于路径，字母数字与 - _）</label><input id="acc-alias" placeholder="my-nas" required>
+    <label>服务地址</label><input id="acc-url" placeholder="http://192.168.1.10:5005/dav" required>
+    <label>根目录（可空）</label><input id="acc-root" placeholder="/">
+    <label>用户名</label><input id="acc-user" autocomplete="off">
+    <label>密码</label><input id="acc-pass" type="password" autocomplete="new-password">
+    <div class="err-tip" id="acc-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button type="button" class="ghost" onclick="closeDlg('dlg-account')">取消</button>
+      <button type="submit">测试并添加</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+const API = "/api/v1";
+const $ = s => document.querySelector(s);
+let curPath = "", state = { accounts: [], transfers: [] };
+
+async function api(method, path, body, raw) {
+  const opt = { method, headers: { "X-CSD-Request": "1" } };
+  if (body !== undefined && !raw) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  if (raw) opt.body = body;
+  const res = await fetch(API + path, opt);
+  if (res.status === 204) return null;
+  const ct = res.headers.get("content-type") || "";
+  if (!ct.includes("application/json")) return { ok: res.ok, status: res.status, blob: await res.blob() };
+  const env = await res.json();
+  if (!res.ok) throw new Error(env.message || env.code || ("HTTP " + res.status));
+  return env.data;
+}
+
+function fmtSize(n) {
+  if (n < 0) return "-";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n/1024).toFixed(1) + " KB";
+  if (n < 1073741824) return (n/1048576).toFixed(1) + " MB";
+  return (n/1073741824).toFixed(2) + " GB";
+}
+function fmtTime(ms) { return ms ? new Date(ms).toLocaleString("zh-CN", {hour12:false}) : "-"; }
+function esc(s) { const d = document.createElement("i"); d.textContent = s == null ? "" : String(s); return d.innerHTML; }
+
+/* ---------- 系统信息 ---------- */
+async function loadSys() {
+  try {
+    const info = await api("GET", "/system/info");
+    $("#sysinfo").textContent = `v${info.version.version} · 127.0.0.1:${info.port} · ${info.winfsp && info.winfsp.installed ? "WinFsp 已装" : "WinFsp 未装（挂载不可用）"}`;
+  } catch (e) { $("#sysinfo").textContent = "连接失败：" + e.message; }
+}
+
+/* ---------- 账号 ---------- */
+async function loadAccounts() {
+  const accs = await api("GET", "/accounts");
+  state.accounts = accs || [];
+  renderAccounts();
+}
+function renderAccounts() {
+  const rows = state.accounts.map(a => `
+    <tr>
+      <td>${esc(a.alias)}</td><td>${esc(a.driveId)}</td>
+      <td><span class="badge ${a.status==="normal"?"b-ok":"b-warn"}">${esc(a.status)}</span></td>
+      <td>${a.quotaTotal > 0 ? fmtSize(a.quotaUsed) + " / " + fmtSize(a.quotaTotal) : "-"}</td>
+      <td class="muted">${a.quotaFetchedAt ? fmtTime(a.quotaFetchedAt) : "未探测"}</td>
+      <td><div class="actions">
+        <button class="ghost" onclick="testAccount('${a.id}')">测试</button>
+        <button class="danger" onclick="delAccount('${a.id}')">删除</button>
+      </div></td>
+    </tr>`).join("");
+  $("#main").innerHTML = `
+    <div class="panel"><h2>云盘账号</h2>
+      <div class="row" style="margin-bottom:12px">
+        <button onclick="openAccountDlg()">＋ 添加账号</button>
+        <span class="muted">M1 支持 WebDAV；其他驱动在后续里程碑交付</span>
+      </div>
+      ${state.accounts.length ? `<table><tr><th>别名</th><th>驱动</th><th>状态</th><th>容量</th><th>探测时间</th><th></th></tr>${rows}</table>` : `<div class="empty">还没有账号，点「添加账号」开始</div>`}
+    </div>`;
+}
+async function openAccountDlg() {
+  const drivers = await api("GET", "/drivers");
+  const sel = $("#acc-drive");
+  sel.innerHTML = (drivers || []).map(d => `<option value="${esc(d.id)}" ${d.id==="webdav"?"selected":""}>${esc(d.name)}（${esc(d.id)}）</option>`).join("");
+  $("#acc-err").textContent = "";
+  $("#dlg-account").showModal();
+}
+function closeDlg(id) { document.getElementById(id).close(); }
+$("#form-account").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  $("#acc-err").textContent = "";
+  const req = {
+    driveId: $("#acc-drive").value, alias: $("#acc-alias").value.trim(),
+    settings: { url: $("#acc-url").value.trim(), root: $("#acc-root").value.trim(), authMode: "basic" },
+    credentials: { user: $("#acc-user").value, pass: $("#acc-pass").value },
+  };
+  try {
+    await api("POST", "/accounts", req);
+    closeDlg("dlg-account");
+    await loadAccounts();
+  } catch (e) { $("#acc-err").textContent = "添加失败：" + e.message; }
+});
+async function testAccount(id) {
+  try { await api("POST", "/accounts/" + id + "/test"); await loadAccounts(); }
+  catch (e) { alert("测试失败：" + e.message); await loadAccounts(); }
+}
+async function delAccount(id) {
+  if (!confirm("删除账号会一并删除其配置与凭证（云端文件不受影响）。确定？")) return;
+  try { await api("DELETE", "/accounts/" + id); await loadAccounts(); } catch (e) { alert(e.message); }
+}
+
+/* ---------- 文件 ---------- */
+async function loadFiles(path) {
+  curPath = path;
+  try {
+    const res = await api("GET", "/files?path=" + encodeURIComponent(path) + "&limit=200");
+    renderFiles(res);
+  } catch (e) {
+    $("#main").innerHTML = `<div class="panel"><h2>浏览失败</h2><div class="err-tip">${esc(e.message)}</div>
+      <div class="row" style="margin-top:12px"><button class="ghost" onclick="showTab('accounts')">去账号页</button></div></div>`;
+  }
+}
+function crumbs(path) {
+  const parts = path.split("/").filter(Boolean);
+  let html = `<a onclick="loadFiles('/')">全部云盘</a>`;
+  let acc = "";
+  parts.forEach((p, i) => {
+    if (i === 0) acc = p;
+    const sub = "/" + parts.slice(0, i + 1).join("/");
+    html += `<span class="sep">/</span><a onclick="loadFiles('${sub.replace(/'/g, "\\'")}')">${esc(p)}</a>`;
+  });
+  return `<div class="crumb">${html}</div>`;
+}
+function renderFiles(res) {
+  const entries = (res.entries || []).slice().sort((a, b) => (b.isDir - a.isDir) || a.name.localeCompare(b.name));
+  const account = curPath.split("/")[1] || "";
+  const rows = entries.map(e => {
+    const full = (curPath.replace(/\/$/, "") + "/" + e.name).replace(/^\/+/, "/");
+    return `<tr>
+      <td>${e.isDir
+        ? `<span class="filename" onclick="loadFiles('${full.replace(/'/g, "\\'")}')">📁 ${esc(e.name)}</span>`
+        : `📄 ${esc(e.name)}`}</td>
+      <td>${e.isDir ? "-" : fmtSize(e.size)}</td>
+      <td class="muted">${fmtTime(e.mtime)}</td>
+      <td><div class="actions">
+        ${e.isDir ? "" : `<button class="ghost" onclick="downloadFile('${full.replace(/'/g, "\\'")}')">下载</button>`}
+        <button class="ghost" onclick="renameFile('${full.replace(/'/g, "\\'")}', '${esc(e.name)}')">重命名</button>
+        <button class="danger" onclick="deleteFile('${full.replace(/'/g, "\\'")}')">删除</button>
+      </div></td></tr>`;
+  }).join("");
+  $("#main").innerHTML = `
+    ${crumbs(curPath)}
+    <div class="panel">
+      <div class="row" style="margin-bottom:12px">
+        <button onclick="pickUpload()">⬆ 上传</button>
+        <button class="ghost" onclick="mkdirHere('${account ? curPath.replace(/'/g, "\\'") : ""}')">📁 新建文件夹</button>
+        <span class="muted">${res.hasMore ? "已显示前 " + entries.length + " 条（更多请翻页）" : "共 " + entries.length + " 条"}</span>
+      </div>
+      ${entries.length ? `<table><tr><th>名称</th><th>大小</th><th>修改时间</th><th></th></tr>${rows}</table>` : `<div class="empty">空目录</div>`}
+    </div>`;
+  if (!account) renderRoots();
+}
+function renderRoots() {
+  const rows = state.accounts.map(a =>
+    `<tr><td><span class="filename" onclick="loadFiles('/${a.driveId}/${a.alias}')">🔗 ${esc(a.alias)}</span></td>
+     <td>${esc(a.driveId)}</td><td>${a.quotaTotal>0?fmtSize(a.quotaTotal):"-"}</td><td class="muted">${esc(a.status)}</td></tr>`).join("");
+  if (state.accounts.length) {
+    $("#main").insertAdjacentHTML("beforeend", `<div class="panel"><h2>账号</h2>
+      <table><tr><th>别名</th><th>驱动</th><th>总容量</th><th>状态</th></tr>${rows}</table></div>`);
+  }
+}
+function pickUpload() {
+  const input = document.createElement("input");
+  input.type = "file"; input.multiple = true;
+  input.onchange = () => [...input.files].forEach(f => uploadFile(f));
+  input.click();
+}
+async function uploadFile(f) {
+  const dst = (curPath.replace(/\/$/, "") + "/" + f.name).replace(/^\/+/, "/");
+  try {
+    await api("POST", "/files/upload?path=" + encodeURIComponent(dst), f, true);
+    showToast(`已入队：${f.name}`);
+    await loadFiles(curPath);
+  } catch (e) { alert("上传失败：" + e.message); }
+}
+function downloadFile(path) {
+  const a = document.createElement("a");
+  a.href = API + "/files/download?path=" + encodeURIComponent(path);
+  a.download = "";
+  document.body.appendChild(a); a.click(); a.remove();
+}
+async function renameFile(path, old) {
+  const name = prompt("新名称：", old);
+  if (!name || name === old) return;
+  try { await api("POST", "/files/rename", { path, newName: name }); await loadFiles(curPath); }
+  catch (e) { alert(e.message); }
+}
+async function deleteFile(path) {
+  if (!confirm("删除 " + path.split("/").pop() + " ？")) return;
+  try { await api("DELETE", "/files", { path }); await loadFiles(curPath); }
+  catch (e) { alert(e.message); }
+}
+async function mkdirHere(path) {
+  const name = prompt("文件夹名称：");
+  if (!name) return;
+  const full = (path.replace(/\/$/, "") + "/" + name).replace(/^\/+/, "/");
+  try { await api("POST", "/files/mkdir", { path: full }); await loadFiles(curPath); }
+  catch (e) { alert(e.message); }
+}
+
+/* ---------- 传输 ---------- */
+async function loadTransfers() {
+  const tasks = await api("GET", "/transfers?limit=50");
+  state.transfers = tasks || [];
+  renderTransfers();
+}
+function renderTransfers() {
+  const bmap = { queued:"b-off", running:"b-run", done:"b-ok", failed:"b-err", canceled:"b-warn", paused:"b-warn" };
+  const rows = state.transfers.map(t => {
+    const pct = t.size > 0 ? Math.min(100, Math.round(t.uploadedBytes * 100 / t.size)) : 0;
+    return `<tr>
+      <td>${esc(t.kind)}</td><td title="${esc(t.src)}→${esc(t.dst)}">${esc((t.dst||t.src||"").split("/").pop())}</td>
+      <td><span class="badge ${bmap[t.state]||"b-off"}">${esc(t.state)}</span></td>
+      <td>${fmtSize(t.size)}</td>
+      <td>${t.state==="running"||t.state==="queued" ? `<div class="progress"><i style="width:${pct}%"></i></div> <span class="muted">${pct}%</span>` : fmtSize(t.uploadedBytes)}</td>
+      <td class="muted" title="${esc(t.errorDetail||"")}">${esc(t.errorCode || "-")}</td>
+      <td><div class="actions">${(t.state==="queued"||t.state==="running") ? `<button class="danger" onclick="cancelTransfer('${t.id}')">取消</button>` : ""}</div></td>
+    </tr>`;
+  }).join("");
+  $("#main").innerHTML = `
+    <div class="panel"><h2>传输任务（最近 50 条）</h2>
+      ${state.transfers.length ? `<table><tr><th>类型</th><th>文件</th><th>状态</th><th>大小</th><th>进度</th><th>错误</th><th></th></tr>${rows}</table>` : `<div class="empty">暂无任务</div>`}
+    </div>`;
+}
+async function cancelTransfer(id) {
+  try { await api("POST", "/transfers/" + id + "/cancel"); await loadTransfers(); } catch (e) { alert(e.message); }
+}
+
+/* ---------- 框架 ---------- */
+let pollTimer = null;
+function showTab(tab) {
+  ["files", "accounts", "transfers"].forEach(t =>
+    document.getElementById("tab-" + t).classList.toggle("on", t === tab));
+  clearInterval(pollTimer);
+  if (tab === "files") { loadFiles(curPath || "/"); }
+  if (tab === "accounts") { loadAccounts(); }
+  if (tab === "transfers") { loadTransfers(); pollTimer = setInterval(loadTransfers, 2000); }
+}
+function showToast(msg) {
+  const bar = $("#bar"); $("#bar-inner").textContent = msg; bar.style.display = "block";
+  setTimeout(() => { bar.style.display = "none"; }, 3000);
+}
+loadSys(); setInterval(loadSys, 10000);
+loadAccounts().then(() => showTab("files"));
+</script>
+</body>
+</html>

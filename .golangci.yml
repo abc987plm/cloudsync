@@ -1,0 +1,66 @@
+# golangci-lint 配置（本机未安装 lint 工具，本文件只作为 CI 与后续的规则声明）。
+#
+# 规则取向：只开"能抓到真缺陷"的 linter，不开"风格洁癖"型（团队 3 人，噪音会让人直接关掉）。
+run:
+  timeout: 5m
+  build-tags:
+    - ""
+  modules-download-mode: readonly
+
+linters:
+  disable-all: true
+  enable:
+    - errcheck        # 未处理的 error
+    - govet           # 官方 vet
+    - ineffassign     # 无效赋值
+    - staticcheck     # 静态检查主力
+    - unused          # 未使用的标识符
+    - bodyclose       # response body 未关闭（httpclient 关键）
+    - contextcheck    # ctx 传递断裂
+    - errorlint       # errors.Is/As 用法错误、%w 包装缺失
+    - gosec           # 安全问题（TLS/文件权限/子进程）
+    - noctx           # http 请求未带 ctx
+    - rowserrcheck    # sql.Rows.Err 未检查
+    - sqlclosecheck   # sql.Rows/Stmt 未关闭
+    - unconvert       # 无意义类型转换
+    - wastedassign
+
+linters-settings:
+  errcheck:
+    # 允许忽略的"明确无害"的错误返回（写日志、关文件句柄的二次错误）。
+    exclude-functions:
+      - (io.Closer).Close
+      - (*log/slog.Logger).Info
+      - (*log/slog.Logger).Warn
+      - (*log/slog.Logger).Error
+  gosec:
+    excludes:
+      - G304 # 用变量拼文件路径是本项目的正常行为（用户数据目录）
+  govet:
+    enable-all: true
+    disable:
+      - fieldalignment # 结构体字段对齐优化对可读性的伤害大于收益
+  staticcheck:
+    checks:
+      - all
+      - -ST1000 # 包注释缺失（部分构建标签文件不需要）
+      - -ST1003 # 命名风格（既有 openapi 字段名需要保持）
+
+issues:
+  exclude-rules:
+    # 测试文件放宽：允许使用弱随机、允许忽略错误。
+    - path: _test\.go
+      linters:
+        - gosec
+        - errcheck
+        - noctx
+    # cgo 分区的占位实现故意 panic。
+    - path: internal/fs/winfsp/mount_cgo\.go
+      linters:
+        - gosec
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+output:
+  format: colored-line-number
+  sort-results: true

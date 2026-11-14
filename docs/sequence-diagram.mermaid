@@ -1,0 +1,91 @@
+%% CloudSync Drive 关键时序图
+%% 1) 首次对账  2) 占位文件按需回源  3) 本地变更 -> 上传
+
+sequenceDiagram
+    autonumber
+    participant U as Web UI
+    participant API as HTTP API
+    participant SY as sync.Engine
+    participant RC as Reconciler
+    participant DRV as Driver
+    participant ST as store(SQLite)
+    participant CFP as cfapi
+    participant TR as transport
+
+    rect rgb(235,245,255)
+    Note over U,TR: 【一】首次对账（FR-37）
+    U->>API: POST /sync-roots/{id}/reconcile {mode:full}
+    API->>SY: StartReconcile
+    SY->>ST: sync_roots.state = 'reconciling'
+    SY->>ST: 读取 usn_journal_id / usn_cursor
+    alt 游标可续（journal 未重建且落后量小）
+        RC->>ST: replayFrom(cursor, nextUSN)
+    else journal 溢出 / 已重建 / 落后过多
+        RC->>RC: 全量 stat 对账（8.2万文件约 8-15s）
+    end
+    loop BFS 逐层列举（并发 4，pageSize 200，单目录超时 120s）
+        RC->>DRV: List(dir, page)
+        DRV-->>RC: entries + nextCursor
+        RC->>ST: 批量 upsert nodes（500/事务）
+        RC->>API: SSE sync.reconcile{scanned,total}
+    end
+    RC->>RC: 本地快照遍历（只 stat，不读内容）
+    RC->>ST: 三方比对 -> 四类差异集
+    RC->>CFP: CfCreatePlaceholders（100/批）
+    CFP-->>RC: 占位符已创建（逻辑大小=云端大小,分配=0）
+    RC->>ST: 写 sync_state（cloud_only / local_only / synced / conflict）
+    RC->>TR: 按方向与策略生成任务（PrioSync）
+    RC->>ST: 记录新游标, state='active'
+    API-->>U: 差异报告{toAdd,toDelete,toConflict,toUpdate}
+    end
+
+    rect rgb(240,255,240)
+    Note over U,TR: 【二】占位文件按需回源（FR-43 / ADR-01）
+    U->>CFP: 用户双击 D:\素材\logo.psd（占位，1.8GB）
+    CFP->>CFP: 内核发现 ValidDataLength 之外的读
+    CFP->>SY: CF_CALLBACK_TYPE_FETCH_DATA（带 ProcessId/TransferKey/区间）
+    Note right of CFP: 回调 1ms 内返回，只投递不阻塞
+    SY->>SY: 进程黑名单判定（MsMpEng/SearchIndexer…）
+    alt 命中黑名单（杀软/索引器）
+        SY->>CFP: CfExecute(FAIL, STATUS_CLOUD_FILE_UNSUCCESSFUL)
+        CFP-->>U: 读取失败（不进缓存，不触发全量回源）
+    else 用户/白名单进程
+        SY->>TR: Submit(Hydrate, PrioUser, 块区间 4MB 对齐)
+        TR->>TR: singleflight 合并同文件并发读（只回源 1 次）
+        TR->>DRV: DownloadRange(offset, 4MB)
+        DRV-->>TR: 数据流
+        TR->>ST: cache_entries 块位图更新（≤2s flush）
+        SY->>SY: selfwrite.Begin(TK_Hydrate)（回环抑制票据）
+        SY->>CFP: CfExecute(TRANSFER_DATA, 区间)
+        CFP->>CFP: 写入 NTFS，推进 ValidDataLength
+        SY->>SY: selfwrite.Close()（封票 FloorUSN/SealUSN）
+        SY->>CFP: CfReportProviderProgress + CfSetInSyncState(NOT_IN_SYNC→IN_SYNC)
+        SY->>ST: sync_state: pending_download→downloading→synced
+        SY->>API: SSE sync.state / cache.status
+        CFP-->>U: 应用读到数据（首字节 ≤2s）
+    end
+    end
+
+    rect rgb(255,248,235)
+    Note over U,TR: 【三】本地变更 -> 稳定中间层 -> 上传（FR-33 / ADR-02）
+    U->>CFP: 应用保存 logo.psd
+    CFP->>CFP: 写盘触发 NTFS USN 记录
+    SY->>SY: usn.reader 批量读 USN（≤1024/次，从持久化游标起）
+    SY->>SY: ①归一化 FRN→rel_path（上溯父 FRN，LRU 缓存）
+    SY->>SY: ②抑制过滤（WriteTicket: FRN+USN水位+期望size/mtime）
+    SY->>SY: ③去抖 800ms（大文件 3s；风暴转"脏子树"）
+    SY->>SY: ④写入完成判定（size 双采样 500ms + 无独占写句柄）
+    SY->>SY: ⑤重命名配对（同 FRN 的 OLD/NEW 30s 窗口合并）
+    SY->>ST: 生成 ChangeSet 并推进 usn_cursor（先处理后推进）
+    SY->>TR: Submit(Upload, PrioSync, fileKey 单飞)
+    TR->>TR: PlanChunks(size, Capability) 自适应分片
+    TR->>DRV: CreateUploadSession / PutPart ×N（并发 ≤ min(4,cap)）
+    DRV-->>TR: etag per part
+    TR->>ST: chunk_bitmap 持久化（每 16 片或 2s）
+    TR->>DRV: CompleteUpload
+    DRV-->>TR: CloudEntry（含 hash）
+    TR->>SY: onUploadOK
+    SY->>ST: base_mtime_* / base_hash / version_seq++
+    SY->>CFP: CfConvertToPlaceholder + CfUpdatePlaceholder(MarkInSync)
+    SY->>API: SSE sync.state{synced}
+    end

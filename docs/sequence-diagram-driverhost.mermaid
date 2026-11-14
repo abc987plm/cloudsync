@@ -1,0 +1,47 @@
+%% CloudSync Drive v1.1 增量时序图 B：驱动宿主（sidecar）冷启动与崩溃恢复
+%% 对应《增量设计-驱动扩展.md》§4.5
+
+sequenceDiagram
+    autonumber
+    participant APP as app（主进程）
+    participant HM as driverhost.Supervisor
+    participant HOST as csd-driverhost.exe
+    participant DB as SQLite（driver_hosts）
+    participant TR as transport.Scheduler
+    participant API as HTTP API / SSE
+
+    Note over APP: 托盘就绪（1.8s）后异步预热，不占 NFR-1D 启动预算
+    APP->>HM: Prewarm("alist-host")（仅对上次使用过的驱动包）
+    HM->>DB: 读 state / version / pipe_name
+    HM->>HOST: spawn(--parent-pid, --pipe \\.\pipe\csd-drv-alist-<guid>)
+    HOST-->>HM: 进程就绪（约 90ms）
+    HM->>HOST: Hello(contractVersion:"v1")
+    HOST-->>HM: version, contractVersion=v1, drives=[189,189pc]
+    HM->>DB: UPDATE state='ready', pid, rss_bytes
+    API-->>API: SSE topic=account 推送 host.ready
+
+    loop 每 5s 心跳
+        HM->>HOST: Health()
+        HOST-->>HM: rssBytes, activeAccounts, lastError
+        HM->>DB: UPDATE last_heartbeat_at, rss_bytes
+    end
+
+    Note over HOST: 单驱动 panic → 宿主 recover → 该实例标 degraded（主进程无感）
+    HOST->>HOST: panic recovered in adapter189pc
+    HOST-->>HM: Health{degradedDrives:[189pc]}
+
+    Note over HOST: 整宿主崩溃（30s 无心跳 或 npipe 断开）
+    HM->>DB: UPDATE state='crashed', restart_count++
+    HM->>API: SSE account.host_crashed
+    API->>TR: 暂停该 host 承载账号的全部任务（不失败、不删本地文件）
+    TR-->>TR: errorCode=DRIVER_HOST_UNREACHABLE，next_retry_at 置空
+    loop 退避重启 1s / 2s / 4s / 8s / 16s（5 次后停止并标「需人工介入」）
+        HM->>HOST: respawn
+        HOST-->>HM: Hello ok
+    end
+    HM->>DB: UPDATE state='ready'
+    HM->>API: SSE account.host_recovered
+    API->>TR: 逐账号重新 InitAccount → 按 next_retry_at 续跑积压（重传 ≤5%）
+    Note over TR: 其余 4 个 TierCore 驱动全程零影响（UAT-27 / NFR-26）
+
+    Note over HM,HOST: 主进程被强杀 → sidecar 感知 npipe 断开 + 轮询 --parent-pid<br/>500ms–1s 内自行退出，无孤儿进程

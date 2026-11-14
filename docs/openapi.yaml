@@ -1,0 +1,3561 @@
+openapi: 3.0.3
+info:
+  title: CloudSync Drive Local API
+  version: 1.3.0
+  description: |
+    CloudSync Drive 桌面守护进程的本地 HTTP API。
+
+    ## 变更历史
+    - **1.3.0**（【评审 P0-03/P0-04/P1-01/P1-03/P1-09/P2-06/P3-01~03 整改 2026-11-14】）：
+      本轮为**实质性契约变更**，逐条对应《评审报告-需求与规格交叉评审》。
+      **新增 9 个 path / 10 个操作**：`POST /files/move`、`POST /files/copy`、
+      `POST /cache/pins`、`DELETE /cache/pins/{path}`、`POST /sync/pause-all`、`POST /sync/resume-all`、
+      `POST /sync-roots/{syncRootId}/reconcile/pause`、`POST /sync-roots/{syncRootId}/reconcile/resume`、
+      `DELETE /cache/verify/{jobId}`（对既有 path 追加操作）、`POST /events/token`（SSE 一次性令牌签发）。
+      **新增 6 个 schema**：`ConfirmChallenge`、`ConfirmImpact`、`SyncRootUpdate`、`SyncStateEnum`、
+      `CacheStateEnum`、`StreamToken`；新增 3 个通用响应 `DriverPanic`(503)、`AuthCaptchaRequired`(401)、
+      `RateLimited`(429)。
+      **危险操作确认流闭环**：`/files/delete`、`/cache/evict`、`/sync-roots/{id}/direction` 的 403/428
+      统一改为 **403 `SYS_CONFIRM_REQUIRED`**，响应 `data` 内嵌 `ConfirmChallenge`
+      （`confirmToken` + `impact{files,bytes,sample[]}`），token 单次有效 10 分钟、绑定影响面摘要；
+      影响面变化返回 **409 `SYS_CONFIRM_STALE`**。
+      **错误码统一**：删除 1.2.0 遗留的 4 个错误码——DELETE 前缀的确认码 2 个变体
+      （`DELETE_*_CONFIRM_REQUIRED`）、PARAM 前缀的确认码 1 个（`PARAM_*_CONFIRM_REQUIRED`）、
+      驱动未知码（`PARAM_DRIVE_*`）；确认类只保留
+      `SYS_CONFIRM_REQUIRED`(403) 与 `SYS_CONFIRM_STALE`(409)；驱动未知一律 404 `CLOUD_NOT_FOUND`。
+      （旧码名以通配形式书写，全库已无任何代码路径返回它们，见 SDD §12.1 的新旧对照表。）
+      **SSE 鉴权**：`/events` 改为 `security: []` + `?streamToken=`（浏览器 `EventSource` 无法设置请求头），
+      令牌由 `POST /events/token` 签发，TTL 30s、单次使用。
+      **FR-64 落地**：`TransferSettings` 增 `upConcurrency`/`downConcurrency`/`taskLimitKBps`。
+      **FR-28 落地**：搜索单次最多返回 5000 条（`truncated` 阈值写进契约）。
+      **FR-31 落地**：创建/修改同步盘增加 `PARAM_CLOUD_NESTED`（同账号云端路径父子嵌套拦截）。
+      **FR-1C 落地（【评审 P0-02 整改 2026-11-14】）**：增加 `PARAM_FAMILY_RO`——家庭云为只读空间，
+      仅允许 `direction=down_only`，创建/改方向时必须 400 拒绝而非静默降级。
+      **FR-28 回显（【评审 P2-03 整改 2026-11-14】）**：`/files/search` 响应增加 `maxResults`（=5000）
+      阈值回显字段，供 UAT-34 断言「接口与 UI 均可查阈值」。
+      **FR-24 承载（【评审 P0-04 整改 2026-11-14】）**：`ConfirmChallenge` 增加 `confirmWord` / `reason`。
+      **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
+      **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
+      `Capability` 增可选 `supportedDeltaKinds`。
+      **破坏性说明**：删除的确认类错误码与 428→403 均发生在 1.x 未发布阶段（T-09 未开工），
+      对 1.0.0 客户端无兼容问题。
+    - **1.2.0**：ADR-04 改判为「代码复用 + 整体 AGPL-3.0」（用户决定 D1），ADR-05 降级为
+      「单进程内置 + 编译期裁剪」，OneDrive 移出 MVP（D3，P0 由 5 驱动降为 4）。
+      **删除 3 个 path / 3 个操作**：`/drivers/{driveId}/install`（sidecar 安装语义消失）、
+      `/driver-hosts`、`/driver-hosts/{hostId}/restart`（宿主不再存在）。
+      **新增 2 个 path / 2 个操作**：`/compliance/source`（AGPL 义务 O-3 的机器可读入口）、
+      `/drivers/{driveId}/reset-breaker`（驱动 panic 熔断后的用户自救入口）。
+      追加可选字段：`DriverDescriptor.installHint` / `.health`、`DriverDetail.breakerState` / `.panicCount`、
+      `Provenance.derivedNotice`；`DriverDescriptor.unavailableReason` 改为枚举；
+      `Provenance.host` 枚举收窄为 `[main, plugin]`；删除 `DriverHost` schema，新增 `ComplianceSource`。
+      **对被删除端点的兼容性说明**：这 3 个端点由 1.1.0（设计稿，从未发布）引入，
+      对 1.0.0 客户端而言本次仍是纯追加。
+      **许可证**：`info.license` 由 `Proprietary` 改为 `AGPL-3.0-or-later`。
+    - **1.1.0**（未发布，设计稿）：驱动矩阵扩展（`docs/增量设计-驱动扩展.md` v1.1）。新增 7 个 path / 7 个操作：
+      驱动详情与驱动包安装、驱动宿主（sidecar）状态与重启、账号空间列表、凭证主动探测、
+      跨账号能力矩阵。`Capability` / `Account` / `DriverInfo` 追加可选字段（无 required 变更、
+      无字段删改），`Account.status` 枚举追加 `captcha` / `temp_blocked` / `protocol_changed`。
+    - **1.0.0**：P0 范围初版（60 path / 70 操作）。
+
+    ## 全局约定
+    - 仅绑定 `127.0.0.1`，非回环请求一律拒绝。
+    - 所有响应使用统一包装：`{code, message, data, traceId}`；`code == 0` 表示成功，
+      非 0 时值为 SRS §7.3 定义的错误码（如 `NET_TIMEOUT`、`AUTH_EXPIRED`、`LIMIT_RATE_429`）。
+    - 所有时间字段为 int64 Unix 毫秒。
+    - 分页使用游标（`cursor` + `limit`），禁止深分页 OFFSET。
+    - 所有非 GET 请求必须携带 `X-CSD-Request: 1` 且 `Origin` 与本地服务地址同源（CSRF 防护）。
+    - 启用访问令牌时，所有请求必须携带 `X-CSD-Token`；**唯一例外是 `GET /events`**
+      （见下方「SSE 鉴权」）。
+    - 幂等：**传输 / 删除 / 移动 / 复制类请求必须携带 `Idempotency-Key`**（服务端 24 小时缓存，
+      重放返回首次结果，不重复执行）。同一 key 不同 payload 返回 409 `SYS_IDEMPOTENCY_CONFLICT`。
+      该承诺的存储载体是 `idempotency_keys` 表（SDD §7.2 第 17 张表）。
+    - **SSE 鉴权**（【评审 P1-01 整改】）：浏览器 `EventSource` 无法设置自定义请求头，
+      故 `GET /events` **不接受** `X-CSD-Token`，改用一次性查询参数 `streamToken`：
+      ① 先 `POST /events/token`（需正常 `X-CSD-Token`/Bearer 鉴权）拿到 `{streamToken, expiresAt}`；
+      ② 再 `GET /events?streamToken=...`。令牌 **30 秒有效、单次使用**、绑定签发时的客户端 IP+UA 哈希；
+      过期/复用/绑定不符一律 401 `AUTH_SSE_TOKEN_INVALID`。服务端日志只记录令牌**前 6 位**。
+    - 危险操作二次确认（【评审 P0-04 整改】）：`/files/delete`、`/cache/evict`、
+      `/sync-roots/{id}/direction` 三类操作在满足触发阈值时返回 **403 `SYS_CONFIRM_REQUIRED`**，
+      响应 `data` 为 `ConfirmChallenge`（含 `confirmToken` 与影响面）。前端流程固定两步：
+      **首次调用拿 challenge → 用户确认 → 带 `confirmToken` 重放**。规则：
+      token **单次有效**、有效期 **10 分钟**、**绑定影响面摘要**
+      （`sha256(sorted(paths) + count + bytes)`）；影响面已变化时 token 失效并返回
+      **409 `SYS_CONFIRM_STALE`**（前端需重新取一次 challenge）。
+    - 驱动内部错误（`DRIVER_PANIC*`）统一返回 **503**，见 `components/responses/DriverPanic`。
+  license:
+    name: AGPL-3.0-or-later
+    url: https://www.gnu.org/licenses/agpl-3.0.html
+servers:
+  - url: http://127.0.0.1:5244/api/v1
+    description: 默认端口 5244（被占用时自动 +1 回退，实际端口见 GET /system/info）
+
+tags:
+  - name: system
+  - name: auth
+  - name: accounts
+  - name: files
+  - name: transfers
+  - name: sync
+  - name: cache
+  - name: mounts
+  - name: settings
+  - name: events
+
+security:
+  - localToken: []
+
+paths:
+  # ============================== system ==============================
+  /system/health:
+    get:
+      tags: [system]
+      summary: 健康检查
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Health" }
+
+  /system/info:
+    get:
+      tags: [system]
+      summary: 运行环境信息（含 WinFsp 状态与实际端口）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/SystemInfo" }
+
+  /system/metrics:
+    get:
+      tags: [system]
+      summary: 指标快照（传输/缓存/错误/驱动延迟）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Metrics" }
+
+  /system/log-level:
+    patch:
+      tags: [system]
+      summary: 设置日志级别（DEBUG 30 分钟后自动降回 INFO）
+      description: |
+        【评审 P3-04 整改】枚举**不含 `TRACE`**：`TRACE` 属于编译期 tag 才可用的级别
+        （需 `-tags trace` 构建，见 SDD §13.6），运行期不可设置。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [level]
+              properties:
+                level: { type: string, enum: [ERROR, WARN, INFO, DEBUG] }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          level: { type: string }
+                          revertAt: { type: integer, format: int64 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /system/diagnostics:
+    post:
+      tags: [system]
+      summary: 生成诊断包（脱敏，不含文件内容与凭证明文）
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                includeConfig: { type: boolean, default: true }
+                includePaths: { type: boolean, default: false }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          archivePath: { type: string }
+                          sizeBytes: { type: integer, format: int64 }
+        "507": { $ref: "#/components/responses/LocalDiskFull" }
+
+  /events:
+    get:
+      tags: [events]
+      summary: SSE 事件流（进度/状态/通知）
+      description: |
+        `text/event-stream`。事件类型：`transfer.progress`、`transfer.state`、`sync.state`、
+        `sync.counts`、`sync.reconcile`、`cache.status`、`account.status`、`notify.toast`、
+        `system.shutdown`、`resync`。心跳每 15s。进度事件节流 500ms。
+        断线重连时携带 `Last-Event-ID`，服务端补发 5 分钟内事件。
+
+        **鉴权（【评审 P1-01 整改 2026-11-14】）**：本端点 `security: []`，**不使用**
+        `X-CSD-Token` 请求头（浏览器 `EventSource` 无法设置自定义请求头）。改用一次性查询参数
+        `streamToken`，该令牌由 `POST /events/token` 签发，规则：
+        ① TTL **30 秒**；② **单次使用**（首次建立连接即消费，重连必须重新申请）；
+        ③ 绑定签发时的 **客户端 IP + User-Agent 哈希**，不匹配即拒绝；
+        ④ 服务端日志只记录令牌**前 6 位**（`streamToken=abc123…`），禁止全量落盘。
+        校验失败返回 401 `AUTH_SSE_TOKEN_INVALID`。
+      security: []
+      parameters:
+        - name: streamToken
+          in: query
+          required: true
+          description: 由 `POST /events/token` 签发的一次性令牌（30s 有效、单次使用）
+          schema: { type: string }
+        - name: topics
+          in: query
+          schema: { type: string, default: "transfer,sync,cache,account,notify" }
+        - name: Last-Event-ID
+          in: header
+          schema: { type: string }
+      responses:
+        "200":
+          description: SSE 流
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "401":
+          description: "`AUTH_SSE_TOKEN_INVALID`：令牌缺失/过期/已使用/IP+UA 不匹配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /events/token:
+    post:
+      tags: [events]
+      summary: 签发 SSE 一次性令牌（【评审 P1-01 整改】）
+      description: |
+        SSE 连接建立前的票据申请端点。**需要正常的 `X-CSD-Token` 鉴权**（与其它端点一致）。
+        返回的 `streamToken` 仅可用于 `GET /events?streamToken=`，30 秒有效、单次使用、
+        绑定客户端 IP + User-Agent 哈希。前端每次（重）连接前都必须重新申请。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/StreamToken" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ============================== drivers / auth ==============================
+  /drivers:
+    get:
+      tags: [accounts]
+      summary: 驱动清单与默认能力（含分级、可用性、风险与来源）
+      description: |
+        v1.1.0 起响应项为 `DriverDescriptor`（`DriverInfo` 的超集，旧字段全部保留）。
+        未安装的 `tier=optional` 驱动也会返回，`available=false` + `unavailableReason` 说明原因。
+      parameters:
+        - name: tier
+          in: query
+          schema: { type: string, enum: [core, optional, experimental] }
+        - name: category
+          in: query
+          schema:
+            type: string
+            enum: [domestic_main, domestic_other, international, selfhosted, experimental]
+        - name: q
+          in: query
+          description: 搜索键（中文名/英文名/驱动 ID/拼音首字母，如 `ty` 命中「天翼云盘」）
+          schema: { type: string }
+        - name: availableOnly
+          in: query
+          schema: { type: integer, enum: [0, 1], default: 0 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/DriverDescriptor" }
+
+  /drivers/{driveId}/capabilities:
+    get:
+      tags: [accounts]
+      summary: 指定驱动的默认能力声明
+      parameters:
+        - $ref: "#/components/parameters/DriveId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Capability" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /auth/sessions:
+    post:
+      tags: [auth]
+      summary: 启动授权会话（扫码 / 回调 / 凭据校验）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [driveId]
+              properties:
+                driveId: { type: string, example: aliyun }
+                alias: { type: string, description: 可选，预填账号别名 }
+                extra:
+                  type: object
+                  additionalProperties: { type: string }
+                  description: WebDAV 用 url/user/pass/root；Cookie 驱动用 cookie
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/AuthSession" }
+        "401":
+          description: "`AUTH_*` / `AUTH_CAPTCHA_REQUIRED`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /auth/sessions/{sessionId}:
+    get:
+      tags: [auth]
+      summary: 轮询授权进度
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          status:
+                            type: string
+                            enum: [pending, scanned, authorized, denied, expired, failed]
+                          expiresAt: { type: integer, format: int64 }
+                          errorCode: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ============================== accounts ==============================
+  /accounts:
+    get:
+      tags: [accounts]
+      summary: 账号列表
+      parameters:
+        - name: status
+          in: query
+          description: |
+            【评审 P2-04 整改 2026-11-14】按状态过滤，取值为**八态全集**（与 SRS §3.1
+            账号状态表、SDD §7.2 DDL 注释三处同源，只扩不收）：
+            `normal` / `restricted` / `need_reauth` / `disabled` / `network_error` /
+            `captcha_required` / `temp_blocked` / `protocol_changed`。
+            `?status=protocol_changed` 即 FR-15 要求的「协议变更可筛选」。
+          schema:
+            type: string
+            enum: [normal, restricted, need_reauth, disabled, network_error, captcha_required, temp_blocked, protocol_changed]
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Account" }
+    post:
+      tags: [accounts]
+      summary: 添加账号
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [driveId, alias]
+              properties:
+                driveId: { type: string }
+                alias: { type: string, minLength: 1, maxLength: 64 }
+                authSessionId: { type: string }
+                extra:
+                  type: object
+                  additionalProperties: { type: string }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Account" }
+        "400":
+          description: "`PARAM_ALIAS_DUPLICATE` / `PARAM_NAME_INVALID`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "401":
+          description: |
+            `AUTH_FAILED`（凭据校验失败）或 `AUTH_CAPTCHA_REQUIRED`
+            （添加时即触发人工验证，`data` 结构见 `responses/AuthCaptchaRequired`）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /accounts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/AccountId"
+    get:
+      tags: [accounts]
+      summary: 账号详情（含能力与配额）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Account" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+    patch:
+      tags: [accounts]
+      summary: 修改账号
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                alias: { type: string }
+                nickname: { type: string }
+                enabled: { type: boolean }
+                readonly: { type: boolean }
+                proxyMode: { type: string, enum: [system, custom, direct] }
+                proxyUrl: { type: string }
+                concurrency: { type: integer, minimum: 0, maximum: 16 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Account" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    delete:
+      tags: [accounts]
+      summary: 删除账号（默认仅解除本地绑定，不删云端数据）
+      description: |
+        危险操作（【评审 P2-01 整改】）：`confirmAlias` 缺失或与账号别名不一致 →
+        **403 `SYS_CONFIRM_REQUIRED`**（这正是 SRS FR-24「输入确认词」的契约化形态：
+        **确认词 = 用户在 UI 里输入账号别名，服务端据此判定是否确认**；
+        与 `/files/delete` 的 `confirmToken` 机制等价，都是「UI 换取一次性凭据」，
+        只是这里的凭据就是别名本身，因为它天然绑定目标对象、且不可枚举）。
+        1.2.0 的 PARAM 前缀确认码已删除（见 SDD §12.1 新旧对照表）。
+      parameters:
+        - name: mode
+          in: query
+          schema: { type: string, enum: [unbind, purgeCache], default: unbind }
+        - name: confirmAlias
+          in: query
+          description: 必须与账号别名完全一致，否则返回 403 `SYS_CONFIRM_REQUIRED`
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          removed:
+                            type: object
+                            properties:
+                              syncRoots: { type: integer }
+                              mounts: { type: integer }
+                              tasks: { type: integer }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403":
+          description: "`SYS_CONFIRM_REQUIRED`：`confirmAlias` 缺失或不一致"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /accounts/{id}/diagnose:
+    post:
+      tags: [accounts]
+      summary: 一键连通性诊断（DNS/TLS/认证/配额/读写，每项 8s 超时）
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/DiagnoseReport" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /accounts/{id}/reauthorize:
+    post:
+      tags: [accounts]
+      summary: 用新的授权会话恢复账号
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [authSessionId]
+              properties:
+                authSessionId: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { status: { type: string } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /accounts/{id}/quota:
+    get:
+      tags: [accounts]
+      summary: 配额查询（缓存 10 分钟）
+      description: |
+        【评审 P2-06 整改 2026-11-14】新增可选 `spaceId`（FR-1E「分空间分别展示不合并」）：
+        ① 缺省 = 该账号的**默认空间**（单空间驱动为 `root`，多空间驱动为 `personal`）；
+        ② 传 `spaceId` 时返回该空间配额，**不做任何合并**；
+        ③ 需要一次拿到全部分空间时用 `GET /accounts/{id}/spaces`（本端点不返回数组）。
+        多空间驱动下若前端只用本端点且不传 `spaceId`，会拿到默认空间的数值——
+        这是为兼容 1.0.0 客户端保留的语义，**新代码必须显式传 `spaceId`**。
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - name: refresh
+          in: query
+          schema: { type: integer, enum: [0, 1], default: 0 }
+        - name: spaceId
+          in: query
+          description: 空间 ID（personal/family/family2/root/bucket:xxx）；缺省 = 默认空间
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "#/components/schemas/Quota"
+                          - type: object
+                            properties:
+                              spaceId:
+                                type: string
+                                description: 本次返回的配额所属空间（回显，便于前端校验）
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+        "501":
+          description: "`DRIVER_UNSUPPORTED`：该云盘不提供配额接口"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  # ============================== files ==============================
+  /files:
+    get:
+      tags: [files]
+      summary: 列目录（游标分页，本地索引优先）
+      parameters:
+        - $ref: "#/components/parameters/VirtualPath"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - name: sort
+          in: query
+          schema: { type: string, enum: [name, size, mtime], default: name }
+        - name: order
+          in: query
+          schema: { type: string, enum: [asc, desc], default: asc }
+        - name: state
+          in: query
+          description: 按同步状态过滤（11 态，【评审 P3-02 整改】引用 SyncStateEnum）
+          schema: { $ref: "#/components/schemas/SyncStateEnum" }
+        - name: type
+          in: query
+          schema: { type: string, enum: [file, dir, all], default: all }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/FileList" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/stat:
+    get:
+      tags: [files]
+      summary: 单条目元数据
+      parameters:
+        - $ref: "#/components/parameters/VirtualPath"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/FileEntry" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/tree:
+    get:
+      tags: [files]
+      summary: 目录树懒加载（单层）
+      parameters:
+        - $ref: "#/components/parameters/VirtualPath"
+        - name: depth
+          in: query
+          schema: { type: integer, default: 1, maximum: 2 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          nodes:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                path: { type: string }
+                                name: { type: string }
+                                hasChildren: { type: boolean }
+                                cacheState: { $ref: "#/components/schemas/CacheStateEnum" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/mkdir:
+    post:
+      tags: [files]
+      summary: 新建文件夹（支持多级）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path: { type: string, description: 父目录虚拟路径 }
+                names:
+                  type: array
+                  items: { type: string }
+                multiLevel: { type: string, description: 如 a/b/c }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          created: { type: array, items: { type: string } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/rename:
+    post:
+      tags: [files]
+      summary: 重命名（云盘不支持原生重命名时降级并标注）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path, newName]
+              properties:
+                path: { type: string }
+                newName: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          path: { type: string }
+                          degraded: { type: boolean }
+        "400":
+          description: "`PARAM_NAME_INVALID` / `PARAM_NAME_RESERVED` / `PARAM_PATH_TOO_LONG`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/delete:
+    post:
+      tags: [files]
+      summary: 批量删除（>50 项或 >1GB 必须先确认）
+      description: |
+        二次确认（【评审 P0-04 整改 2026-11-14】）：`paths` 数量 > 50 **或** 合计字节 > 1GB 时，
+        未携带 `confirmToken` 的请求返回 **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`
+        （含影响面 `files/bytes/sample[]`）。前端确认后带 `confirmToken` 重放；token 单次有效、
+        10 分钟过期、绑定影响面摘要，影响面已变化返回 **409 `SYS_CONFIRM_STALE`**。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paths, mode]
+              properties:
+                paths: { type: array, items: { type: string } }
+                mode: { type: string, enum: [trash, permanent] }
+                confirmToken:
+                  type: string
+                  description: 由 403 响应中的 `ConfirmChallenge.confirmToken` 获取；单次有效
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/BatchResult" }
+        "403":
+          description: |
+            `SYS_CONFIRM_REQUIRED`：需二次确认。`data` = `ConfirmChallenge`
+            `{confirmToken, expiresAt, impact:{files,bytes,sample[]}}`
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ConfirmChallenge" }
+        "409":
+          description: "`SYS_CONFIRM_STALE`：影响面已变化，`confirmToken` 失效，需重新获取 challenge"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/move:
+    post:
+      tags: [files]
+      summary: 移动（【评审 P0-03 整改】矩阵与 UI 已承诺，1.3.0 补契约）
+      description: |
+        `srcs` 中任一路径为 `dst` 的祖先或其后代 → 400 `PARAM_MOVE_INTO_SELF`。
+        目标父路径落在另一同步盘的云端路径内（同账号父子嵌套）→ 400 `PARAM_CLOUD_NESTED`。
+        跨账号移动走中转任务（`kind=relay`），本端点只受理并返回任务 ID。
+        本请求**必须**携带 `Idempotency-Key`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [srcs, dst]
+              properties:
+                srcs: { type: array, items: { type: string }, minItems: 1 }
+                dst: { type: string, description: 目标目录虚拟路径（不含文件名） }
+                conflictPolicy:
+                  type: string
+                  enum: [skip, overwrite, rename, ask]
+                  default: ask
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "#/components/schemas/BatchResult"
+                          - type: object
+                            properties:
+                              relayTaskIds:
+                                type: array
+                                description: 跨账号移动时产生的中转任务（同账号为空）
+                                items: { type: string }
+        "400":
+          description: |
+            `PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` / `PARAM_NAME_INVALID` /
+            `PARAM_CASE_COLLISION`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: "`SYS_BUSY`（同账号并发移动冲突）/ `SYS_IDEMPOTENCY_CONFLICT`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/copy:
+    post:
+      tags: [files]
+      summary: 复制（【评审 P0-03 整改】）
+      description: |
+        语义与 `/files/move` 对齐（`PARAM_MOVE_INTO_SELF` 同样用于「复制到自身子目录」）。
+        `cap.SupportsCopy=false` 时服务端降级为「下载 → 上传」，并在 `BatchResult` 中标注降级。
+        本请求**必须**携带 `Idempotency-Key`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [srcs, dst]
+              properties:
+                srcs: { type: array, items: { type: string }, minItems: 1 }
+                dst: { type: string }
+                conflictPolicy:
+                  type: string
+                  enum: [skip, overwrite, rename, ask]
+                  default: ask
+                recursive: { type: boolean, default: true }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "#/components/schemas/BatchResult"
+                          - type: object
+                            properties:
+                              degraded: { type: boolean, description: 无原生复制能力时为 true }
+        "400":
+          description: "`PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` / `PARAM_QUOTA_EXCEEDED`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /uploads:
+    post:
+      tags: [transfers]
+      summary: 创建上传任务（引用本地路径，不传文件内容）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [localPaths, targetPath]
+              properties:
+                localPaths: { type: array, items: { type: string } }
+                targetPath: { type: string }
+                overwrite: { type: string, enum: [skip, overwrite, rename], default: skip }
+                recursive: { type: boolean, default: true }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          batchId: { type: string }
+                          tasks: { type: array, items: { $ref: "#/components/schemas/TaskSummary" } }
+        "400":
+          description: "`PARAM_QUOTA_EXCEEDED` / `PARAM_FILE_TOO_LARGE` / `PARAM_NAME_INVALID`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /downloads:
+    post:
+      tags: [transfers]
+      summary: 创建下载任务
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paths, localDir]
+              properties:
+                paths: { type: array, items: { type: string } }
+                localDir: { type: string }
+                overwrite: { type: boolean, default: false }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          batchId: { type: string }
+                          tasks: { type: array, items: { $ref: "#/components/schemas/TaskSummary" } }
+        "507": { $ref: "#/components/responses/LocalDiskFull" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/search:
+    get:
+      tags: [files]
+      summary: 搜索（默认仅索引；deep=1 走服务端或递归扫描）
+      description: |
+        【评审 P2-03 整改 2026-11-14】单次返回上限统一为 **5000 条**
+        （与 SRS FR-28「超 5000 条截断」一致；SDD §7.3 的 SQL `LIMIT` 同源取该常量）。
+        命中数超过 5000 时 `truncated=true`，前端提示「结果过多，请缩小范围」。
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: scope
+          in: query
+          schema: { type: string, enum: [dir, account, all], default: account }
+        - $ref: "#/components/parameters/VirtualPath"
+        - name: deep
+          in: query
+          schema: { type: integer, enum: [0, 1], default: 0 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          items:
+                            type: array
+                            description: 最多 5000 条
+                            items: { $ref: "#/components/schemas/FileEntry" }
+                          truncated:
+                            type: boolean
+                            description: 命中数 > 5000 时为 true（`LIMIT 5001` 探测，取 5000 返回）
+                          maxResults:
+                            type: integer
+                            description: |
+                              截断阈值**回显**，恒为 5000（常量 `searchMaxResults`）。
+                              【评审 P2-03 整改 2026-11-14】SRS UAT-34 要求「接口与 UI 均可查阈值」，
+                              故由服务端回显而非前端硬编码；阈值变更时本字段随之变化，UAT 据此断言。
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  # ============================== transfers ==============================
+  /transfers:
+    get:
+      tags: [transfers]
+      summary: 传输任务列表（按组）
+      parameters:
+        - name: group
+          in: query
+          schema: { type: string, enum: [running, queued, done, failed] }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          items: { type: array, items: { $ref: "#/components/schemas/TransferTask" } }
+                          groups:
+                            type: object
+                            properties:
+                              running: { type: integer }
+                              queued: { type: integer }
+                              done: { type: integer }
+                              failed: { type: integer }
+                          nextCursor: { type: string }
+
+  /transfers/{taskId}:
+    parameters:
+      - name: taskId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [transfers]
+      summary: 任务详情
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/TransferTask" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /transfers/{taskId}/pause:
+    post:
+      tags: [transfers]
+      summary: 暂停（保留位图与会话，可续传）
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": &taskStateResp
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { state: { type: string } } }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /transfers/{taskId}/resume:
+    post:
+      tags: [transfers]
+      summary: 恢复
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": *taskStateResp
+
+  /transfers/{taskId}/cancel:
+    post:
+      tags: [transfers]
+      summary: 取消（尽力中断云端会话并清理临时文件）
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: deleteTemp
+          in: query
+          schema: { type: integer, enum: [0, 1], default: 1 }
+      responses:
+        "200": *taskStateResp
+
+  /transfers/{taskId}/retry:
+    post:
+      tags: [transfers]
+      summary: 重试（重置 retry_count）
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": *taskStateResp
+
+  /transfers/retry-all:
+    post:
+      tags: [transfers]
+      summary: 批量重试失败任务
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                filter:
+                  type: object
+                  properties:
+                    accountId: { type: string }
+                    code: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { retried: { type: integer } } }
+
+  /transfers/settings:
+    get:
+      tags: [transfers]
+      summary: 并发与限速配置（含各账号实际生效值）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/TransferSettings" }
+    patch:
+      tags: [transfers]
+      summary: 修改并发与限速（3 秒内生效）
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TransferSettings" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/TransferSettings" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  # ============================== sync ==============================
+  /sync/pause-all:
+    post:
+      tags: [sync]
+      summary: 暂停全部同步（【评审 P0-03 整改】FR-81 全局开关的契约载体）
+      description: |
+        暂停**所有**同步盘（等价于对每个根调用 `POST /sync-roots/{id}/pause`，但为原子操作）。
+        语义：① 不再派发新的同步动作；② 进行中的传输任务按「当前分片完成」后挂起
+        （不丢位图，可续传）；③ `pendingCount` 为**尚未处理的待同步条数**
+        （`sync_state` 中 `pending_upload`/`pending_download`/`uploading`/`downloading` 之和），
+        UI-4 横幅「剩余待处理 N 项」直接读该字段。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          pausedRoots:
+                            type: array
+                            description: 已被暂停的同步盘 ID 列表
+                            items: { type: string }
+                          pendingCount: { type: integer, description: 剩余待处理条数 }
+                          pausedAt: { type: integer, format: int64 }
+
+  /sync/resume-all:
+    post:
+      tags: [sync]
+      summary: 恢复全部同步（【评审 P0-03 整改】）
+      description: 与 `POST /sync/pause-all` 对称。只恢复因全局开关而暂停的根；用户单独暂停的根**不**被批量恢复（`pausedBy` 字段区分）。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          resumedRoots:
+                            type: array
+                            items: { type: string }
+                          pendingCount: { type: integer }
+                          pausedAt: { type: integer, format: int64, description: 本次恢复对应的暂停时刻，无则为 0 }
+
+  /sync-roots:
+    get:
+      tags: [sync]
+      summary: 同步盘列表
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/SyncRoot" }
+    post:
+      tags: [sync]
+      summary: 创建同步盘（返回影响面预览）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SyncRootCreate" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "#/components/schemas/SyncRoot"
+                          - type: object
+                            properties:
+                              impact:
+                                type: object
+                                properties:
+                                  toAdd: { type: integer }
+                                  toDelete: { type: integer }
+                                  toConflict: { type: integer }
+        "400":
+          description: |
+            `PARAM_LOCAL_NESTED` / `PARAM_LOCAL_SYSTEM_DIR` / `PARAM_LOCAL_NOT_WRITABLE` /
+            `PARAM_CLOUD_NOT_DIR` / `PARAM_CASE_COLLISION` / `PARAM_CACHE_INSIDE_SYNCROOT` /
+            `PARAM_CLOUD_NESTED`（【评审 P1-12 整改】同账号云端路径为已有同步盘云端路径的
+            父或子 → 拒绝；跨账号云端嵌套**允许**）/
+            `PARAM_FAMILY_RO`（【评审 P0-02 整改 2026-11-14】目标空间是**家庭云**（只读）：
+            仅允许 `direction=down_only`。选 `bidir`/`up_only` 时**必须在保存前拒绝**，
+            不得静默降级为 `down_only`——SRS FR-1C 明确要求「给明确提示」）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /sync-roots/{syncRootId}:
+    parameters:
+      - $ref: "#/components/parameters/SyncRootId"
+    get:
+      tags: [sync]
+      summary: 同步盘详情
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/SyncRoot" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [sync]
+      summary: 修改同步盘（部分更新，【评审 P2-05 整改】改用 SyncRootUpdate）
+      description: |
+        1.3.0 起请求体为 `SyncRootUpdate`：**全部字段可选**，且**不含** `cloudPath`/`localPath`。
+        改路径等于换绑（会产生影响面与数据风险），走独立端点并复用确认流：
+        `POST /sync-roots/{id}/direction` 同级的新路径变更端点（V1.x 交付；MVP 内先解绑再创建）。
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SyncRootUpdate" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/SyncRoot" }
+        "400":
+          description: |
+            与创建同源：`PARAM_LOCAL_NESTED` / `PARAM_CLOUD_NESTED` / `PARAM_FAMILY_RO` /
+            `PARAM_CASE_COLLISION` / `PARAM_OUT_OF_RANGE`。
+            **`PARAM_FAMILY_RO`（【评审 P0-02 整改】）**：家庭云同步盘只允许 `down_only`，
+            把 `direction` 改成 `bidir`/`up_only` 时必须 400 拒绝，**不得静默降级**。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+    delete:
+      tags: [sync]
+      summary: 解绑同步盘
+      parameters:
+        - name: mode
+          in: query
+          schema: { type: string, enum: [unbind, purgeCache], default: unbind }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { removed: { type: boolean } } }
+
+  /sync-roots/{syncRootId}/pause:
+    post:
+      tags: [sync]
+      summary: 暂停同步
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      responses:
+        "200": *taskStateResp
+
+  /sync-roots/{syncRootId}/resume:
+    post:
+      tags: [sync]
+      summary: 恢复同步
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      responses:
+        "200": *taskStateResp
+
+  /sync-roots/{syncRootId}/reconcile:
+    post:
+      tags: [sync]
+      summary: 触发对账（full=首次全量，repair=重建索引）
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [full, repair], default: full }
+      responses:
+        "202":
+          description: 已受理
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { jobId: { type: string } } }
+        "409":
+          description: "`SYS_BUSY`：已有对账在运行"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /sync-roots/{syncRootId}/reconcile/progress:
+    get:
+      tags: [sync]
+      summary: 对账进度
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ReconcileProgress" }
+
+  /sync-roots/{syncRootId}/reconcile/pause:
+    post:
+      tags: [sync]
+      summary: 暂停对账（【评审 P0-03 整改】FR-37「对账可暂停/续跑」+ UI-5 暂停按钮）
+      description: |
+        语义：不再开始新的对账批次，当前批次（按目录）执行完后挂起。
+        **已完成的扫描进度被保留**（`ReconcileProgress.phase=paused`），
+        续跑时从断点继续，不重新扫描已完成目录（重复扫描请求数差异 ≤5%）。
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ReconcileProgress" }
+        "409":
+          description: "`SYS_INVALID_STATE`：当前没有运行中的对账"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /sync-roots/{syncRootId}/reconcile/resume:
+    post:
+      tags: [sync]
+      summary: 续跑对账（【评审 P0-03 整改】）
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ReconcileProgress" }
+        "409":
+          description: "`SYS_INVALID_STATE`：当前不是 paused 状态"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /sync-roots/{syncRootId}/direction:
+    post:
+      tags: [sync]
+      summary: 切换同步方向（需确认 + 本地独有文件处理策略）
+      description: |
+        危险操作（【评审 P0-04 整改】）。**家庭云同步盘（只读空间）本端点直接 400 `PARAM_FAMILY_RO`**，
+        不进入确认流——只读空间的可用方向只有 `down_only`，切换到其他方向在语义上不成立
+        （【评审 P0-02 整改 2026-11-14】）。
+        未携带 `confirmToken` 时返回 **403 `SYS_CONFIRM_REQUIRED`**，
+        `data` 为 `ConfirmChallenge`，其 `impact` 描述该方向切换将影响的文件数与字节数。
+        前端确认后带 `confirmToken` 重放；token 单次有效 10 分钟、绑定影响面摘要，
+        影响面变化返回 **409 `SYS_CONFIRM_STALE`**。（1.2.0 的 428 语义并入 403。）
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [direction]
+              properties:
+                direction: { type: string, enum: [bidir, up_only, down_only] }
+                localOnlyStrategy: { type: string, enum: [upload, discard, keep_both] }
+                confirmToken:
+                  type: string
+                  description: 由 403 响应的 `ConfirmChallenge.confirmToken` 获取；单次有效
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { estimatedChanged: { type: integer } } }
+        "400":
+          description: |
+            `PARAM_FAMILY_RO`（家庭云同步盘只读，不允许切到 `bidir`/`up_only`）/
+            `PARAM_INVALID`（`localOnlyStrategy` 缺失或非法）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "403":
+          description: |
+            `SYS_CONFIRM_REQUIRED`：需先确认影响面。`data` = `ConfirmChallenge`
+            `{confirmToken, expiresAt, impact:{files,bytes,sample[]}, confirmWord?, reason}`
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ConfirmChallenge" }
+        "409":
+          description: "`SYS_CONFIRM_STALE`：影响面已变化，请重新获取 challenge"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /sync-entries:
+    get:
+      tags: [sync]
+      summary: 条目同步状态列表（含状态计数徽标）
+      parameters:
+        - name: syncRootId
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          description: 按同步状态过滤（11 态，【评审 P3-02 整改】引用 SyncStateEnum）
+          schema: { $ref: "#/components/schemas/SyncStateEnum" }
+        - name: path
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          items: { type: array, items: { $ref: "#/components/schemas/SyncEntry" } }
+                          counts:
+                            type: object
+                            additionalProperties: { type: integer }
+                          nextCursor: { type: string }
+
+  /sync-entries/{nodeId}/retry:
+    post:
+      tags: [sync]
+      summary: 单条重试
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200": *taskStateResp
+
+  /sync-entries/{nodeId}/ignore:
+    post:
+      tags: [sync]
+      summary: 忽略该条目
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200": *taskStateResp
+
+  /sync-entries/{nodeId}/unignore:
+    post:
+      tags: [sync]
+      summary: 取消忽略
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        "200": *taskStateResp
+
+  /conflicts:
+    get:
+      tags: [sync]
+      summary: 冲突列表
+      parameters:
+        - name: syncRootId
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { type: string, enum: [open, resolved, ignored], default: open }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Conflict" }
+
+  /conflicts/{conflictId}/resolve:
+    post:
+      tags: [sync]
+      summary: 裁决冲突
+      parameters:
+        - name: conflictId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [resolution]
+              properties:
+                resolution: { type: string, enum: [local_win, cloud_win, keep_both, ignore] }
+      responses:
+        "200": *taskStateResp
+        "410":
+          description: "`SYS_CONFLICT_GONE`：冲突已被其他操作消除"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  # ============================== cache ==============================
+  /cache/pins:
+    post:
+      tags: [cache]
+      summary: 钉住/预取（【评审 P0-03 整改】FR-45 钉住列表与过期时间）
+      description: |
+        钉住的条目在缓存淘汰中**永不被淘汰**（SDD §8.3 `pin` 分支）。
+        `expireAt` 缺省 = 永久钉住；到期后由淘汰器恢复正常打分并写 `sync_state.pin_expire_at=0`。
+        钉住会立即触发一次回源（预取），因此可能返回 507 `LOCAL_DISK_FULL`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paths]
+              properties:
+                paths:
+                  type: array
+                  items: { type: string }
+                  description: 虚拟路径列表（支持目录，表示递归钉住该子树）
+                expireAt:
+                  type: integer
+                  format: int64
+                  description: 过期时刻（Unix 毫秒）；缺省 = 永久
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "#/components/schemas/BatchResult"
+                          - type: object
+                            properties:
+                              pinExpireAt:
+                                type: integer
+                                format: int64
+                                description: 生效的过期时刻；0 = 永久
+        "400":
+          description: "`PARAM_OUT_OF_RANGE`（expireAt 早于当前时刻）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "507": { $ref: "#/components/responses/LocalDiskFull" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /cache/pins/{path}:
+    delete:
+      tags: [cache]
+      summary: 取消钉住（【评审 P0-03 整改】）
+      description: |
+        `path` 是**虚拟路径**，必须 **URL 编码（percent-encoding，RFC 3986）**：
+        先按 UTF-8 编码，再对保留字符（`/` 除外的 `%`、`#`、`?`、`&`、`+`、空格、非 ASCII 字节）
+        逐个转义为 `%XX`。示例：虚拟路径 `/aliyun/个人盘/需求 文档.docx`
+        → `/cache/pins/%2Faliyun%2F%E4%B8%AA%E4%BA%BA%E7%9B%98%2F%E9%9C%80%E6%B1%82%20%E6%96%87%E6%A1%A3.docx`
+        （服务端按 `URL.PathUnescape` 还原；**不使用** `+` 表示空格）。
+      parameters:
+        - name: path
+          in: path
+          required: true
+          description: URL 编码后的虚拟路径（含前导 `/`，整体编码为单段）
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { removed: { type: integer } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /cache/status:
+    get:
+      tags: [cache]
+      summary: 缓存水位与占用分析
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CacheStatus" }
+
+  /cache/settings:
+    patch:
+      tags: [cache]
+      summary: 修改缓存目录/上限/淘汰策略
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                root: { type: string }
+                limitBytes: { type: integer, format: int64, minimum: 1073741824, maximum: 2199023255552 }
+                policy: { type: string, enum: [lru, lfu, hybrid] }
+                weights:
+                  type: object
+                  properties:
+                    w1: { type: number }
+                    w2: { type: number }
+                    w3: { type: number }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          used: { type: integer, format: int64 }
+                          limit: { type: integer, format: int64 }
+                          evictPreview:
+                            type: object
+                            properties:
+                              bytes: { type: integer, format: int64 }
+                              entries: { type: integer }
+        "400":
+          description: "`PARAM_CACHE_INSIDE_SYNCROOT` / `PARAM_OUT_OF_RANGE`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /cache/evict:
+    post:
+      tags: [cache]
+      summary: 手动清理（只删内容，保留占位与索引）
+      description: |
+        危险操作二次确认（【评审 P0-04 整改 2026-11-14】）：未携带 `confirmToken` 时返回
+        **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`（`impact` 给出将释放的
+        文件数与字节数）。前端确认后带 `confirmToken` 重放；token 单次有效 10 分钟、
+        绑定影响面摘要，影响面变化返回 **409 `SYS_CONFIRM_STALE`**。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scope]
+              properties:
+                scope: { type: string, enum: [all, syncRoot, olderThan, largerThan] }
+                value: { type: string }
+                confirmToken: { type: string, description: 由 403 响应的 ConfirmChallenge 获取 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          freedBytes: { type: integer, format: int64 }
+                          entries: { type: integer }
+                          skipped: { type: integer }
+        "403":
+          description: |
+            `SYS_CONFIRM_REQUIRED`：需二次确认。`data` = `ConfirmChallenge`
+            `{confirmToken, expiresAt, impact:{files,bytes,sample[]}}`
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ConfirmChallenge" }
+        "409":
+          description: "`SYS_CONFIRM_STALE`：影响面已变化，请重新获取 challenge"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /cache/hydrate:
+    post:
+      tags: [cache]
+      summary: 手动回源（预热）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { taskId: { type: string } } }
+        "507": { $ref: "#/components/responses/LocalDiskFull" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /cache/release:
+    post:
+      tags: [cache]
+      summary: 释放指定文件的本地内容（脱水）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [paths]
+              properties:
+                paths: { type: array, items: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { freedBytes: { type: integer, format: int64 } } }
+
+  /cache/verify:
+    post:
+      tags: [cache]
+      summary: 启动缓存完整性校验
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [quick, full], default: quick }
+      responses:
+        "202":
+          description: 已受理
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { jobId: { type: string } } }
+
+  /cache/verify/{jobId}:
+    parameters:
+      - name: jobId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [cache]
+      summary: 校验进度
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          phase: { type: string }
+                          checked: { type: integer }
+                          inconsistent: { type: integer }
+                          etaMs: { type: integer, format: int64 }
+    delete:
+      tags: [cache]
+      summary: 取消校验任务（【评审 P0-03 整改】FR-47「校验可取消」+ UI-8 取消按钮）
+      description: |
+        取消运行中的校验作业：停止扫描、释放句柄、把已发现的 `inconsistent` 结果**保留**
+        （不丢弃已完成的纠正动作），作业状态转 `canceled`。
+        作业已结束（done/failed/canceled）时返回 409 `SYS_INVALID_STATE`。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          jobId: { type: string }
+                          phase: { type: string, enum: [canceled] }
+                          checked: { type: integer }
+                          inconsistent: { type: integer }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`SYS_INVALID_STATE`：作业已结束，无法取消"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  # ============================== mounts ==============================
+  /mounts:
+    get:
+      tags: [mounts]
+      summary: 映射盘列表
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/Mount" }
+    post:
+      tags: [mounts]
+      summary: 新建映射（并尝试挂载）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cloudPath, driveLetter]
+              properties:
+                cloudPath: { type: string }
+                driveLetter: { type: string, example: "Y" }
+                volumeLabel: { type: string }
+                mode: { type: string, enum: [ro, rw], default: rw }
+                autoMount: { type: boolean, default: true }
+                cacheLimit: { type: integer, format: int64, default: -1 }
+                fallbackLetters: { type: array, items: { type: string } }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Mount" }
+        "400":
+          description: "`PARAM_LETTER_IN_USE` / `SYS_MAX_MOUNTS`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "424":
+          description: "`SYS_WINFSP_MISSING`：需先安装 WinFsp"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /mounts/letters:
+    get:
+      tags: [mounts]
+      summary: 可用盘符
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          used: { type: array, items: { type: string } }
+                          available: { type: array, items: { type: string } }
+
+  /mounts/{mountId}:
+    parameters:
+      - name: mountId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      tags: [mounts]
+      summary: 修改映射（切换模式需卸载重挂 ≤2s）
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [ro, rw] }
+                autoMount: { type: boolean }
+                fallbackLetters: { type: array, items: { type: string } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/Mount" }
+    delete:
+      tags: [mounts]
+      summary: 卸载并删除映射
+      parameters:
+        - name: purgeCache
+          in: query
+          schema: { type: integer, enum: [0, 1], default: 0 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { releasedLetter: { type: string } } }
+        "500":
+          description: "`SYS_UNMOUNT_STUCK`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+
+  /mounts/{mountId}/mount:
+    post:
+      tags: [mounts]
+      summary: 挂载
+      parameters:
+        - name: mountId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": *taskStateResp
+        "424": { description: "`SYS_WINFSP_MISSING`" }
+
+  /mounts/{mountId}/unmount:
+    post:
+      tags: [mounts]
+      summary: 卸载（保留配置）
+      parameters:
+        - name: mountId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": *taskStateResp
+
+  # ============================== settings / audit ==============================
+  /settings:
+    get:
+      tags: [settings]
+      summary: 全量设置（含默认值、取值范围、是否需重启）
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          items: { type: array, items: { $ref: "#/components/schemas/SettingItem" } }
+    patch:
+      tags: [settings]
+      summary: 修改设置（返回生效回显与需重启项）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          applied: { type: object, additionalProperties: true }
+                          restartRequired: { type: array, items: { type: string } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /audit:
+    get:
+      tags: [settings]
+      summary: 用户操作审计
+      parameters:
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: to
+          in: query
+          schema: { type: integer, format: int64 }
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          items:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                id: { type: integer }
+                                action: { type: string }
+                                target: { type: string }
+                                detail: { type: string }
+                                at: { type: integer, format: int64 }
+                          nextCursor: { type: string }
+
+  /proxy/test:
+    get:
+      tags: [settings]
+      summary: 代理连通性测试
+      parameters:
+        - name: mode
+          in: query
+          schema: { type: string, enum: [system, custom, direct] }
+        - name: url
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          ok: { type: boolean }
+                          statusCode: { type: integer }
+                          durMs: { type: integer, format: int64 }
+                          target: { type: string }
+
+  # ===================== drivers / hosts / spaces（v1.1.0 追加） =====================
+  /drivers/{driveId}:
+    get:
+      tags: [accounts]
+      summary: 驱动详情（含来源与许可证、准入结论、分级、风险等级）
+      parameters:
+        - $ref: "#/components/parameters/DriveId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/DriverDetail" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /drivers/{driveId}/reset-breaker:
+    post:
+      tags: [accounts]
+      summary: 手动清除驱动熔断（替代 1.1.0 的「重启宿主」）
+      description: |
+        驱动连续 3 次 panic 后被熔断 30 分钟（增量设计 §4.4 C2）。
+        用户可在此手动清除熔断，下一次调用会重新尝试；若再次 panic 则重新计数。
+        该端点是 1.2.0 删除 `/driver-hosts/{hostId}/restart` 后的功能等价物。
+      parameters:
+        - $ref: "#/components/parameters/DriveId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          driveId: { type: string }
+                          breakerState: { type: string, enum: [closed, open, half_open] }
+                          panicCount: { type: integer }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  # ============================== compliance (1.2.0 新增) ==============================
+  /compliance/source:
+    get:
+      tags: [system]
+      summary: 开源合规信息（AGPL-3.0 义务 O-3 的机器可读入口）
+      description: |
+        返回本构建的许可证、版本、Corresponding Source 获取方式与校验值。
+        「设置→关于」「关于页」「Web UI 常驻角标」三处入口都读这个端点（增量设计 §3.10 O-3）。
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ComplianceSource" }
+
+  /accounts/{id}/spaces:
+    get:
+      tags: [accounts]
+      summary: 账号下的并列空间（个人云/家庭云等），含各空间配额与能力
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+        - name: refresh
+          in: query
+          description: 1 = 强制刷新配额（忽略 10 分钟缓存）
+          schema: { type: integer, enum: [0, 1], default: 0 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/AccountSpace" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /accounts/{id}/auth-probe:
+    post:
+      tags: [accounts]
+      summary: 手动触发凭证探测 / 「已完成验证」后重新检测
+      description: |
+        仅对有意义的驱动生效（`credKind=session_cookie`）。
+        `trigger=after_user_verification` 表示用户在浏览器完成人工验证后回到客户端点「已完成验证」，
+        此时不做自动循环重试（FR-1D 异常边界第 2 条）。
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                trigger:
+                  type: string
+                  enum: [manual, after_user_verification]
+                  default: manual
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/AuthProbeResult" }
+        "401":
+          description: "`AUTH_*` / `AUTH_CAPTCHA_REQUIRED`（人工验证，见 responses/AuthCaptchaRequired）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /capability-matrix:
+    get:
+      tags: [accounts]
+      summary: 跨驱动／跨账号能力矩阵（含每项「不支持」的替代方案文案）
+      parameters:
+        - name: accountIds
+          in: query
+          description: 逗号分隔的账号 ID，最多 5 个；空 = 全部账号
+          schema: { type: string }
+        - name: driveIds
+          in: query
+          description: 逗号分隔的驱动 ID；空 = 全部驱动
+          schema: { type: string }
+        - name: includeUnavailable
+          in: query
+          description: 1 = 包含未安装/不可用的驱动（UI 用于展示「可安装」）
+          schema: { type: integer, enum: [0, 1], default: 0 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          rows: { type: array, items: { $ref: "#/components/schemas/CapabilityRow" } }
+                          generatedAt: { type: integer, format: int64 }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+components:
+  securitySchemes:
+    localToken:
+      type: apiKey
+      in: header
+      name: X-CSD-Token
+      description: 可选。启用后由托盘「打开控制台」注入 URL fragment，前端存 sessionStorage。
+
+  parameters:
+    AccountId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    SyncRootId:
+      name: syncRootId
+      in: path
+      required: true
+      schema: { type: string }
+    DriveId:
+      name: driveId
+      in: path
+      required: true
+      schema: { type: string, example: aliyun }
+    VirtualPath:
+      name: path
+      in: query
+      required: true
+      description: 虚拟路径，如 `/aliyun/个人盘/项目/需求.docx`
+      schema: { type: string }
+    Cursor:
+      name: cursor
+      in: query
+      description: 不透明游标，空表示首页；禁止用偏移量
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, default: 200, minimum: 1, maximum: 1000 }
+
+  responses:
+    BadRequest:
+      description: 参数错误（`PARAM_*`）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+    Unauthorized:
+      description: 认证失败（`AUTH_*`）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+    Forbidden:
+      description: 权限不足或只读（`PERM_*`）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+    NotFound:
+      description: 未找到（`CLOUD_NOT_FOUND`；**驱动未知亦用此码**，【评审 P1-09 整改】旧的驱动未知码已删除）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+    Conflict:
+      description: 状态冲突（`SYS_INVALID_STATE` / `SYS_BUSY` / `SYS_CONFIRM_STALE` / `SYS_IDEMPOTENCY_CONFLICT`）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+    LocalDiskFull:
+      description: 本地磁盘不足（`LOCAL_DISK_FULL`）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+    UpstreamError:
+      description: 云盘侧错误（`NET_*` / `LIMIT_*` / `CLOUD_*`）
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Envelope" }
+
+    # ---- 1.3.0 新增通用响应（【评审 P1-09 整改】）----
+    DriverPanic:
+      description: |
+        **503**：驱动内部错误（`DRIVER_PANIC` / `DRIVER_PANIC_DISABLED`）。
+        - `DRIVER_PANIC`：本次调用被 `SafeCall` 隔离（驱动 panic 已被 recover），可**立即重试 1 次**；
+        - `DRIVER_PANIC_DISABLED`：该驱动连续 3 次 panic 已被熔断 **30 分钟**，
+          期间所有调用立即失败；用户可通过 `POST /drivers/{driveId}/reset-breaker` 手动清除，
+          或等待半开探测自动恢复。
+        语义为「暂时不可用、稍后可恢复」，故用 503 而非 500（增量设计 §9.3 的族映射）。
+        `data` 含 `{driveId, breakerState, retryAfterMs}` 供前端分支。
+        熔断维度是 **(drive_id, account_id)**：同一驱动的另一个账号不受影响（【评审 P2-08 整改】）。
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Envelope"
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      driveId: { type: string }
+                      breakerState: { type: string, enum: [open, half_open] }
+                      retryAfterMs: { type: integer, format: int64, description: 熔断剩余冷却时间 }
+    AuthCaptchaRequired:
+      description: |
+        **401**：`AUTH_CAPTCHA_REQUIRED`（服务端要求人工验证：验证码/滑块）。
+        与 `AUTH_EXPIRED` 的差别只在干预方式——本码要求用户在**浏览器**完成验证后
+        回到客户端点「已完成验证」（对应 `POST /accounts/{id}/auth-probe`
+        的 `trigger=after_user_verification`）。
+        `data` 含 `{accountId, verifyUrl, suggestsBrowserVerify:true}`。
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Envelope"
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      accountId: { type: string }
+                      verifyUrl: { type: string, nullable: true }
+                      suggestsBrowserVerify: { type: boolean }
+    RateLimited:
+      description: |
+        **429**：`LIMIT_*`，含 1.3.0 起新增的 `LIMIT_TEMP_BLOCKED`
+        （服务端短时封禁，按 `Retry-After` 退避，最多 3 次）。
+        `data` 含 `{retryAfterMs, accountId, tempBlocked}`。
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Envelope"
+              - type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      retryAfterMs: { type: integer, format: int64 }
+                      accountId: { type: string, nullable: true }
+                      tempBlocked: { type: boolean, description: true = LIMIT_TEMP_BLOCKED }
+
+  schemas:
+    Envelope:
+      type: object
+      required: [code, message, traceId]
+      properties:
+        code:
+          oneOf:
+            - type: integer
+              enum: [0]
+            - type: string
+          description: |
+            0 表示成功；否则为 SRS §7.3 的九族错误码（【评审 P1-09/P2-01 整改】本表为**全库唯一清单**）：
+            - `NET_*` → 502：`NET_TIMEOUT` `NET_DNS` `NET_TLS` `NET_RESET`
+            - `AUTH_*` → 401：`AUTH_EXPIRED` `AUTH_INVALID_GRANT` `AUTH_FAILED`
+              **`AUTH_CAPTCHA_REQUIRED`（1.3.0 新增）** **`AUTH_SSE_TOKEN_INVALID`（1.3.0 新增）**
+            - `LIMIT_*` → 429：`LIMIT_RATE_429` **`LIMIT_TEMP_BLOCKED`（1.3.0 新增）**
+            - `PERM_*` → 403：`PERM_READONLY`（子码 `space_readonly`）`PERM_DENIED`
+            - `PARAM_*` → 400：`PARAM_INVALID` `PARAM_NAME_INVALID` `PARAM_NAME_RESERVED`
+              `PARAM_PATH_TOO_LONG` `PARAM_QUOTA_EXCEEDED` `PARAM_FILE_TOO_LARGE`
+              `PARAM_LOCAL_NESTED` **`PARAM_CLOUD_NESTED`（1.3.0 新增）**
+              `PARAM_MOVE_INTO_SELF` **`PARAM_OUT_OF_RANGE`（1.3.0 补登记）**
+              **`PARAM_FAMILY_RO`（1.3.0 新增：家庭云只读空间方向非法）**
+              （旧的驱动未知码与 PARAM 前缀确认码已**删除**，见 SDD §12.1 新旧对照表）
+            - `CLOUD_*` → 4xx/5xx 透传：`CLOUD_NOT_FOUND`（**驱动未知亦用此码，404**）
+              `CLOUD_CONFLICT` `CLOUD_BUSINESS_UNMAPPED`（兜底码，附 `bizCode`）
+            - `LOCAL_*` → 507/500：`LOCAL_DISK_FULL` `LOCAL_FILE_LOCKED`
+            - `DRIVER_*` → **503**：`DRIVER_PROTOCOL_CHANGED`（400 语义的特殊子类，按 503 返回）
+              **`DRIVER_PANIC`** **`DRIVER_PANIC_DISABLED`**（1.3.0 新增，见 `responses/DriverPanic`）
+            - `SYS_*` → 409/500：`SYS_INVALID_STATE` `SYS_BUSY` `SYS_CONFLICT_GONE`
+              `SYS_CSRF_MISMATCH` `SYS_INDEX_CORRUPT` `SYS_DB_MIGRATION_FAILED`
+              `SYS_UNMOUNT_STUCK` `SYS_WINFSP_MISSING` `SYS_MAX_MOUNTS`
+              **`SYS_CONFIRM_REQUIRED`（403）** **`SYS_CONFIRM_STALE`（409）**
+              **`SYS_IDEMPOTENCY_CONFLICT`（409）**
+        message: { type: string }
+        traceId: { type: string }
+        data: { nullable: true }
+
+    # ---- 1.3.0 新增：危险操作确认流（【评审 P0-04 整改】）----
+    ConfirmChallenge:
+      type: object
+      description: |
+        危险操作（`/files/delete`、`/cache/evict`、`/sync-roots/{id}/direction`）在
+        403 `SYS_CONFIRM_REQUIRED` / 409 `SYS_CONFIRM_STALE` 响应的 `data` 中返回。
+        前端两步闭环：**首次调用拿本对象 → 用户确认 → 带 `confirmToken` 重放**。
+      required: [confirmToken, expiresAt, impact]
+      properties:
+        confirmToken:
+          type: string
+          description: |
+            单次有效令牌（首次使用后立即失效）。有效期 **10 分钟**。
+            **绑定影响面摘要** `sha256(sorted(paths) + count + bytes)`：
+            重放时若实际影响面与该摘要不符（期间文件被增删），返回 409 `SYS_CONFIRM_STALE`。
+        expiresAt: { type: integer, format: int64, description: 过期时刻（Unix 毫秒） }
+        impact: { $ref: "#/components/schemas/ConfirmImpact" }
+        confirmWord:
+          type: string
+          nullable: true
+          description: |
+            需用户**手工输入**的确认词（SRS FR-24）。仅 `mode=permanent` 删除与
+            `mode=purgeCache` 解绑时下发；为空表示本操作无需手输。
+            前端**禁止自造确认词文案**，必须原样展示本字段。
+        reason:
+          type: string
+          description: |
+            一句话人类可读说明，直接用作确认框副标题（含「只删本地内容，云端不受影响」
+            这类风险边界说明），避免前端按端点 switch 拼文案。
+
+    ConfirmImpact:
+      type: object
+      description: 影响面摘要（UI 用它渲染「将删除 N 个文件 / 释放 M 字节」）
+      properties:
+        files: { type: integer, description: 受影响文件/目录条目数 }
+        bytes: { type: integer, format: int64, description: 合计字节数；未知为 -1 }
+        sample:
+          type: array
+          description: 抽样路径（最多 10 条，供 UI 展示「含 xxx.docx」）
+          items: { type: string }
+
+    # ---- 1.3.0 新增：SSE 一次性令牌（【评审 P1-01 整改】）----
+    StreamToken:
+      type: object
+      description: |
+        `POST /events/token` 的响应。30 秒有效、单次使用、绑定客户端 IP+UA 哈希。
+        前端每次（重）连接 SSE 前重新申请；服务端日志只记录令牌前 6 位。
+      required: [streamToken, expiresAt]
+      properties:
+        streamToken: { type: string }
+        expiresAt: { type: integer, format: int64 }
+        ipBound: { type: boolean, description: 恒为 true（绑定签发时客户端 IP） }
+
+    Health:
+      type: object
+      properties:
+        status: { type: string, enum: [ok, degraded, starting, stopping] }
+        uptimeMs: { type: integer, format: int64 }
+        version: { type: string }
+
+    SystemInfo:
+      type: object
+      properties:
+        os: { type: string, example: "Windows 11 23H2 x64" }
+        winfsp: { $ref: "#/components/schemas/WinFspInfo" }
+        port: { type: integer }
+        providerId: { type: string }
+        dbVersion: { type: integer }
+        cacheRoot: { type: string }
+        dataDir: { type: string }
+        placeholderEngine: { type: string, enum: [cfapi, winfsp_junction, hydrate_on_open] }
+
+    WinFspInfo:
+      type: object
+      properties:
+        installed: { type: boolean }
+        version: { type: string, nullable: true }
+
+    Metrics:
+      type: object
+      properties:
+        transfer:
+          type: object
+          properties:
+            upBps: { type: integer, format: int64 }
+            downBps: { type: integer, format: int64 }
+            queueDepth: { type: integer }
+            running: { type: integer }
+        cache:
+          type: object
+          properties:
+            usedBytes: { type: integer, format: int64 }
+            limitBytes: { type: integer, format: int64 }
+            hitRate7d: { type: number }
+        errors:
+          type: object
+          additionalProperties: { type: integer }
+        drives:
+          type: array
+          items:
+            type: object
+            properties:
+              driveId: { type: string }
+              p95LatencyMs: { type: integer }
+              errorRate: { type: number }
+              rateLimitCount: { type: integer }
+
+    DriverInfo:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        authKinds:
+          type: array
+          items: { type: string, enum: [QRCode, OAuthCode, BasicAuth, BearerToken, CookieString] }
+        iconSvg: { type: string }
+        caps: { $ref: "#/components/schemas/Capability" }
+
+    Capability:
+      type: object
+      description: 驱动能力声明（一等公民，上层只按此分支）
+      properties:
+        driveId: { type: string }
+        driveVer: { type: string }
+        supportsMultipart: { type: boolean }
+        minChunkSize: { type: integer, format: int64 }
+        maxChunkSize: { type: integer, format: int64 }
+        chunkSizeAlignment: { type: integer, format: int64 }
+        maxChunks: { type: integer }
+        maxFileSize: { type: integer, format: int64 }
+        requireUniformChunks: { type: boolean }
+        singleShotMaxSize: { type: integer, format: int64 }
+        supportsRange: { type: boolean }
+        rangeGranularity: { type: integer, format: int64 }
+        supportsMove: { type: boolean }
+        supportsCopy: { type: boolean }
+        supportsRename: { type: boolean }
+        supportsMkdir: { type: boolean }
+        supportsHash: { type: boolean }
+        hashAlgo: { type: string }
+        supportsRapidUpload: { type: boolean }
+        supportsQuota: { type: boolean }
+        supportsTrash: { type: boolean }
+        supportsDelta: { type: boolean }
+        supportedDeltaKinds:
+          type: array
+          description: |
+            【评审 P3-03 整改 2026-11-14】真实增量源（`DeltaSource.Kind()=provider`）支持的变更类型。
+            `supportsDelta=false` 时为空数组；走 `SnapshotDelta`（扫描式对账）的驱动亦为空数组，
+            因为其变更类型由 `DeltaBatch{Added,Modified,Removed}` 语义决定、与驱动无关。
+            T-43（OneDrive）声明 `[create, modify, delete, rename]`。
+          items: { type: string, enum: [create, modify, delete, rename] }
+        supportsSearch: { type: boolean }
+        maxConcurrentUpload: { type: integer }
+        maxConcurrentDownload: { type: integer }
+        maxConcurrentMeta: { type: integer }
+        rateLimitHints:
+          type: object
+          properties:
+            queriesPerSecond: { type: integer }
+            burst: { type: integer }
+            retryAfterCodes: { type: array, items: { type: integer } }
+            businessCodes: { type: array, items: { type: string } }
+            dailyQuotaBytes: { type: integer, format: int64 }
+        caseSensitive: { type: boolean }
+        maxPathLen: { type: integer }
+        illegalNameChars: { type: string }
+        reservedNames: { type: array, items: { type: string } }
+        mTimesPrecisionSec: { type: integer }
+        eventualConsistency: { type: boolean }
+        # ---- v1.1.0 追加（全部可选；覆盖 6 组新语义）----
+        spaces:
+          type: array
+          description: |
+            账号下的并列根（多空间驱动非空）。空数组 = 单空间驱动，虚拟路径第 3 段固定为「根目录」。
+            `pathSegment` 是虚拟路径的第 3 段，**不随展示名（如家庭组名）变化**。
+          items: { $ref: "#/components/schemas/SpaceSpec" }
+        supportsMultiSpace: { type: boolean, description: "= len(spaces) > 1，供 UI 快速判定" }
+        speedTieredByMembership: { type: boolean, description: "速率是否受会员等级限制；true 时 UI 必须展示「受服务商限速」标注" }
+        expectedSpeedBps: { type: integer, format: int64, description: "非会员/未提级时的预期速率量级；0 = 未知" }
+        membershipProbeable: { type: boolean, description: "能否判定会员状态；false 时徽标显示「未知」而不猜测" }
+        protocolContract: { type: string, enum: [public, community_verified, undocumented] }
+        accessMode:
+          type: string
+          enum: [official_api, qr_oauth, private_client, cookie_web, standard_protocol]
+        riskLevel: { type: string, enum: [low, medium, high] }
+        capabilityScope:
+          type: string
+          enum: [account, space]
+          description: space = 能力按空间不同（如家庭云只读），此时应以 /accounts/{id}/spaces 的 caps 为准
+
+    AuthSession:
+      type: object
+      properties:
+        sessionId: { type: string }
+        qrPngBase64: { type: string, nullable: true }
+        qrContent: { type: string, nullable: true }
+        expiresAt: { type: integer, format: int64 }
+        status: { type: string, enum: [pending, scanned, authorized, denied, expired, failed] }
+
+    Account:
+      type: object
+      properties:
+        id: { type: string }
+        driveId: { type: string }
+        alias: { type: string }
+        nickname: { type: string }
+        avatarUrl: { type: string }
+        status:
+          type: string
+          enum: [normal, restricted, need_reauth, disabled, network_error, captcha_required, temp_blocked, protocol_changed]
+        statusDetail: { type: string }
+        readonly: { type: boolean }
+        quota: { $ref: "#/components/schemas/Quota" }
+        caps: { $ref: "#/components/schemas/Capability" }
+        counts:
+          type: object
+          properties:
+            syncRoots: { type: integer }
+            mounts: { type: integer }
+            pending: { type: integer }
+        # ---- v1.1.0 追加（全部可选）----
+        credKind:
+          type: string
+          enum: [refresh_token, static_secret, session_cookie]
+          description: |
+            refresh_token = 有 refresh 语义（阿里/百度/OneDrive）；
+            static_secret = 长期静态凭据（WebDAV/S3/SFTP）；
+            session_cookie = 无 refresh 语义，走主动探测 + 重新授权（天翼/微云等）。
+        authState:
+          type: string
+          deprecated: true
+          description: |
+            **1.3.0 起废弃**（【评审 P2-04 整改 2026-11-14】）：与 `status` 合并为**单一八态字段**，
+            本字段恒等于 `status`，仅为兼容 1.0.0/1.1.0 读取方保留。
+            1.2.0 曾出现的 `probing`（探测进行中）**不再是一个状态**——它不改变账号可用性，
+            改为 `statusDetail.phase = "probing"` 的瞬时标注，因此不出现在任何枚举里。
+        protocol:
+          type: string
+          nullable: true
+          description: 同账号多协议驱动当前使用的协议（如 `189pc` / `189`）；单协议驱动为空
+        protocolLocked: { type: boolean, description: 用户手动锁定协议后不再自动切换 }
+        hostId:
+          type: string
+          nullable: true
+          deprecated: true
+          description: |
+            **1.2.0 起废弃**：驱动宿主进程已不存在（增量设计 §4），该字段恒为 null，仅为兼容 1.0.0/1.1.0 的读取方保留；
+            新代码请改用 `DriverDescriptor.health` / `DriverDetail.breakerState`。
+        membershipTier: { type: string, enum: [unknown, normal, vip] }
+        spaces:
+          type: array
+          items: { $ref: "#/components/schemas/SpaceSpec" }
+        lastProbeAt: { type: integer, format: int64, nullable: true }
+        createdAt: { type: integer, format: int64 }
+        updatedAt: { type: integer, format: int64 }
+
+    Quota:
+      type: object
+      properties:
+        total: { type: integer, format: int64, description: "-1 表示未知" }
+        used: { type: integer, format: int64 }
+        free: { type: integer, format: int64 }
+        fetchedAt: { type: integer, format: int64 }
+
+    DiagnoseReport:
+      type: object
+      properties:
+        totalMs: { type: integer, format: int64 }
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              step: { type: string, enum: [dns, tls, auth, quota, readwrite] }
+              ok: { type: boolean }
+              code: { type: string }
+              msg: { type: string }
+              suggest: { type: string }
+              durMs: { type: integer, format: int64 }
+
+    FileEntry:
+      type: object
+      properties:
+        nodeId: { type: integer, format: int64 }
+        path: { type: string }
+        name: { type: string }
+        localName: { type: string, nullable: true, description: 转义后的本地名（仅同步盘内） }
+        isDir: { type: boolean }
+        size: { type: integer, format: int64, description: "-1 表示未知" }
+        sizeKnown: { type: boolean }
+        mtimeCloud: { type: integer, format: int64 }
+        mtimeLocal: { type: integer, format: int64, nullable: true }
+        hashCloud: { type: string, nullable: true }
+        syncState: { $ref: "#/components/schemas/SyncStateEnum" }
+        transferState: { type: string }
+        progress: { type: integer }
+        cacheState: { $ref: "#/components/schemas/CacheStateEnum" }
+        cachedBytes: { type: integer, format: int64 }
+        pinExpireAt:
+          type: integer
+          format: int64
+          description: 【评审 P3-01 整改】钉住过期时刻（Unix 毫秒）；0 = 未钉住，-1 = 永久钉住
+        versionSeq:
+          type: integer
+          format: int64
+          description: |
+            【评审 P3-01 整改】版本序号（`nodes.version_seq`）——每次云端内容版本变化 +1。
+            与 `mtimeCloud` 配合判定「同一 mtime 但内容已替换」；也是缓存 key 的 `Version` 来源之一。
+        errorCode: { type: string, nullable: true }
+        errorDetail: { type: string, nullable: true }
+        readonly: { type: boolean }
+
+    FileList:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/FileEntry" } }
+        nextCursor: { type: string, nullable: true }
+        hasMore: { type: boolean }
+        total: { type: integer, format: int64, description: "-1 表示未知（仅 withTotal=1 时返回）" }
+        parentWritable: { type: boolean }
+
+    BatchResult:
+      type: object
+      properties:
+        succeeded: { type: array, items: { type: string } }
+        failed:
+          type: array
+          items:
+            type: object
+            properties:
+              path: { type: string }
+              code: { type: string }
+              msg: { type: string }
+
+    TaskSummary:
+      type: object
+      properties:
+        id: { type: string }
+        src: { type: string }
+        dst: { type: string }
+        size: { type: integer, format: int64 }
+
+    TransferTask:
+      type: object
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [upload, download, hydrate, preload, relay] }
+        priority: { type: integer }
+        accountId: { type: string }
+        name: { type: string }
+        direction: { type: string, enum: ["up", "down"] }
+        src: { type: string }
+        dst: { type: string }
+        size: { type: integer, format: int64 }
+        progress: { type: integer }
+        rateBps: { type: integer, format: int64 }
+        etaMs: { type: integer, format: int64, nullable: true }
+        state: { type: string, enum: [queued, running, paused, failed, done, canceled] }
+        attempt: { type: integer }
+        chunkCount: { type: integer }
+        chunkSize: { type: integer, format: int64 }
+        errorCode: { type: string, nullable: true }
+        errorDetail: { type: string, nullable: true }
+        nextRetryAt: { type: integer, format: int64, nullable: true }
+        batchId: { type: string, nullable: true }
+        createdAt: { type: integer, format: int64 }
+
+    TransferSettings:
+      type: object
+      description: |
+        【评审 P1-03 整改 2026-11-14】FR-64 要求「上传/下载**独立**并发 + 全局与单任务限速」，
+        1.2.0 只有合并的 `globalConcurrency` 无法表达。1.3.0 起闸门为 **2×2 结构**：
+
+        |            | 全局闸门 | 账号闸门 |
+        | ---------- | -------- | -------- |
+        | **上传**   | `upConcurrency`   | `perAccountConcurrency` |
+        | **下载**   | `downConcurrency` | `perAccountConcurrency` |
+
+        再乘一层**每任务子桶** `chunkConcurrency`（分片级并发）与**单任务限速** `taskLimitKBps`。
+        有效并发 = `min(全局方向闸门, 账号闸门, cap.MaxConcurrent{Upload,Download})`（SDD §4.3）。
+      properties:
+        upConcurrency:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 4
+          description: 全局**上传**并发上限（1.3.0 新增，FR-64）
+        downConcurrency:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 4
+          description: 全局**下载**并发上限（1.3.0 新增，FR-64）
+        perAccountConcurrency:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 4
+          description: 单账号并发上限，**同时作用于上传与下载两个方向**
+        chunkConcurrency:
+          type: integer
+          minimum: 1
+          maximum: 16
+          default: 4
+          description: 单任务内分片并发（每任务子桶，1.3.0 起为一等配置项，非派生值）
+        upLimitKBps: { type: integer, default: 0, description: "全局上传限速（KB/s）；0 = 不限速" }
+        downLimitKBps: { type: integer, default: 0, description: "全局下载限速（KB/s）；0 = 不限速" }
+        taskLimitKBps:
+          type: integer
+          default: 0
+          description: |
+            单任务限速（KB/s），0 = 继承全局方向限速（1.3.0 新增，FR-64「单任务限速」）。
+            生效值 = `min(taskLimitKBps if >0 else 方向限速, 方向限速)`，即单任务只会更慢不会更快。
+        chunkSizeDefault: { type: integer, format: int64, default: 8388608 }
+        globalConcurrency:
+          type: integer
+          minimum: 1
+          maximum: 32
+          default: 8
+          description: |
+            **1.3.0 起为只读汇总口径**（= `upConcurrency + downConcurrency` 的上限校验值），
+            写入时被忽略；保留字段是为了 1.0.0/1.1.0 客户端不因缺字段报错。
+        effective:
+          type: array
+          description: 各账号实际生效值（按 2×2 闸门计算后的结果，供 UI 展示「受谁限制」）
+          items:
+            type: object
+            properties:
+              accountId: { type: string }
+              effectiveConcurrency: { type: integer, description: 合并口径（=上传+下载） }
+              effectiveUpConcurrency: { type: integer }
+              effectiveDownConcurrency: { type: integer }
+              limitedBy: { type: string, description: "global | perAccount | driverCap" }
+
+    SyncRootCreate:
+      type: object
+      required: [cloudPath, localPath]
+      properties:
+        cloudPath: { type: string }
+        localPath: { type: string }
+        direction:
+          type: string
+          enum: [bidir, up_only, down_only]
+          default: bidir
+          description: |
+            同步方向。**【评审 P0-02 整改 2026-11-14】家庭云（只读空间）只允许 `down_only`**：
+            传 `bidir`/`up_only` 返回 400 `PARAM_FAMILY_RO`，**不做静默降级**
+            （依据 SRS FR-1C「创建时选双向/仅上传必须在保存前拒绝并给明确提示」）。
+        conflictPolicy: { type: string, enum: [keep_both, local_win, cloud_win, manual], default: keep_both }
+        deletePolicy: { type: string, enum: [mirror, safe, no_delete], default: mirror }
+        excludeRules: { type: string }
+        cacheLimit: { type: integer, format: int64, default: -1 }
+        autoStart: { type: boolean, default: true }
+        pollInterval: { type: integer, minimum: 60, maximum: 3600, default: 300 }
+        debounceMs: { type: integer, minimum: 200, maximum: 5000, default: 800 }
+
+    SyncRootUpdate:
+      type: object
+      description: |
+        【评审 P2-05 整改 2026-11-14】`PATCH /sync-roots/{id}` 的请求体。
+        **全部字段可选**（部分更新），且**不含** `cloudPath` / `localPath`：
+        改路径等于换绑（影响面、删除传播、占位文件全部变化），必须走独立端点并复用
+        `ConfirmChallenge` 确认流；MVP 内暂用「解绑 + 重新创建」实现，V1.x 补专用端点。
+      properties:
+        direction: { type: string, enum: [bidir, up_only, down_only] }
+        conflictPolicy: { type: string, enum: [keep_both, local_win, cloud_win, manual] }
+        deletePolicy: { type: string, enum: [mirror, safe, no_delete] }
+        excludeRules: { type: string }
+        cacheLimit: { type: integer, format: int64 }
+        autoStart: { type: boolean }
+        pollInterval: { type: integer, minimum: 60, maximum: 3600 }
+        debounceMs: { type: integer, minimum: 200, maximum: 5000 }
+
+    SyncStateEnum:
+      type: string
+      description: |
+        同步状态（11 态，SRS §7.1 / SDD §9.1）。【评审 P3-02 整改】抽为可复用 schema，
+        `/files?state=`、`/sync-entries?state=`、`FileEntry.syncState`、`SyncEntry.state`
+        全部引用本枚举，禁止自由字符串。
+      enum: [cloud_only, pending_download, downloading, synced, local_only, pending_upload, uploading, conflict, failed, ignored, pending_delete]
+
+    CacheStateEnum:
+      type: string
+      description: |
+        缓存状态（5 态，SRS §7.2）。【评审 P3-02 整改】同 `SyncStateEnum`，抽为可复用 schema。
+      enum: [uncached, partial, cached, pinning, corrupt]
+
+    SyncRoot:
+      type: object
+      properties:
+        id: { type: string }
+        accountId: { type: string }
+        cloudPath: { type: string }
+        localPath: { type: string }
+        direction: { type: string, enum: [bidir, up_only, down_only] }
+        conflictPolicy: { type: string }
+        deletePolicy: { type: string }
+        excludeRules: { type: string }
+        engine: { type: string, enum: [cfapi, winfsp_junction, hydrate_on_open] }
+        state: { type: string, enum: [active, paused, reconciling, error, disabled] }
+        pausedBy:
+          type: string
+          nullable: true
+          description: |
+            【评审 P0-03 整改】暂停来源：`user` = 用户单独暂停（`POST /sync-roots/{id}/pause`），
+            `global` = 被 `POST /sync/pause-all` 全局暂停。`resume-all` 只恢复 `global`。
+        # ---- 【评审 P3-01 整改】Create 可设的字段必须可回显，否则 UI 编辑表单无法回填 ----
+        autoStart: { type: boolean, description: 开机/启动时自动恢复同步 }
+        pollInterval: { type: integer, description: 云端轮询周期（秒），默认 300 }
+        debounceMs: { type: integer, description: 本地变更去抖窗口（毫秒），默认 800 }
+        cacheUsed: { type: integer, format: int64 }
+        cacheLimit: { type: integer, format: int64 }
+        pendingCount: { type: integer }
+        conflictCount: { type: integer }
+        failedCount: { type: integer }
+        lastSyncAt: { type: integer, format: int64 }
+        lastReconcileAt: { type: integer, format: int64 }
+        reconcile: { $ref: "#/components/schemas/ReconcileProgress" }
+        errorCode: { type: string, nullable: true }
+        errorDetail: { type: string, nullable: true }
+
+    ReconcileProgress:
+      type: object
+      properties:
+        phase: { type: string, enum: [idle, scan_cloud, scan_local, diff, placeholders, done, paused, failed] }
+        scanned: { type: integer }
+        total: { type: integer, description: "-1 表示未知" }
+        etaMs: { type: integer, format: int64, nullable: true }
+        errors:
+          type: array
+          items:
+            type: object
+            properties:
+              dir: { type: string }
+              code: { type: string }
+
+    SyncEntry:
+      type: object
+      properties:
+        nodeId: { type: integer, format: int64 }
+        syncRootId: { type: string }
+        relPath: { type: string }
+        isDir: { type: boolean }
+        state: { $ref: "#/components/schemas/SyncStateEnum" }
+        transferState: { type: string }
+        progress: { type: integer }
+        cacheState: { $ref: "#/components/schemas/CacheStateEnum" }
+        pinExpireAt:
+          type: integer
+          format: int64
+          description: 【评审 P3-01 整改】钉住过期时刻（Unix 毫秒）；0 = 未钉住，-1 = 永久钉住
+        versionSeq:
+          type: integer
+          format: int64
+          description: 【评审 P3-01 整改】版本序号（`nodes.version_seq`）
+        errorCode: { type: string, nullable: true }
+        retryCount: { type: integer }
+        nextRetryAt: { type: integer, format: int64, nullable: true }
+        excludedBy: { type: string, nullable: true }
+        lastActionAt: { type: integer, format: int64 }
+
+    Conflict:
+      type: object
+      properties:
+        id: { type: string }
+        syncRootId: { type: string }
+        relPath: { type: string }
+        groupId: { type: string }
+        local:
+          type: object
+          properties:
+            mtime: { type: integer, format: int64 }
+            size: { type: integer, format: int64 }
+            hash: { type: string, nullable: true }
+        cloud:
+          type: object
+          properties:
+            mtime: { type: integer, format: int64 }
+            size: { type: integer, format: int64 }
+            hash: { type: string, nullable: true }
+        keepCopyPath: { type: string, nullable: true }
+        state: { type: string, enum: [open, resolved, ignored] }
+        createdAt: { type: integer, format: int64 }
+
+    CacheStatus:
+      type: object
+      properties:
+        root: { type: string }
+        usedBytes: { type: integer, format: int64 }
+        limitBytes: { type: integer, format: int64 }
+        watermark: { type: string, enum: [normal, near_full, full] }
+        policy: { type: string, enum: [lru, lfu, hybrid] }
+        hitRate7d: { type: number }
+        perSyncRoot:
+          type: array
+          items:
+            type: object
+            properties:
+              syncRootId: { type: string }
+              usedBytes: { type: integer, format: int64 }
+              limitBytes: { type: integer, format: int64 }
+        topTypes:
+          type: array
+          items:
+            type: object
+            properties:
+              ext: { type: string }
+              bytes: { type: integer, format: int64 }
+              count: { type: integer }
+        largest:
+          type: array
+          items:
+            type: object
+            properties:
+              path: { type: string }
+              bytes: { type: integer, format: int64 }
+              lastAccessAt: { type: integer, format: int64 }
+
+    Mount:
+      type: object
+      properties:
+        id: { type: string }
+        accountId: { type: string }
+        driveLetter: { type: string }
+        cloudPath: { type: string }
+        volumeLabel: { type: string }
+        mode: { type: string, enum: [ro, rw] }
+        autoMount: { type: boolean }
+        state: { type: string, enum: [mounted, unmounted, mounting, offline, error] }
+        cacheUsed: { type: integer, format: int64 }
+        cacheLimit: { type: integer, format: int64 }
+        lastOnlineAt: { type: integer, format: int64 }
+        errorCode: { type: string, nullable: true }
+
+    SettingItem:
+      type: object
+      properties:
+        key: { type: string, example: "transfer.globalConcurrency" }
+        value: {}
+        type: { type: string, enum: [int, bool, string, enum, json] }
+        default: {}
+        min: { type: integer, nullable: true }
+        max: { type: integer, nullable: true }
+        enum: { type: array, items: { type: string }, nullable: true }
+        description: { type: string }
+        requiresRestart: { type: boolean }
+        scope: { type: string, enum: [global] }
+
+    # ==================== v1.1.0 追加的 schema ====================
+
+    DriverDescriptor:
+      type: object
+      description: |
+        DriverInfo 的超集。1.1.0 引入，1.2.0 调整：`unavailableReason` 改为枚举（去掉 sidecar 语义），
+        新增 `installHint` 与 `health`（替代已删除的 `/driver-hosts` 状态面）。
+      properties:
+        id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        authKinds:
+          type: array
+          items: { type: string, enum: [QRCode, OAuthCode, BasicAuth, BearerToken, CookieString] }
+        iconSvg: { type: string }
+        caps: { $ref: "#/components/schemas/Capability" }
+        # ---- 追加 ----
+        tier: { type: string, enum: [core, optional, experimental] }
+        category:
+          type: string
+          enum: [domestic_main, domestic_other, international, selfhosted, experimental]
+        available: { type: boolean }
+        unavailableReason:
+          type: string
+          nullable: true
+          enum: [not_in_this_build, breaker_open, needs_update, plugin_not_installed]
+          description: |
+            not_in_this_build    = 当前构建变体未包含该驱动（`std` 版缺 `full` 驱动），提示安装完整版
+            breaker_open         = 连续 panic 被熔断，可调 POST /drivers/{driveId}/reset-breaker
+            needs_update         = 驱动版本与主程序不兼容
+            plugin_not_installed = TierExperimental 插件未安装
+        installHint:
+          type: string
+          nullable: true
+          description: "`unavailableReason=not_in_this_build` 时给出完整版下载页 URL（运行期不下载驱动包）"
+        health:
+          type: string
+          enum: [ok, degraded, breaker_open]
+          description: 1.2.0 新增；替代已删除的 `/driver-hosts` 状态面
+        riskLevel: { type: string, enum: [low, medium, high] }
+        accessMode:
+          type: string
+          enum: [official_api, qr_oauth, private_client, cookie_web, standard_protocol]
+        protocolContract: { type: string, enum: [public, community_verified, undocumented] }
+        searchKeys:
+          type: array
+          description: 搜索键（中文名/英文名/驱动 ID/拼音首字母）
+          items: { type: string }
+        provenance: { $ref: "#/components/schemas/Provenance" }
+
+    DriverDetail:
+      allOf:
+        - $ref: "#/components/schemas/DriverDescriptor"
+        - type: object
+          properties:
+            homepage: { type: string }
+            docsUrl: { type: string }
+            riskNote:
+              type: string
+              nullable: true
+              description: riskLevel=high 时的一句话说明，用于「受限接入」角标（FR-1K 第 4 条）
+            admission:
+              type: object
+              description: FR-1J 的 8 项上架准入检查结论
+              properties:
+                contractComplete: { type: boolean }
+                capabilityVerified: { type: boolean }
+                credentialSecure: { type: boolean }
+                errorMapping: { type: boolean }
+                crudSmoke: { type: boolean }
+                noSilentDegrade: { type: boolean }
+                rateLimitDeclared: { type: boolean }
+                licenseDeclared: { type: boolean }
+            # ---- 1.2.0 追加 ----
+            breakerState: { type: string, enum: [closed, open, half_open] }
+            panicCount: { type: integer, description: 最近 24h 的 panic 次数（增量设计 §4.4 C4） }
+
+    Provenance:
+      type: object
+      description: |
+        编译期常量，非运行时能力，故不出现在 Capability 中。
+        1.2.0：整仓 AGPL 后自研驱动亦为 AGPL-3.0-or-later；`host` 收窄为 [main, plugin]（`alist-host` 不再产生）。
+        1.3.0（【评审 P1-07 整改】）：**枚举删除 `proprietary`**——`driver_sources` 是 v1.2 新建表，
+        无 1.0 历史数据；迁移 SQL 的 INSERT 直接写 `'AGPL-3.0-or-later'`，另有一条**防御性**
+        `UPDATE ... WHERE license='proprietary'` 兜底（理论命中 0 行，见增量设计 §11.2 J 段），
+        UAT-29 的合规核对面因此自洽。
+      properties:
+        origin: { type: string, enum: [self, third_party] }
+        license:
+          type: string
+          enum: [AGPL-3.0-or-later, MIT, Apache-2.0, BSD-3-Clause, AGPL-3.0]
+          description: |
+            自研驱动一律 `AGPL-3.0-or-later`；alist 派生驱动 `AGPL-3.0-or-later`；
+            第三方 SDK 按其原始许可证。**不存在 `proprietary`**（本仓库整体 AGPL-3.0）。
+        derived: { type: boolean }
+        host:
+          type: string
+          enum: [main, plugin]
+          description: main = 编译进本构建；plugin = 运行期插件目录
+        upstreamUrl: { type: string, nullable: true }
+        upstreamCommit: { type: string, nullable: true }
+        sourceOffer: { type: string, nullable: true, description: AGPL 源码获取地址（应与 /compliance/source 的 sourceUrl 一致） }
+        derivedNotice: { type: string, nullable: true, description: 1.2.0 新增：「基于 alist <commit> 修改」的展示文案（AGPL §5 变更说明义务） }
+        cleanroomRecord: { type: string, nullable: true, description: 1.2.0 起为可选工程纪律，非法定义务 }
+
+    ComplianceSource:
+      type: object
+      description: AGPL-3.0 义务 O-3 的机器可读载体（增量设计 §3.10）。
+      required: [version, license, sourceUrl]
+      properties:
+        version: { type: string, example: "1.2.0" }
+        license: { type: string, example: "AGPL-3.0-or-later" }
+        licenseUrl: { type: string, example: "https://www.gnu.org/licenses/agpl-3.0.html" }
+        sourceUrl:
+          type: string
+          description: 与本二进制同版本的 Corresponding Source 归档地址
+          example: "https://github.com/cloudsync/drive/releases/tag/v1.2.0"
+        sourceSha256: { type: string, nullable: true }
+        buildTag: { type: string, enum: [std, full, experimental], description: 构建变体（增量设计 §4.5） }
+        thirdPartyNoticeUrl: { type: string, nullable: true, description: NOTICE 的获取地址 }
+        derivedFrom:
+          type: array
+          description: 本构建内所有派生自第三方的驱动/组件
+          items:
+            type: object
+            properties:
+              name: { type: string, example: alist }
+              url: { type: string }
+              commit: { type: string }
+              modified: { type: boolean }
+
+    SpaceSpec:
+      type: object
+      properties:
+        id: { type: string, example: personal, description: 稳定不透明串（personal/family/family2/bucket:xxx） }
+        kind: { type: string, enum: [personal, family, shared, bucket] }
+        displayName: { type: string, example: "家庭云（张家）", description: UI 展示名，可含家庭组名，可变 }
+        pathSegment: { type: string, example: "家庭云", description: 虚拟路径第 3 段，**不随展示名变化** }
+        readonly: { type: boolean }
+        quotaScoped: { type: boolean, description: 配额独立计算 }
+        rateScoped: { type: boolean, description: 限流桶独立（服务端账号级共享时为 false） }
+        hidden: { type: boolean, description: 用户已关闭该根（FR-1C 第 3 条） }
+        optional: { type: boolean, description: 账号可能不存在此空间（如家庭云） }
+
+    AccountSpace:
+      allOf:
+        - $ref: "#/components/schemas/SpaceSpec"
+        - type: object
+          properties:
+            state: { type: string, enum: [ok, readonly, unavailable, hidden] }
+            stateDetail: { type: string }
+            quota: { $ref: "#/components/schemas/Quota" }
+            caps:
+              allOf: [{ $ref: "#/components/schemas/Capability" }]
+              description: 仅 capabilityScope=space 时返回空间级能力
+            quotaNote:
+              type: string
+              nullable: true
+              description: 如「家庭共享配额，实时值可能有延迟（允许 5% 误差）」
+
+    AuthProbeResult:
+      type: object
+      properties:
+        verdict:
+          type: string
+          enum: [ok, expired, invalid_grant, captcha_required, temp_blocked, protocol_changed, net_error]
+        errorCode:
+          type: string
+          nullable: true
+          description: AUTH_EXPIRED / AUTH_INVALID_GRANT / AUTH_CAPTCHA_REQUIRED / LIMIT_TEMP_BLOCKED / DRIVER_PROTOCOL_CHANGED / NET_*
+        httpStatus: { type: integer }
+        bizCode: { type: string, nullable: true }
+        latencyMs: { type: integer }
+        retryAfterMs: { type: integer, format: int64, nullable: true, description: 服务端建议等待时间（temp_blocked 时有效） }
+        suggest: { type: string, nullable: true }
+        suggestsBrowserVerify: { type: boolean, description: true 时前端展示「在浏览器中打开验证」按钮 }
+
+    # DriverHost schema 已于 1.2.0 删除：驱动宿主不再存在，
+    # 其可观测面并入 DriverDescriptor.health 与 DriverDetail.breakerState。
+
+    CapabilityRow:
+      type: object
+      properties:
+        driveId: { type: string }
+        driveName: { type: string }
+        accountId: { type: string, nullable: true }
+        accountAlias: { type: string, nullable: true }
+        spaceId: { type: string, nullable: true }
+        spaceName: { type: string, nullable: true }
+        caps: { $ref: "#/components/schemas/Capability" }
+        capsStale: { type: boolean, description: caps_probed_at 超过 24h TTL }
+        unsupported:
+          type: array
+          description: 每个「不支持」项必须给出替代方案（FR-14 修订第 2 条）
+          items:
+            type: object
+            properties:
+              capability: { type: string, example: SupportsCopy }
+              reason: { type: string }
+              workaround: { type: string }

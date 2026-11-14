@@ -1,0 +1,146 @@
+name: ci
+
+# 四个 job（T-01 验收点③）：
+#   build    —— CGO_ENABLED=0 构建 Windows 可执行文件（当前构建形态）
+#   test     —— go test -race ./...（Linux runner，验证核心层确实是纯 Go）
+#   lint     —— gofmt + go vet（golangci-lint 作为可选步骤，失败不阻断）
+#   depcheck —— 断言 model/store/transport/sync 不依赖任何 cgo 包
+#
+# 为什么 test 跑 Linux：核心层禁止 cgo 依赖，Linux runner 能编译通过本身就是证据；
+# 一旦有人把 cgo 依赖漏进核心层，test job 会立刻红（比在 Windows 上更早发现）。
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+env:
+  GO_VERSION: "1.23"
+
+jobs:
+  build:
+    name: build (windows, CGO_ENABLED=0)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Build
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath `
+            -ldflags "-X github.com/cloudsync/drive/internal/version.Version=ci -X github.com/cloudsync/drive/internal/version.Commit=${{ github.sha }}" `
+            -o dist/cloudsync.exe ./cmd/cloudsync
+      - name: Smoke（--version）
+        shell: pwsh
+        run: |
+          ./dist/cloudsync.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cloudsync-windows-amd64
+          path: dist/cloudsync.exe
+          retention-days: 7
+
+  test:
+    name: test (ubuntu, go test -race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      # -race 需要 cgo（Go 的竞态检测器基于 C 运行时），因此这一步**故意**不设
+      # CGO_ENABLED=0：被检查的是"代码是否纯 Go"，那由 depcheck job 断言，
+      # 与"用哪个 runner 跑竞态检测"是两件事。
+      - name: Unit tests (race detector)
+        run: go test -race -count=1 ./...
+      - name: Coverage
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go test -count=1 -coverprofile=coverage.out ./... || true
+          go tool cover -func=coverage.out | tail -20
+
+  lint:
+    name: lint (gofmt + go vet)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l ./cmd ./internal)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未通过 gofmt："
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        env:
+          CGO_ENABLED: "0"
+        run: go vet ./...
+      # golangci-lint 为可选步骤：本地未安装，CI 里失败也不阻断（配置见 .golangci.yml）
+      - name: golangci-lint (optional)
+        continue-on-error: true
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: latest
+          args: --timeout=5m
+
+  depcheck:
+    name: depcheck (no cgo in core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+      - name: Assert core packages have no cgo deps
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -e
+          failed=0
+          for pkg in ./internal/model/... ./internal/store/... ./internal/driver/... ./internal/transport/... ./internal/sync/...; do
+            # 目录尚未创建的包跳过：门禁现在就能绿，包出现后自动纳入，不需要改 CI。
+            dir="${pkg#./}"; dir="${dir%/...}"
+            if [ ! -d "$dir" ]; then
+              echo "skip (not yet created): $dir"
+              continue
+            fi
+            leaks=$(go list -deps -f '{{if .CgoFiles}}{{.ImportPath}}{{end}}' "$pkg" \
+              | grep -v '^$' | grep -v '^github.com/cloudsync/drive' || true)
+            if [ -n "$leaks" ]; then
+              echo "::error::核心层包 $pkg 泄漏了 cgo 依赖："
+              echo "$leaks"
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then exit 1; fi
+          echo "OK: model/store/transport/sync 均无 cgo 依赖"
+      - name: Assert driver package layering
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -e
+          # driver 只允许依赖 model：一旦 driver 反向 import sync/transport/api，依赖成环。
+          bad=$(go list -deps -f '{{.ImportPath}}' ./internal/driver/... \
+            | grep -E 'cloudsync/drive/internal/(sync|transport|api|app)$' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::driver 层违反依赖方向："
+            echo "$bad"
+            exit 1
+          fi
+          echo "OK: driver 未反向依赖上层"

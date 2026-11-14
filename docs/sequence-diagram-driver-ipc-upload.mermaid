@@ -1,0 +1,52 @@
+%% CloudSync Drive v1.1 增量时序图 C：4MB 分片经 npipe gRPC streaming 上传
+%% 对应《增量设计-驱动扩展.md》§4.4 与 §7.10
+%% 目的：把 IPC 开销预算（单 unary 2.1ms / 8 并发吞吐 ≥ 直连 93%）落到调用序列上
+
+sequenceDiagram
+    autonumber
+    participant TR as transport.Uploader
+    participant HC as hostclient.DriverAdapter
+    participant HOST as csd-driverhost
+    participant ADP as adapter189pc
+    participant TY as 天翼 189pc 服务端
+
+    TR->>TR: PlanChunks(size, cap)（cap 来自 account_spaces.caps_json，驱动不得改 plan）
+    TR->>HC: CreateUploadSession(dst, size, plan)
+    HC->>HOST: CreateUploadSession（unary，P95 2.1ms）
+    HOST->>ADP: 申请 uploadId + 分片清单
+    ADP->>TY: create upload session
+    TY-->>ADP: uploadId + parts[]
+    ADP-->>HOST: UploadSessionData
+    HOST-->>HC: UploadSessionData
+    HC-->>TR: session（落 transfer_tasks.remote_session）
+
+    par 分片并发（受 cap.MaxConcurrentUpload 约束，默认 4）
+        TR->>HC: PutPart(partNo=1, offset, 4MB)
+        HC->>HOST: PutPart（client streaming，64KB 帧 × 64）
+        HOST->>ADP: PutPart
+        ADP->>TY: PUT part 1
+        TY-->>ADP: etag
+        ADP-->>HOST: etag
+        HOST-->>HC: etag
+        HC-->>TR: etag（写 transfer_chunks）
+    and
+        TR->>HC: PutPart(partNo=2, offset, 4MB)
+        HC->>HOST: PutPart（client streaming）
+        HOST->>ADP: PutPart
+        ADP->>TY: PUT part 2
+        TY-->>HOST: etag
+        HOST-->>HC: etag
+        HC-->>TR: etag
+    end
+
+    TR->>HC: CompleteUpload(session)
+    HC->>HOST: CompleteUpload
+    HOST->>ADP: merge
+    ADP->>TY: commit
+    TY-->>ADP: CloudEntry（含 md5）
+    ADP-->>HOST: CloudEntry
+    HOST-->>HC: CloudEntry
+    HC-->>TR: CloudEntry
+    TR->>TR: 校验 hash（cap.SupportsHash && HashAlgo=md5）
+
+    Note over TR,HOST: IPC 额外开销预算：单 unary 2.1ms；<br/>8 并发下有效吞吐 ≥ 直连 93%；<br/>sidecar RSS 峰值 ≈140MB（软限 180MB / 硬限 256MB）；<br/>主进程 CPU 额外 3–5%
