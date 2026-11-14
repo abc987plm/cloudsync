@@ -97,6 +97,8 @@ type AccountStore interface {
 	// UpdateCaps 写入探测后的能力快照与探测时刻。
 	UpdateCaps(ctx context.Context, id string, caps *model.Capability, probedAt int64) error
 	UpdateQuota(ctx context.Context, id string, q model.Quota) error
+	// UpdateAlias 更新账号别名（改名的持久化落点；唯一性由调用方先查 GetByAlias 保证）。
+	UpdateAlias(ctx context.Context, id, alias string) error
 	Delete(ctx context.Context, id string) error
 }
 

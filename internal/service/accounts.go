@@ -165,6 +165,9 @@ func (s *Service) UpdateAccount(ctx context.Context, id string, req AccountReque
 	s.mu.Lock()
 	s.drivers[id] = d
 	s.mu.Unlock()
+	if err := s.opt.Store.Accounts().UpdateAlias(ctx, id, acc.Alias); err != nil {
+		return nil, err
+	}
 	if err := s.opt.Store.Accounts().UpdateStatus(ctx, id, model.AccountNormal, ""); err != nil {
 		return nil, err
 	}

@@ -180,6 +180,19 @@ func (s *accountStore) UpdateQuota(ctx context.Context, id string, q model.Quota
 	})
 }
 
+// UpdateAlias 实现 store.AccountStore（改名的持久化落点；昵称一并跟随别名）。
+func (s *accountStore) UpdateAlias(ctx context.Context, id, alias string) error {
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			"UPDATE accounts SET alias = ?, nickname = ?, updated_at = ? WHERE id = ?",
+			alias, alias, time.Now().UnixMilli(), id)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "更新账号别名失败: %s", id)
+		}
+		return nil
+	})
+}
+
 // Delete 实现 store.AccountStore（级联删除 nodes / sync_roots / cache_entries / transfer_tasks / mounts）。
 func (s *accountStore) Delete(ctx context.Context, id string) error {
 	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
