@@ -34,6 +34,10 @@ info:
       **FR-28 回显（【评审 P2-03 整改 2026-11-14】）**：`/files/search` 响应增加 `maxResults`（=5000）
       阈值回显字段，供 UAT-34 断言「接口与 UI 均可查阈值」。
       **FR-24 承载（【评审 P0-04 整改 2026-11-14】）**：`ConfirmChallenge` 增加 `confirmWord` / `reason`。
+      **CONTRACT-DELTA 回写（主理人批准，2026-11-14）**：①`NET_CANCELED` 入 `NET_` 族（502，不可重试）；
+      ②`/events` 按 M1 实测行为修订（载荷 `{kind,taskId,attempt,total,bytes,code,detail,at}`、15s 心跳、
+      豁免 X-CSD-Token、`streamToken` 参数改为可选并标注"后续任务"）；③CSRF 范围明确为
+      mutating 请求，GET/HEAD/OPTIONS 豁免（安全方法 + SSE 兼容）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
       `Capability` 增可选 `supportedDeltaKinds`。
@@ -63,7 +67,11 @@ info:
       非 0 时值为 SRS §7.3 定义的错误码（如 `NET_TIMEOUT`、`AUTH_EXPIRED`、`LIMIT_RATE_429`）。
     - 所有时间字段为 int64 Unix 毫秒。
     - 分页使用游标（`cursor` + `limit`），禁止深分页 OFFSET。
-    - 所有非 GET 请求必须携带 `X-CSD-Request: 1` 且 `Origin` 与本地服务地址同源（CSRF 防护）。
+    - **CSRF 防护范围 = mutating 请求（POST/PUT/PATCH/DELETE）**：必须携带 `X-CSD-Request: 1`
+      且 `Origin` 与本地服务地址同源。
+      **GET/HEAD/OPTIONS 豁免 `X-CSD-Request` 与 `Origin` 校验**（主理人裁决，CONTRACT-DELTA 台账）：
+      三者均为安全方法，不构成 CSRF 攻击面；且 SSE（`EventSource` 发起 GET）在代理/内网穿透场景
+      会被 `Origin` 严格校验误杀。
     - 启用访问令牌时，所有请求必须携带 `X-CSD-Token`；**唯一例外是 `GET /events`**
       （见下方「SSE 鉴权」）。
     - 幂等：**传输 / 删除 / 移动 / 复制类请求必须携带 `Idempotency-Key`**（服务端 24 小时缓存，
@@ -220,26 +228,32 @@ paths:
   /events:
     get:
       tags: [events]
-      summary: SSE 事件流（进度/状态/通知）
+      summary: SSE 事件流（实时推送传输进度等事件）
       description: |
-        `text/event-stream`。事件类型：`transfer.progress`、`transfer.state`、`sync.state`、
-        `sync.counts`、`sync.reconcile`、`cache.status`、`account.status`、`notify.toast`、
-        `system.shutdown`、`resync`。心跳每 15s。进度事件节流 500ms。
-        断线重连时携带 `Last-Event-ID`，服务端补发 5 分钟内事件。
+        **【CONTRACT-DELTA #6 回写，主理人批准】**`text/event-stream`；每个事件一行
+        `data: {JSON}`，载荷 shape 与传输事件一致：
 
-        **鉴权（【评审 P1-01 整改 2026-11-14】）**：本端点 `security: []`，**不使用**
-        `X-CSD-Token` 请求头（浏览器 `EventSource` 无法设置自定义请求头）。改用一次性查询参数
-        `streamToken`，该令牌由 `POST /events/token` 签发，规则：
-        ① TTL **30 秒**；② **单次使用**（首次建立连接即消费，重连必须重新申请）；
-        ③ 绑定签发时的 **客户端 IP + User-Agent 哈希**，不匹配即拒绝；
-        ④ 服务端日志只记录令牌**前 6 位**（`streamToken=abc123…`），禁止全量落盘。
-        校验失败返回 401 `AUTH_SSE_TOKEN_INVALID`。
+        ```
+        data: {"kind":"progress","taskId":"…","attempt":1,"total":104857600,
+               "bytes":41943040,"code":0,"detail":"","at":1763000000000}
+        ```
+
+        - **心跳**：每 **15s** 一帧注释 `: ping`（代理/负载均衡不掐空闲连接）。
+        - **鉴权**：本端点**豁免 `X-CSD-Token`**（浏览器 `EventSource` 无法自定义请求头）；
+          GET 同时豁免 CSRF 的 `X-CSD-Request`/`Origin` 校验（安全方法，见全局约定）。
+          **配置访问令牌时经查询参数传递令牌的支持列入后续任务，本次实现不含**。
+        - **慢订阅者策略**：每订阅者 **64 槽**缓冲，**满则丢新事件**（与 `engine.emit` 一致）；
+          UI 对丢帧靠轮询兜底，SSE 只做"尽量实时"。
+        - **事件分类演进**：M1 载荷为上述单一 shape；`transfer.progress` / `sync.state` /
+          `account.status` 等细分事件类型与 `Last-Event-ID` 补发见 SDD §12.3（M2+ 演进，不改变本端点路径）。
       security: []
       parameters:
         - name: streamToken
           in: query
-          required: true
-          description: 由 `POST /events/token` 签发的一次性令牌（30s 有效、单次使用）
+          required: false
+          description: |
+            **规划中，M1 未实现**（SDD §12.3.1：30s 有效、单次使用、绑定 IP+UA 哈希）。
+            由 `POST /events/token` 签发；该支持列入后续任务，当前版本服务端不校验本参数。
           schema: { type: string }
         - name: topics
           in: query
@@ -249,20 +263,26 @@ paths:
           schema: { type: string }
       responses:
         "200":
-          description: SSE 流
+          description: |
+            SSE 流。`Content-Type: text/event-stream`；每事件一行 `data: {JSON}`
+            （`{kind, taskId, attempt, total, bytes, code, detail, at}`）；每 15s 一帧 `: ping`。
           content:
             text/event-stream:
-              schema: { type: string }
+              schema:
+                type: string
+                description: |
+                  事件帧文本。`data` 行 JSON 字段：`kind`（事件类别）、`taskId`、`attempt`（第几次尝试）、
+                  `total`（总字节）、`bytes`（已完成字节）、`code`（0=正常，否则为九族错误码）、
+                  `detail`（人类可读补充）、`at`（Unix 毫秒）。
         "401":
-          description: "`AUTH_SSE_TOKEN_INVALID`：令牌缺失/过期/已使用/IP+UA 不匹配"
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/Envelope" }
+          description: |
+            `AUTH_SSE_TOKEN_INVALID`：**预留**——`streamToken` 查询参数鉴权（后续任务）生效后启用；
+            M1 当前版本不返回本状态。
 
   /events/token:
     post:
       tags: [events]
-      summary: 签发 SSE 一次性令牌（【评审 P1-01 整改】）
+      summary: 签发 SSE 一次性令牌（【评审 P1-01 整改】；**后续任务实现，M1 未含**）
       description: |
         SSE 连接建立前的票据申请端点。**需要正常的 `X-CSD-Token` 鉴权**（与其它端点一致）。
         返回的 `streamToken` 仅可用于 `GET /events?streamToken=`，30 秒有效、单次使用、
@@ -2685,6 +2705,8 @@ components:
           description: |
             0 表示成功；否则为 SRS §7.3 的九族错误码（【评审 P1-09/P2-01 整改】本表为**全库唯一清单**）：
             - `NET_*` → 502：`NET_TIMEOUT` `NET_DNS` `NET_TLS` `NET_RESET`
+              **`NET_CANCELED`（CONTRACT-DELTA #1：用户主动取消 ≠ 超时；`retryable=false`，
+              任务必须落终态 `canceled`，防止"幽灵任务"复活）**
             - `AUTH_*` → 401：`AUTH_EXPIRED` `AUTH_INVALID_GRANT` `AUTH_FAILED`
               **`AUTH_CAPTCHA_REQUIRED`（1.3.0 新增）** **`AUTH_SSE_TOKEN_INVALID`（1.3.0 新增）**
             - `LIMIT_*` → 429：`LIMIT_RATE_429` **`LIMIT_TEMP_BLOCKED`（1.3.0 新增）**
