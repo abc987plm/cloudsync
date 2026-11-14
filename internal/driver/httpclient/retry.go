@@ -84,7 +84,7 @@ func (p RetryPolicy) Backoff(attempt int) time.Duration {
 // IsIdempotent 判断 HTTP 方法是否幂等（决定能否自动重试）。
 func IsIdempotent(method string) bool {
 	switch strings.ToUpper(method) {
-	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions, "PROPFIND":
 		return true
 	default:
 		// POST/PATCH 不幂等：重试可能造成重复创建（例如重复建目录、重复删除）。

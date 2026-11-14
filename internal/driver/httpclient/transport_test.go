@@ -239,6 +239,35 @@ func TestDoNoRetryOnPost(t *testing.T) {
 	}
 }
 
+// TestDoRetryPropfindOn503 PROPFIND 只读不落库，必须允许自动重试
+//（WebDAV 驱动的目录枚举在 503 瞬断时不得直接失败）。
+func TestDoRetryPropfindOn503(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&calls, 1) == 1 {
+			http.Error(w, "boom", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusMultiStatus)
+	}))
+	defer srv.Close()
+
+	c, _ := New(Config{Mode: model.ProxyDirect})
+	defer c.Close()
+	req, _ := http.NewRequest("PROPFIND", srv.URL, nil)
+	resp, err := c.Do(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("PROPFIND 重试后应成功: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("状态码 = %d", resp.StatusCode)
+	}
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Fatalf("调用次数 = %d，期望 2（1 次 503 + 1 次成功）", got)
+	}
+}
+
 // TestDoBodyFactoryReplay 校验每次重试都通过 bodyFactory 重建请求体（可分片上传重试）。
 func TestDoBodyFactoryReplay(t *testing.T) {
 	var calls int32
@@ -407,7 +436,7 @@ func TestBackoffDeterministic(t *testing.T) {
 
 // TestIsIdempotent 幂等判定（决定能否自动重试）。
 func TestIsIdempotent(t *testing.T) {
-	idem := []string{"GET", "get", "HEAD", "PUT", "DELETE", "OPTIONS"}
+	idem := []string{"GET", "get", "HEAD", "PUT", "DELETE", "OPTIONS", "PROPFIND"}
 	for _, m := range idem {
 		if !IsIdempotent(m) {
 			t.Fatalf("%s 应幂等", m)
