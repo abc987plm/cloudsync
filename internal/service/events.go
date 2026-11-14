@@ -73,10 +73,10 @@ func errIsExactly(err error, want syscall.Errno) bool {
 	return ok && got == want
 }
 
-// EventLoop 消费传输事件并清理暂存文件（上传任务终态后 spool 文件就是垃圾）。
+// EventLoop 消费传输事件：① 清理暂存文件；② 扇出给 SSE 订阅者（见 broadcaster.go）。
 //
-// 注意：事件通道是单消费者的——本循环是 M1 的唯一消费者（UI 走 DB 轮询）。
-// T-14 引入 SSE 时必须改为扇出，届时这里只挂一个扇出器。
+// 事件通道仍是单消费者的——本循环是引擎事件的唯一消费者，
+// UI 的实时更新全部经由本循环的扇出，不直接碰引擎 channel。
 func (s *Service) EventLoop(ctx context.Context) {
 	if s.engine == nil {
 		return
@@ -95,6 +95,8 @@ func (s *Service) EventLoop(ctx context.Context) {
 				case "done", "failed", "canceled":
 					s.cleanupSpool(ctx, ev.TaskID)
 				}
+				// 扇出给所有 SSE 订阅者（未订阅时 no-op）。
+				s.PublishEvent(ev)
 			}
 		}
 	}()

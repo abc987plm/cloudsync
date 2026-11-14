@@ -123,6 +123,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+prefix+"/files/mkdir", s.handleMkdir)
 	mux.HandleFunc("POST "+prefix+"/files/rename", s.handleRename)
 	mux.HandleFunc("DELETE "+prefix+"/files", s.handleDeleteFile)
+	// 事件（SSE 实时推送）
+	mux.HandleFunc("GET "+prefix+"/events", s.handleEvents)
 	// 传输
 	mux.HandleFunc("GET "+prefix+"/transfers", s.handleListTransfers)
 	mux.HandleFunc("POST "+prefix+"/transfers", s.handleCreateTransfer)

@@ -46,6 +46,7 @@ type Service struct {
 
 	mu      sync.Mutex
 	drivers map[string]driver.Driver // accountID → 已 Init 的实例
+	fan     *Broadcaster             // 事件扇出器（惰性创建，见 broadcaster.go）
 
 	spoolAbs string // 暂存目录绝对路径（惰性缓存）
 }

@@ -299,6 +299,40 @@ function renderTransfers() {
       ${state.transfers.length ? `<table><tr><th>类型</th><th>文件</th><th>状态</th><th>大小</th><th>进度</th><th>错误</th><th></th></tr>${rows}</table>` : `<div class="empty">暂无任务</div>`}
     </div>`;
 }
+/* ---------- 传输事件（SSE 实时推送，断线自动降级为轮询） ---------- */
+let sse = null;
+// 根据 SSE 事件增量更新本地任务列表；若本地无该任务且列表为全量加载，则补一次全量拉取。
+function applyEvent(ev) {
+  if (!ev || !ev.taskId) return;
+  const idx = state.transfers.findIndex(t => t.id === ev.taskId);
+  if (idx < 0) { loadTransfers(); return; }
+  const t = { ...state.transfers[idx] };
+  if (ev.kind === "started" || ev.kind === "progress") {
+    t.state = "running";
+    if (ev.total > 0) t.size = ev.total;
+    if (typeof ev.bytes === "number") t.uploadedBytes = ev.bytes;
+  } else if (ev.kind === "done") {
+    t.state = "done"; t.uploadedBytes = t.size;
+  } else if (ev.kind === "failed") {
+    t.state = "failed"; t.errorCode = ev.code || "FAILED"; t.errorDetail = ev.detail || "";
+  } else if (ev.kind === "canceled") {
+    t.state = "canceled";
+  } else { return; }
+  state.transfers[idx] = t;
+  renderTransfers();
+}
+function startSSE() {
+  if (typeof EventSource === "undefined" || sse) return; // 老浏览器直接走轮询
+  sse = new EventSource(API + "/events");
+  sse.onopen = () => { clearInterval(pollTimer); pollTimer = null; };
+  sse.onmessage = (e) => { try { applyEvent(JSON.parse(e.data)); } catch (_) { /* 忽略坏帧 */ } };
+  sse.onerror = () => { // 断流：降级回 2s 轮询
+    stopSSE();
+    if (pollTimer === null) { loadTransfers(); pollTimer = setInterval(loadTransfers, 2000); }
+  };
+}
+function stopSSE() { if (sse) { sse.close(); sse = null; } }
+
 async function cancelTransfer(id) {
   try { await api("POST", "/transfers/" + id + "/cancel"); await loadTransfers(); } catch (e) { alert(e.message); }
 }
@@ -308,10 +342,11 @@ let pollTimer = null;
 function showTab(tab) {
   ["files", "accounts", "transfers"].forEach(t =>
     document.getElementById("tab-" + t).classList.toggle("on", t === tab));
-  clearInterval(pollTimer);
+  clearInterval(pollTimer); pollTimer = null;
+  stopSSE();
   if (tab === "files") { loadFiles(curPath || "/"); }
   if (tab === "accounts") { loadAccounts(); }
-  if (tab === "transfers") { loadTransfers(); pollTimer = setInterval(loadTransfers, 2000); }
+  if (tab === "transfers") { loadTransfers(); startSSE(); if (pollTimer === null) pollTimer = setInterval(loadTransfers, 2000); }
 }
 function showToast(msg) {
   const bar = $("#bar"); $("#bar-inner").textContent = msg; bar.style.display = "block";
