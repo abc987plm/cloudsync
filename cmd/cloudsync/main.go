@@ -45,7 +45,9 @@ func run() int {
 	var (
 		configPath = flag.String("config", "", "配置文件路径（默认 %APPDATA%\\CloudSyncDrive\\config.json）")
 		port       = flag.Int("port", 0, "覆盖 HTTP 端口（0 = 用配置文件的值）")
-		logLevel   = flag.String("log-level", "", "覆盖日志级别：ERROR/WARN/INFO/DEBUG")
+		logLevel = flag.String("log-level", "",
+			"覆盖日志级别：ERROR/WARN/INFO/DEBUG。日志文件默认写在 %LOCALAPPDATA%\\CloudSyncDrive\\logs，加 --log-console 可同时输出到控制台")
+		logConsole = flag.Bool("log-console", false, "日志同时输出到控制台（前台调试用；默认仅写文件）")
 		showVer    = flag.Bool("version", false, "打印版本信息后退出")
 		selfTest   = flag.Duration("self-test", 0, "启动后运行指定时长即退出（自检/CI 用）")
 	)
@@ -75,6 +77,7 @@ func run() int {
 			ConfigPath:       *configPath,
 			Port:             *port,
 			LogLevel:         *logLevel,
+			LogConsole:       *logConsole,
 			ExitAfterStartup: *selfTest,
 		})
 	}()

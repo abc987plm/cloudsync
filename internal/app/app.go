@@ -50,6 +50,8 @@ type Options struct {
 	Port int
 	// LogLevel 覆盖配置文件里的日志级别（空 = 不覆盖）。
 	LogLevel string
+	// LogConsole 为 true 时日志同时输出到控制台（前台调试用；默认仅写文件）。
+	LogConsole bool
 	// Paths 是目录布局；零值表示用 DefaultPaths()。
 	Paths config.Paths
 	// ExitAfterStartup 非 0 时，启动完成后等待该时长即退出（自检/CI 用）。
@@ -138,6 +140,7 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 		Level:        level,
 		MaxSizeBytes: int64(config.DefaultLogMaxSizeMB) << 20,
 		MaxFiles:     config.DefaultLogMaxFiles,
+		AlsoStderr:   opt.LogConsole,
 	})
 	if err != nil {
 		return nil, model.Wrap(model.CodeSysInternal, err, "初始化日志失败")
