@@ -1,0 +1,22 @@
+# CONTRACT-DELTA 契约增补台账
+
+本文件是项目**唯一授权新增**的 docs 文件（主理人裁定）。所有相对
+《开发规格文档》（SDD）/《软件需求说明书》（SRS）/ openapi.yaml 的
+契约级增量，逐条登记于此；对应文档的回写由主理人汇总后统一安排。
+
+约定：
+
+- 类型：`错误码`（errors 表新增）/ `Schema`（响应体新增字段或对象）/
+  `行为`（不改报文格式但改变对外可观察行为）/ `内部接口`（层间 Go 接口，不出 HTTP）。
+- 状态：`已批准` = 主理人明确批准；`待裁决` = 已实现但未获追认。
+- 原则：**只加不改**——已发布字段/错误码不得变更含义或删除。
+
+| # | 类型 | 内容 | 位置 | 产生任务 | 需回写文档 | 状态 |
+|---|------|------|------|----------|------------|------|
+| 1 | 错误码 | 新增 `NET_CANCELED {http:502, retryable:false, class:network}`：用户主动取消 ≠ 超时（超时 retryable=true）。语义：取消后任务必须落终态 canceled，防止"幽灵任务"复活 | `internal/model/errors.go:82`（错误表）、`internal/transport/engine.go`（Cancel 落库） | T-08 传输引擎 | SDD 错误码表；openapi.yaml `ErrorCode` 枚举 | 已批准（主理人，本轮） |
+| 2 | Schema | `driver.UploadSession` 新增 `Progress func(sent int64)` 进度回调字段（可为 nil，引擎负责节流；对称于 DownloadOptions.Progress；不保证调用频率与最后一次调用发生在完成时） | `internal/driver/driver.go:181-188` | T-08 传输引擎 | SDD 驱动接口章；openapi 不受影响（Go 内部接口） | 已批准（主理人，本轮） |
+| 3 | 行为 | WebDAV 驱动 MOVE/COPY 支持**惰性探测**：首次收到 405/501 才翻转能力位并在同一次调用内透明降级（MOVE→COPY+DELETE、COPY→递归 GET+PUT）；OPTIONS `Allow` 头仅作负向信号；Range 经 1 字节 GET 只读探测（206/200）。API 层 `degraded` 布尔由能力位推导（`!cap.SupportsMove ⇒ degraded=true`），避免 openapi Schema 漂移 | `internal/driver/webdav/capability.go`、`internal/driver/webdav/driver.go:355`（markDegraded） | T-05 WebDAV 驱动 | SDD 降级链小节（FR 降级策略）；E2E 用 `webdav-fixture --no-move/--no-range` 覆盖 | 已批准（主理人，本轮） |
+| 4 | 内部接口 | `httpclient.IsIdempotent` 补入 `PROPFIND`：WebDAV 目录枚举是只读操作，503 瞬断必须允许自动重试（此前 PROPFIND 被当作非幂等，一次 503 即失败）。仅一行 + 单测，无其他 httpclient 改动 | `internal/driver/httpclient/retry.go:86`（IsIdempotent）、`transport_test.go`（TestDoRetryPropfindOn503） | 主理人裁定（随 T-05 验收提出，本轮落地） | SDD httpclient 重试策略小节 | 已批准（主理人，本轮） |
+| 5 | 内部接口 | `store.AccountStore` 新增 `UpdateAlias(ctx, id, alias)`：T-09 API 测试暴露 `PATCH /accounts/{id}` 改别名从不落库（接口缺方法，内存改完即丢）。sqlite 实现同步更新 `alias + nickname + updated_at`，唯一性仍由 service 层先查 GetByAlias 保证 | `internal/store/store.go`（接口）、`internal/store/sqlite/accounts.go`、`internal/service/accounts.go` | 任务 4（T-09 handler API 测试）发现并修复 | SDD §7.1 store 接口清单 | 已批准（本端点已在 openapi 中定义 PATCH 语义，属实现补全） |
+| 6 | 行为 | 新增 `GET /api/v1/events`（SSE 实时推送）：`text/event-stream`，每事件一行 `data: {JSON}`（shape 与传输事件一致：`{kind,taskId,attempt,total,bytes,code,detail,at}`），15s 心跳 `: ping` 注释帧；该端点豁免 `X-CSD-Token` 校验（EventSource 无法自定义请求头），CSRF 中间件对 GET 天然放行；慢订阅者策略 = 每订阅者 64 槽缓冲、满则丢新事件（与 engine.emit 一致），UI 丢帧靠轮询兜底 | `internal/api/handlers_events.go`、`internal/api/server.go`（路由）、`internal/service/broadcaster.go`（扇出器） | 任务 3（SSE 实时进度） | openapi.yaml 新增端点；SDD §3.5（WriteTimeout=0 的理由）与事件流章节 | 待裁决（本轮新交付，尚未经主理人验收） |
+| 7 | 行为 | `--log-console` 启动旗标：日志默认仅写文件，加旗标后同时输出到控制台（`logx.Options.AlsoStderr`，前台调试用）；`--log-level` 帮助文本补充日志文件默认路径 `%LOCALAPPDATA%\CloudSyncDrive\logs` | `cmd/cloudsync/main.go`、`internal/app/app.go` | 任务 1（控制台日志修复） | SDD 部署/运维小节（旗标清单） | 待裁决（本轮新交付） |
