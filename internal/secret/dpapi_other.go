@@ -8,7 +8,7 @@
 package secret
 
 import (
-	"base64"
+	"encoding/base64"
 
 	"github.com/cloudsync/drive/internal/model"
 )
