@@ -110,10 +110,13 @@ func TestHeavySmokeOneHour(t *testing.T) {
 		})
 	ctx := context.Background()
 
-	// 建立基线：首次全量（空树）。
+	// 建立基线：首次全量（空树）+ 云端负载目录进根列表
+	//（addFile 只建子目录的 dirs 键，不写父目录条目——必须显式 addDir
+	// 让 BFS 能发现 cloud/ 子树）。
 	if _, err := env.rc.Run(ctx, env.rootID, ModeFull); err != nil {
 		t.Fatalf("首次 Run 失败: %v", err)
 	}
+	env.fc.addDir("cloud", time.Now().UnixMilli())
 
 	// 负载目录结构：work/{batch 0..7}/{file 0..N}。
 	const batches = 8
@@ -174,10 +177,22 @@ func TestHeavySmokeOneHour(t *testing.T) {
 		}
 	}()
 
-	// 周期性小对账 + 删除传播 + 引擎消费（5 分钟一次，压缩为 5s）。
+	// 周期对账：增量 PollOnce 每 5s（生产稳态节奏：目录级 mtime 跳过 +
+	// 只对有变化目录 diff）+ 全量 Run 每 120s（对齐 model 默认轮询周期
+	// 与 SDD"定期小对账"；全量每 5s 重写数千行状态行是失真的写放大）。
+	// 附带删除传播消费 pending_delete 面。
+	var runCount int
 	go func() {
 		for !stop.Load() {
-			_, _ = env.rc.Run(ctx, env.rootID, ModeFull)
+			if _, err := env.rc.PollOnce(ctx, env.rootID); err != nil {
+				errCount.Add(1)
+			}
+			runCount++
+			if runCount%24 == 0 {
+				if _, err := env.rc.Run(ctx, env.rootID, ModeFull); err != nil {
+					errCount.Add(1)
+				}
+			}
 			_ = env.del.ProcessPendingDeletes(ctx, env.root(), "")
 			time.Sleep(5 * time.Second)
 		}
