@@ -17,8 +17,9 @@ import (
 
 // supportedUserVersion 是本程序内置的最高迁移版本。
 //
-// 注意：§7.5 的 v2（多空间/探测记账/驱动来源）属于 T-35，本轮**只到 v1**。
-const supportedUserVersion = 1
+// v1：初版全量 schema（T-02/T-05）。
+// v2：sync_state 业务键修正（T-13：node_id 允许 0、唯一键改 (sync_root_id, rel_path)）。
+const supportedUserVersion = 2
 
 // migrationFS 内嵌全部迁移脚本（规则 1：脚本内嵌，文件名单调递增）。
 //

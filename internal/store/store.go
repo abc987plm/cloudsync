@@ -156,6 +156,28 @@ type SelfWriteStore interface {
 	ListAll(ctx context.Context) ([]model.SelfWrite, error)
 }
 
+// SyncStateStore 是 sync_state 表的读写接口（条目级同步状态，SRS §7.1/§7.2）。
+//
+// 语义：以 (sync_root_id, rel_path) 为业务键（同一文件在同一同步盘内唯一）；
+// node_id 仅作关联展示，允许 0（对账尚未建立关联时）。
+type SyncStateStore interface {
+	// Upsert 按 (sync_root_id, rel_path) 幂等写入（存在则覆盖状态面字段）。
+	Upsert(ctx context.Context, row *model.SyncStateRow) error
+	// Get 按 (sync_root_id, rel_path) 读取；不存在返回 ErrNodeNotFound。
+	Get(ctx context.Context, syncRootID, relPath string) (*model.SyncStateRow, error)
+	// UpdateState 只更新状态面：sync_state + transfer_state + error 面 + updated_at。
+	//
+	// 这是状态机的唯一落库入口（engine 调用）；行为字段（base_*/cache_*）
+	// 由传输完成回调经 Upsert 更新，两者不允许混写。
+	UpdateState(ctx context.Context, syncRootID, relPath string,
+		st model.SyncState, transfer model.TransferSubState,
+		errorCode, errorDetail string, at int64) error
+	// DeleteByRoot 清空某同步盘的全部状态行（解绑时）。
+	DeleteByRoot(ctx context.Context, syncRootID string) (int64, error)
+	// Count 返回行数（自检用）。
+	Count(ctx context.Context) (int64, error)
+}
+
 // TransferQuery 是传输任务查询参数。
 type TransferQuery struct {
 	// AccountID 为空表示不过滤账号。
@@ -218,6 +240,7 @@ type Store interface {
 	AuditLog() AuditLogStore
 	USNIndex() USNIndexStore
 	SelfWrites() SelfWriteStore
+	SyncStates() SyncStateStore
 	Transfers() TransferTaskStore
 	Chunks() TransferChunkStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。

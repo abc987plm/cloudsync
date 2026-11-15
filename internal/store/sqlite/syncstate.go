@@ -1,0 +1,192 @@
+package sqlite
+
+// syncstate.go 实现 sync_state 表的读写（T-13，条目级同步状态持久化）。
+//
+// 写走唯一写者（db.wr），读走独立连接池。业务键 (sync_root_id, rel_path)
+// 由迁移 0002 的 UNIQUE 约束保证；写入仍用"先 UPDATE 后 INSERT（受影响
+// 0 行时）"的幂等模式（覆盖 0002 之前创建的旧库形态，行为一致）。
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/store"
+)
+
+// syncStateColumns 是 sync_state 的列顺序（scanSyncState 与 Upsert 共用）。
+const syncStateColumns = `id, sync_root_id, node_id, rel_path, is_dir, sync_state,
+	transfer_state, progress, cache_state, cached_bytes, mtime_local, hash_local,
+	base_mtime_local, base_mtime_cloud, base_hash, base_cloud_version,
+	version_seq, conflict_group, conflict_count_24h, error_code, error_detail,
+	retry_count, updated_at`
+
+// syncStateStore 实现 store.SyncStateStore。
+type syncStateStore struct{ db *DB }
+
+// Upsert 实现 store.SyncStateStore。
+func (s *syncStateStore) Upsert(ctx context.Context, row *model.SyncStateRow) error {
+	if row == nil || row.SyncRootID == "" || row.RelPath == "" {
+		return model.E(model.CodeParamInvalid, "syncstate: Upsert 需要 syncRootID 与 relPath")
+	}
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// 先尝试 UPDATE（绝大多数调用是状态刷新）。
+		res, err := tx.ExecContext(ctx, `UPDATE sync_state SET
+			node_id = ?, is_dir = ?, sync_state = ?, transfer_state = ?, progress = ?,
+			cache_state = ?, cached_bytes = ?, mtime_local = ?, hash_local = ?,
+			base_mtime_local = ?, base_mtime_cloud = ?, base_hash = ?, base_cloud_version = ?,
+			version_seq = ?, conflict_group = ?, conflict_count_24h = ?,
+			error_code = ?, error_detail = ?, retry_count = ?, updated_at = ?
+			WHERE sync_root_id = ? AND rel_path = ?`,
+			row.NodeID, boolToInt(row.IsDir), string(row.SyncState), string(row.TransferState),
+			row.Progress, string(row.CacheState), row.CachedBytes, row.MtimeLocal, row.HashLocal,
+			row.Base.MtimeLocal, row.Base.MtimeCloud, row.Base.Hash, row.Base.CloudVersion,
+			row.VersionSeq, row.ConflictGroup, row.ConflictCount24h,
+			row.ErrorCode, row.ErrorDetail, row.RetryCount, row.UpdatedAt,
+			row.SyncRootID, row.RelPath)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "更新同步状态失败 (path=%s)", row.RelPath)
+		}
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			return nil
+		}
+		// 不存在 → INSERT。
+		res, err = tx.ExecContext(ctx, `INSERT INTO sync_state
+			(sync_root_id, node_id, rel_path, is_dir, sync_state, transfer_state, progress,
+			 cache_state, cached_bytes, mtime_local, hash_local,
+			 base_mtime_local, base_mtime_cloud, base_hash, base_cloud_version,
+			 version_seq, conflict_group, conflict_count_24h, error_code, error_detail,
+			 retry_count, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			row.SyncRootID, row.NodeID, row.RelPath, boolToInt(row.IsDir),
+			string(row.SyncState), string(row.TransferState), row.Progress,
+			string(row.CacheState), row.CachedBytes, row.MtimeLocal, row.HashLocal,
+			row.Base.MtimeLocal, row.Base.MtimeCloud, row.Base.Hash, row.Base.CloudVersion,
+			row.VersionSeq, row.ConflictGroup, row.ConflictCount24h,
+			row.ErrorCode, row.ErrorDetail, row.RetryCount, row.UpdatedAt)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "写入同步状态失败 (path=%s)", row.RelPath)
+		}
+		if id, err := res.LastInsertId(); err == nil {
+			row.ID = id
+		}
+		return nil
+	})
+}
+
+// Get 实现 store.SyncStateStore。
+func (s *syncStateStore) Get(ctx context.Context, syncRootID, relPath string) (*model.SyncStateRow, error) {
+	row := s.db.read.QueryRowContext(ctx,
+		"SELECT "+syncStateColumns+" FROM sync_state WHERE sync_root_id = ? AND rel_path = ? LIMIT 1",
+		syncRootID, relPath)
+	out, err := scanSyncState(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, model.Wrap(model.CodeStoreNotFound, store.ErrNodeNotFound,
+				"同步状态不存在 (root=%s path=%s)", syncRootID, relPath)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// UpdateState 实现 store.SyncStateStore（状态面的唯一落库入口）。
+func (s *syncStateStore) UpdateState(ctx context.Context, syncRootID, relPath string,
+	st model.SyncState, transfer model.TransferSubState,
+	errorCode, errorDetail string, at int64) error {
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		// UPDATE 命中 0 行时插入一条仅含状态面的行（Get 前不存在的新文件场景）。
+		res, err := tx.ExecContext(ctx, `UPDATE sync_state SET
+			sync_state = ?, transfer_state = ?, error_code = ?, error_detail = ?, updated_at = ?
+			WHERE sync_root_id = ? AND rel_path = ?`,
+			string(st), string(transfer), errorCode, errorDetail, at, syncRootID, relPath)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "落库同步状态失败 (path=%s)", relPath)
+		}
+		if n, err := res.RowsAffected(); err == nil && n > 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO sync_state
+			(sync_root_id, rel_path, is_dir, sync_state, transfer_state, cache_state,
+			 error_code, error_detail, updated_at)
+			VALUES (?,?,?,?,?,?,?,?,?)`,
+			syncRootID, relPath, 0, string(st), string(transfer),
+			string(model.CacheUncached), errorCode, errorDetail, at)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "插入同步状态失败 (path=%s)", relPath)
+		}
+		return nil
+	})
+}
+
+// DeleteByRoot 实现 store.SyncStateStore。
+func (s *syncStateStore) DeleteByRoot(ctx context.Context, syncRootID string) (int64, error) {
+	var affected int64
+	err := s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, "DELETE FROM sync_state WHERE sync_root_id = ?", syncRootID)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "清理同步盘状态失败")
+		}
+		if n, raErr := res.RowsAffected(); raErr == nil {
+			affected = n
+		}
+		return nil
+	})
+	return affected, err
+}
+
+// Count 实现 store.SyncStateStore。
+func (s *syncStateStore) Count(ctx context.Context) (int64, error) {
+	var n int64
+	if err := s.db.read.QueryRowContext(ctx, "SELECT COUNT(*) FROM sync_state").Scan(&n); err != nil {
+		return 0, model.Wrap(model.CodeStoreIO, err, "统计同步状态失败")
+	}
+	return n, nil
+}
+
+// scanSyncState 读一行（base_* 四列组装成 BaseVersion）。
+func scanSyncState(sc rowScanner) (*model.SyncStateRow, error) {
+	var (
+		r                                     model.SyncStateRow
+		id, nodeID                            int64
+		isDir                                 int
+		st, transfer, cache                   string
+		baseMtimeLocal, baseMtimeCloud        sql.NullInt64 // base_* 可空（仅状态面行）
+		versionSeq, conflictCount             int64
+		retryCount                            int
+		hashLocal, baseHash, baseVer          sql.NullString
+		conflictGroup, errorCode, errorDetail sql.NullString
+	)
+	if err := sc.Scan(&id, &r.SyncRootID, &nodeID, &r.RelPath, &isDir, &st,
+		&transfer, &r.Progress, &cache, &r.CachedBytes, &r.MtimeLocal, &hashLocal,
+		&baseMtimeLocal, &baseMtimeCloud, &baseHash, &baseVer,
+		&versionSeq, &conflictGroup, &conflictCount, &errorCode, &errorDetail,
+		&retryCount, &r.UpdatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, err // 由调用方包装
+		}
+		return nil, model.Wrap(model.CodeStoreIO, err, "读取同步状态失败")
+	}
+	r.ID = id
+	r.NodeID = nodeID
+	r.IsDir = isDir != 0
+	r.SyncState = model.SyncState(st)
+	r.TransferState = model.TransferSubState(transfer)
+	r.CacheState = model.CacheState(cache)
+	r.HashLocal = hashLocal.String
+	r.Base = model.BaseVersion{
+		MtimeLocal: baseMtimeLocal.Int64, MtimeCloud: baseMtimeCloud.Int64,
+		Hash: baseHash.String, CloudVersion: baseVer.String,
+	}
+	r.VersionSeq = versionSeq
+	r.ConflictGroup = conflictGroup.String
+	r.ConflictCount24h = conflictCount
+	r.ErrorCode = errorCode.String
+	r.ErrorDetail = errorDetail.String
+	r.RetryCount = retryCount
+	return &r, nil
+}
+
+// 编译期接口断言。
+var _ store.SyncStateStore = (*syncStateStore)(nil)

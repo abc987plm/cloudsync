@@ -38,7 +38,9 @@ func seedAccount(t *testing.T, db *DB, id, alias string) string {
 	return acc.ID
 }
 
-// TestMigrateFromZero 对应 T-03 验收点①：迁移从 0→1 成功且 user_version=1。
+// TestMigrateFromZero 对应 T-03 验收点①：迁移从 0 到最高版本成功。
+// v2 起版本随迁移文件单调递增（T-13 的 sync_state 重建为 v2），断言改为
+// 追平 SupportedUserVersion()，避免每次加迁移都改测试。
 func TestMigrateFromZero(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
@@ -46,8 +48,8 @@ func TestMigrateFromZero(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取 user_version 失败: %v", err)
 	}
-	if v != 1 {
-		t.Fatalf("user_version = %d，期望 1", v)
+	if want := SupportedUserVersion(); v != want {
+		t.Fatalf("user_version = %d，期望 %d", v, want)
 	}
 	// 17 张表必须全部存在（16 张业务表 + idempotency_keys）。
 	want := []string{
