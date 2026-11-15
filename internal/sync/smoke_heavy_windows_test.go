@@ -47,6 +47,22 @@ var smokeDuration = func() time.Duration {
 	return time.Hour
 }()
 
+// smokeTransfers 是有界的任务计数器（只计数不留存任务——mockTransfers
+// 的 tasks 切片在 1h 高频负载下累积数 MB，属于夹具工件而非系统泄漏）。
+type smokeTransfers struct {
+	up   atomic.Int64
+	down atomic.Int64
+}
+
+func (m *smokeTransfers) Submit(_ context.Context, t *model.TransferTask) error {
+	if t.Kind == model.TransferUpload {
+		m.up.Add(1)
+	} else {
+		m.down.Add(1)
+	}
+	return nil
+}
+
 // procHandleCount 读当前进程句柄数（kernel32!GetProcessHandleCount）。
 var procGetHandleCount = syscall.NewLazyDLL("kernel32.dll").NewProc("GetProcessHandleCount")
 
@@ -85,7 +101,13 @@ func TestHeavySmokeOneHour(t *testing.T) {
 	if testing.Short() {
 		t.Skip("short 模式跳过冒烟")
 	}
-	env := newE2EFixture(t, "", model.DeleteSafe, nil)
+	sm := &smokeTransfers{}
+	env := newE2EFixture(t, "", model.DeleteSafe, nil,
+		func(o *StateEngineOptions) {
+			// 有界计数 mock：mockTransfers 的任务切片会随负载无界累积
+			//（1h ≈ 1.8 万条），污染内存断言——冒烟只看任务计数。
+			o.Transfers = sm
+		})
 	ctx := context.Background()
 
 	// 建立基线：首次全量（空树）。
@@ -235,8 +257,9 @@ func TestHeavySmokeOneHour(t *testing.T) {
 	}
 
 	// ---- 曲线数据摘要（验收留痕）----
-	t.Logf("冒烟时长=%v（预热=%v）本地操作数=%d 管线/执行错误=%d 采样数=%d",
-		smokeDuration, warmup, opsCount.Load(), errCount.Load(), len(samples))
+	t.Logf("冒烟时长=%v（预热=%v）本地操作数=%d 任务计数 up=%d down=%d 管线/执行错误=%d 采样数=%d",
+		smokeDuration, warmup, opsCount.Load(), sm.up.Load(), sm.down.Load(),
+		errCount.Load(), len(samples))
 	t.Logf("内存(MB)：首段=%.1f 中段=%.1f 末段=%.1f 稳态增长=%.1f%%（<10%%）峰值=%.1f",
 		baseHeap, midHeap, lastHeap, heapGrowth, maxOf(samples, func(s smokeSample) float64 { return s.heapMB }))
 	t.Logf("goroutine：基线=%.0f 末段=%.0f 峰值=%d", baseGor, lastGor,

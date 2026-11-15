@@ -138,7 +138,7 @@ type e2eEnv struct {
 // 操作适配 + mock transport + 假时钟，五件套（Reconciler/StateEngine/
 // ConflictService/DeleteExecutor/fakeCloudOps）共享同一 store。
 func newE2EFixture(t *testing.T, excludeRules string, dp model.DeletePolicy,
-	rcOpts func(*ReconcilerOptions)) *e2eEnv {
+	rcOpts func(*ReconcilerOptions), engOpts ...func(*StateEngineOptions)) *e2eEnv {
 
 	t.Helper()
 	ctx := context.Background()
@@ -189,6 +189,9 @@ func newE2EFixture(t *testing.T, excludeRules string, dp model.DeletePolicy,
 	})
 	if err != nil {
 		t.Fatalf("构造 StateEngine 失败: %v", err)
+	}
+	for _, f := range engOpts {
+		f(&eng.opts) // smoke 等长跑场景注入有界 Transfers（mock.tasks 无界累积会污染内存断言）
 	}
 	ro := ReconcilerOptions{
 		Store: db, Lister: fc, Transfers: mock,
