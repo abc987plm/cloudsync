@@ -38,6 +38,15 @@ info:
       ②`/events` 按 M1 实测行为修订（载荷 `{kind,taskId,attempt,total,bytes,code,detail,at}`、15s 心跳、
       豁免 X-CSD-Token、`streamToken` 参数改为可选并标注"后续任务"）；③CSRF 范围明确为
       mutating 请求，GET/HEAD/OPTIONS 豁免（安全方法 + SSE 兼容）。
+      **T-16 实测口径回写（主理人批准，2026-11-14）**：①`POST /sync-roots` 响应改为
+      `{root, impact}`（root 与 impact 平级），`impact` 引用新 schema `Estimate`
+      （10 项全量计数，替代 toAdd/toDelete/toConflict 占位三数）；②`dryRun=true` +
+      `syncRootId` 非空 = 方向切换预览，复用 POST、无独立端点；③`DELETE /sync-roots/{id}`
+      返回 `{removed:true}`，解绑即清 sync_state/conflicts/root 行，`mode=purgeCache` 留 M3；
+      ④`GET /sync-roots/{id}/states`（游标分页 + status 筛选）与 `POST /sync-roots/{id}/confirm`
+      （吃 ConfirmToken，STALE → `SYS_CONFIRM_STALE`）已在前版预置，本次按 T-16 实测口径
+      核对无 Schema 改动；⑤路由主命名 `sync-roots`，`syncroots` 为派发别名
+      （handler 内 dispatch，不单独占用路径、不在本文档另列）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
       `Capability` 增可选 `supportedDeltaKinds`。
@@ -1380,12 +1389,13 @@ paths:
           - `dryRun=true`：只做校验 + 影响面预览（walk 本地 + 云端枚举，与实际
             对账同一判定管线，误差 0），不落库不触发对账；
           - `syncRootId` 非空：对既有同步盘做**方向切换预览**（必须同时
-            `dryRun=true`，覆盖 direction 后只读预估）。
+            `dryRun=true`，覆盖 direction 后只读预估；**复用本端点，无独立方向预览端点**）。
         创建成功（dryRun 缺省/false）后**异步触发首次全量对账**，创建到对账
         开始 ≤3s（验收②）；`engine` 固定 `hydrate_on_open`（SDD §15 M2 注记）。
-        影响面 `impact` 输出 Estimate 全量计数（onlyLocal/onlyCloud/bothDiffer/
-        bothSame/pendingDelete/conflict/tasksSubmitted），替代本文件原占位的
-        toAdd/toDelete/toConflict 三数（架构师回写时更新 schema）。
+        影响面 `impact` 输出 **Estimate 全量计数**（`#/components/schemas/Estimate`：
+        onlyLocal/onlyCloud/bothDiffer/bothSame/pendingDelete/conflict/skipped/errors/
+        listRequests/tasksSubmitted 共 10 项），已替代本文件原占位的 toAdd/toDelete/
+        toConflict 三数（【T-16 实测口径回写 2026-11-14，主理人批准】）。
       requestBody:
         required: true
         content:
@@ -1402,16 +1412,10 @@ paths:
                   - type: object
                     properties:
                       data:
-                        allOf:
-                          - $ref: "#/components/schemas/SyncRoot"
-                          - type: object
-                            properties:
-                              impact:
-                                type: object
-                                properties:
-                                  toAdd: { type: integer }
-                                  toDelete: { type: integer }
-                                  toConflict: { type: integer }
+                        type: object
+                        properties:
+                          root: { $ref: "#/components/schemas/SyncRoot" }
+                          impact: { $ref: "#/components/schemas/Estimate" }
         "400":
           description: |
             `PARAM_LOCAL_NESTED` / `PARAM_LOCAL_SYSTEM_DIR` / `PARAM_LOCAL_NOT_WRITABLE` /
@@ -1478,6 +1482,10 @@ paths:
     delete:
       tags: [sync]
       summary: 解绑同步盘
+      description: |
+        解绑即清理（【T-16 实测口径回写 2026-11-14，主理人批准】）：该根的
+        `sync_state` / `conflicts` / `sync_roots` 行随解绑一并删除；返回
+        `{removed: true}`。`mode=purgeCache`（连带清缓存内容）**留 M3 实现**。
       parameters:
         - name: mode
           in: query
@@ -3318,6 +3326,23 @@ components:
         `/files?state=`、`/sync-entries?state=`、`FileEntry.syncState`、`SyncEntry.state`
         全部引用本枚举，禁止自由字符串。
       enum: [cloud_only, pending_download, downloading, synced, local_only, pending_upload, uploading, conflict, failed, ignored, pending_delete]
+
+    Estimate:
+      type: object
+      description: |
+        对账影响面全量计数（T-16；前四类与 SDD §9.3 差异集同源，
+        其余为跳过/错误/预算观测/任务提交计数）。
+      properties:
+        onlyLocal: { type: integer, description: 仅本地存在（待上传） }
+        onlyCloud: { type: integer, description: 仅云端存在（待下载/建占位） }
+        bothDiffer: { type: integer, description: 双端存在且内容不一致 }
+        bothSame: { type: integer, description: 双端一致 }
+        pendingDelete: { type: integer, description: 待删除（删除传播待执行） }
+        conflict: { type: integer, description: 冲突条目数 }
+        skipped: { type: integer, description: 被排除规则/容量等跳过 }
+        errors: { type: integer, description: 枚举/比对过程中的错误条数 }
+        listRequests: { type: integer, description: 云端 List 请求数（预算观测） }
+        tasksSubmitted: { type: integer, description: 本次提交的传输任务数 }
 
     SyncStateRow:
       type: object
