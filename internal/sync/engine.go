@@ -40,6 +40,10 @@ type StateEngineOptions struct {
 	Transfers TransferSubmitter
 	// Now 可注入假时钟（Unix ms）；nil 用 time.Now。
 	Now func() int64
+	// Conflicts 是冲突服务（T-15）；nil = 不做冲突副本生成（dry-run/兼容测试）。
+	// 配置后：recalc 以 conflicts 表的 open 态记录作为 ConflictOpen 输入；
+	// Compute 判出 conflict 且无 open 记录时触发 Detect（副本生成/降级）。
+	Conflicts *ConflictService
 	// Logger 可注入日志；nil 用 slog.Default()。
 	Logger *slog.Logger
 }
@@ -184,6 +188,14 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 	}
 	in := AssembleStateInput(existing, root.Direction, root.DeletePolicy,
 		localExists, size, mtime, hashLocal, node)
+	// ConflictOpen 输入：conflicts 表里该路径是否有 open 记录（T-15）。
+	// 有 open 记录时 Compute 短路到 conflict——防止冲突期间的后续事件
+	//（如 keep_both 副本改名引发的原始路径删除事件）触发删除传播。
+	conflictOpen := false
+	if e.opts.Conflicts != nil {
+		conflictOpen = e.opts.Conflicts.IsOpen(ctx, root.ID, relPath)
+	}
+	in.ConflictOpen = conflictOpen
 	cloudRel := joinCloudPath(root.CloudRelPath, relPath)
 
 	// ---- Compute（纯函数）----
@@ -196,6 +208,15 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 		return err
 	}
 	e.stateUpserts++
+
+	// ---- 冲突执行（T-15）：新检出的冲突触发副本生成/降级流程 ----
+	// conflictOpen 已为真说明 Detect 跑过（幂等），不再重复执行。
+	if res.State == model.StateConflict && !conflictOpen && e.opts.Conflicts != nil {
+		if _, derr := e.opts.Conflicts.Detect(ctx, root, relPath, in); derr != nil {
+			// Detect 失败不吞掉冲突状态：条目保持 conflict，后续事件重试。
+			e.opts.Logger.Warn("sync.conflict.detect_failed", "path", relPath, "err", derr.Error())
+		}
+	}
 
 	// ---- 触发动作：pending → 提交传输任务（幂等）----
 	return e.maybeSubmit(ctx, root, relPath, res, existing, in, cloudRel, node)

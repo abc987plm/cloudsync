@@ -204,10 +204,36 @@ type SyncStateStore interface {
 	// UpsertBatch 批量幂等写入（按 500 行切片提交，SDD 长事务禁令）。
 	// 对账批量落库用（T-14）；行为与逐行 Upsert 完全一致。
 	UpsertBatch(ctx context.Context, rows []model.SyncStateRow) error
+	// ListByState 列举某同步盘处于指定状态的行（删除传播消费 pending_delete，
+	// T-15）。按 updated_at ASC 返回（先进先出，避免饿死早到的待处理项）；
+	// limit <= 0 用 500。
+	ListByState(ctx context.Context, syncRootID string, st model.SyncState, limit int) ([]model.SyncStateRow, error)
 	// DeleteByRoot 清空某同步盘的全部状态行（解绑时）。
 	DeleteByRoot(ctx context.Context, syncRootID string) (int64, error)
 	// Count 返回行数（自检用）。
 	Count(ctx context.Context) (int64, error)
+}
+
+// ConflictStore 是 conflicts 表的读写接口（T-15，SDD DDL §9 + FR-35）。
+type ConflictStore interface {
+	// Create 写入冲突记录（ID 为空时由实现生成）；同组多行走多次调用。
+	Create(ctx context.Context, rec *model.ConflictRecord) error
+	// Get 按主键读取；不存在返回 ErrNodeNotFound。
+	Get(ctx context.Context, id string) (*model.ConflictRecord, error)
+	// GetOpenByPath 按 (root, rel_path) 读取 open 态记录（ConflictOpen 判定依据）。
+	GetOpenByPath(ctx context.Context, syncRootID, relPath string) (*model.ConflictRecord, error)
+	// ListOpen 列举某同步盘的 open 态冲突（冲突列表 API 的数据源），
+	// 按 created_at ASC（先进先出）。
+	ListOpen(ctx context.Context, syncRootID string) ([]model.ConflictRecord, error)
+	// CountRecent 统计某条目在 [since, now] 窗口内产生的冲突记录数
+	//（24h 冲突降级的计数口径，SRS §7.1 补充规则）。
+	CountRecent(ctx context.Context, syncRootID, relPath string, sinceMs, nowMs int64) (int64, error)
+	// Resolve 裁决：写 resolution / resolved_at 并把 state 置为
+	// resolved（ignore 裁决置 ignored）；记录不存在或不处于 open 态
+	// 返回 SYS_CONFLICT_GONE 语义错误（openapi 409）。
+	Resolve(ctx context.Context, id string, res model.ConflictResolution, at int64) error
+	// DeleteByRoot 清空某同步盘的冲突记录（解绑时；sync_roots 外键级联兜底）。
+	DeleteByRoot(ctx context.Context, syncRootID string) (int64, error)
 }
 
 // TransferQuery 是传输任务查询参数。
@@ -273,6 +299,7 @@ type Store interface {
 	USNIndex() USNIndexStore
 	SelfWrites() SelfWriteStore
 	SyncStates() SyncStateStore
+	Conflicts() ConflictStore
 	Transfers() TransferTaskStore
 	Chunks() TransferChunkStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。

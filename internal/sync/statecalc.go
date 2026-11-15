@@ -33,20 +33,21 @@ const (
 	reasonQueuedDownload       = "queued_download"
 	reasonQueuedUpload         = "queued_upload"
 	reasonExcluded             = "excluded"
-	reasonExcludedQueuedCancel = "excluded_task_cancelled" // FR-71：排除 + 待任务 → 忽略并取消任务
-	reasonDeleteLocalGone      = "delete_local_gone"       // 本地已删 → 待传播删除
-	reasonDeleteCloudGone      = "delete_cloud_gone"       // 云端已删 → 待删除本地
-	reasonKeepLocal            = "keep_local"              // 删除不传播 / 方向禁止 → 保留本地
-	reasonCloudOnlyUpOnly      = "cloud_only_up_only"      // up_only：云端变更仅更新索引
-	reasonEvictedPlaceholder   = "evicted_placeholder"     // 已同步占位（缓存释放后）
-	reasonFingerprintEqual     = "fingerprints_equal"      // 双端指纹一致 → synced
-	reasonLocalChanged         = "local_changed"           // 仅本地变 → 待上传
-	reasonCloudChanged         = "cloud_changed"           // 仅云端变 → 待下载
-	reasonBothChangedConflict  = "both_changed_conflict"   // 双端均变且指纹不同 → 冲突
-	reasonNoBaseConflict       = "no_base_conflict"        // 首同步双端非空且不同 → 冲突（Q11）
-	reasonFirstSyncUpload      = "first_sync_upload"       // 首同步仅本地 → 待上传
-	reasonFirstSyncDownload    = "first_sync_download"     // 首同步仅云端 → 待下载
-	reasonBothGone             = "both_gone_tombstone"     // 双端均已删除（墓碑）
+	reasonExcludedQueuedCancel = "excluded_task_cancelled"   // FR-71：排除 + 待任务 → 忽略并取消任务
+	reasonDeleteLocalGone      = "delete_local_gone"         // 本地已删 → 待传播删除
+	reasonDeleteCloudGone      = "delete_cloud_gone"         // 云端已删 → 待删除本地
+	reasonKeepLocal            = "keep_local"                // 删除不传播 / 方向禁止 → 保留本地
+	reasonCloudOnlyUpOnly      = "cloud_only_up_only"        // up_only：云端变更仅更新索引
+	reasonEvictedPlaceholder   = "evicted_placeholder"       // 已同步占位（缓存释放后）
+	reasonFingerprintEqual     = "fingerprints_equal"        // 双端指纹一致 → synced
+	reasonLocalChanged         = "local_changed"             // 仅本地变 → 待上传
+	reasonCloudChanged         = "cloud_changed"             // 仅云端变 → 待下载
+	reasonBothChangedConflict  = "both_changed_conflict"     // 双端均变且指纹不同 → 冲突
+	reasonNoBaseConflict       = "no_base_conflict"          // 首同步双端非空且不同 → 冲突（Q11）
+	reasonFirstSyncUpload      = "first_sync_upload"         // 首同步仅本地 → 待上传
+	reasonFirstSyncDownload    = "first_sync_download"       // 首同步仅云端 → 待下载
+	reasonBothGone             = "both_gone_tombstone"       // 双端均已删除（墓碑）
+	reasonDeleteVsModify       = "delete_vs_modify_conflict" // 一端删一端改 → 冲突（SDD §9.5，绝不静默覆盖）
 )
 
 // StateInput 是 Compute 的全部输入（SDD §9.1 签名 + TaskKind 偏差字段）。
@@ -164,6 +165,16 @@ func computeDeleteScenario(in StateInput) (StateResult, bool) {
 			return StateResult{model.StateSynced, reasonBothGone}, true
 		}
 		return StateResult{}, false
+	}
+
+	// 一端删除 + 一端修改 → 冲突（SDD §9.5 判定表最后一行：策略 keep_both
+	// 时保留两者，绝不删任何一方——把幸存侧的修改静默删掉就是数据丢失，
+	// 验收①的"无静默覆盖"红线）。幸存侧是否被改过以基线为参照。
+	if localGone && cloudChangedSinceBase(in) {
+		return StateResult{model.StateConflict, reasonDeleteVsModify}, true
+	}
+	if cloudGone && localChangedSinceBase(in) {
+		return StateResult{model.StateConflict, reasonDeleteVsModify}, true
 	}
 
 	switch {
@@ -291,4 +302,14 @@ func matchesBase(hash string, mtime, baseMtime int64, baseHash string) bool {
 // cacheUncached 判断缓存状态是否表示占位（无本地内容）。
 func cacheUncached(cs model.CacheState) bool {
 	return cs == model.CacheUncached
+}
+
+// cloudChangedSinceBase 判断云端当前内容是否已偏离基线（删除传播的冲突判定用）。
+func cloudChangedSinceBase(in StateInput) bool {
+	return !matchesBase(in.HashCloud, in.MtimeCloud, in.Base.MtimeCloud, in.Base.Hash)
+}
+
+// localChangedSinceBase 判断本地当前内容是否已偏离基线（删除传播的冲突判定用）。
+func localChangedSinceBase(in StateInput) bool {
+	return !matchesBase(in.HashLocal, in.MtimeLocal, in.Base.MtimeLocal, in.Base.Hash)
 }

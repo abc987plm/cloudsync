@@ -134,6 +134,41 @@ func (s *syncStateStore) UpsertBatch(ctx context.Context, rows []model.SyncState
 	return nil
 }
 
+// ListByState 实现 store.SyncStateStore（T-15 删除传播消费 pending_delete 用）。
+func (s *syncStateStore) ListByState(ctx context.Context, syncRootID string,
+	st model.SyncState, limit int) ([]model.SyncStateRow, error) {
+
+	if syncRootID == "" {
+		return nil, model.E(model.CodeParamInvalid, "syncstate: ListByState 缺少 syncRootID")
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	rows, err := s.db.read.QueryContext(ctx,
+		"SELECT "+syncStateColumns+" FROM sync_state WHERE sync_root_id = ? AND sync_state = ? "+
+			"ORDER BY updated_at ASC LIMIT ?",
+		syncRootID, string(st), limit)
+	if err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "按状态列举同步状态失败")
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]model.SyncStateRow, 0, limit)
+	for rows.Next() {
+		r, scanErr := scanSyncState(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, *r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "遍历同步状态失败")
+	}
+	return out, nil
+}
+
 // Get 实现 store.SyncStateStore。
 func (s *syncStateStore) Get(ctx context.Context, syncRootID, relPath string) (*model.SyncStateRow, error) {
 	row := s.db.read.QueryRowContext(ctx,

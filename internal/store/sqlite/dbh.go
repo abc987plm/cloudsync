@@ -70,6 +70,7 @@ type DB struct {
 	usn       *usnStore
 	selfWrite *selfWriteStore
 	syncState *syncStateStore
+	conflicts *conflictStore
 	transfers *transferStore
 	chunks    *chunkStore
 }
@@ -126,6 +127,7 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.usn = &usnStore{db: db}
 	db.selfWrite = &selfWriteStore{db: db}
 	db.syncState = &syncStateStore{db: db}
+	db.conflicts = &conflictStore{db: db}
 	db.transfers = &transferStore{db: db}
 	db.chunks = &chunkStore{db: db}
 	return db, nil
@@ -224,6 +226,9 @@ func (d *DB) SelfWrites() store.SelfWriteStore { return d.selfWrite }
 
 // SyncStates 实现 store.Store。
 func (d *DB) SyncStates() store.SyncStateStore { return d.syncState }
+
+// Conflicts 实现 store.Store。
+func (d *DB) Conflicts() store.ConflictStore { return d.conflicts }
 
 // Transfers 实现 store.Store。
 func (d *DB) Transfers() store.TransferTaskStore { return d.transfers }
