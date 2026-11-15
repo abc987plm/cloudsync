@@ -35,8 +35,11 @@ const (
 	writeQueueSize = 1024
 	// writeBatchMax 是单事务最多攒的写请求数。
 	writeBatchMax = 500
-	// writeFlushInterval 是攒批的最大等待时间。
+	// writeFlushInterval 是攒批的总等待窗口（并发突发下单批的存活上限）。
 	writeFlushInterval = 200 * time.Millisecond
+	// writeIdleFlush 是"空闲即刷"窗口：一批等不到新请求就立刻提交，
+	// 避免串行调用方吃满攒批总窗口（否则每次独立写事务固定延迟 200ms）。
+	writeIdleFlush = 10 * time.Millisecond
 )
 
 // Options 是打开索引库的参数。

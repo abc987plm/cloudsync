@@ -75,6 +75,65 @@ func (s *syncStateStore) Upsert(ctx context.Context, row *model.SyncStateRow) er
 	})
 }
 
+// UpsertBatch 实现 store.SyncStateStore：按 500 行一切片，每切片独立事务
+// （SDD 长事务禁令：对账批量写必须拆小事务提交）。行为与逐行 Upsert 一致。
+func (s *syncStateStore) UpsertBatch(ctx context.Context, rows []model.SyncStateRow) error {
+	const batch = 500
+	for start := 0; start < len(rows); start += batch {
+		end := start + batch
+		if end > len(rows) {
+			end = len(rows)
+		}
+		chunk := rows[start:end]
+		if err := s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			for i := range chunk {
+				r := &chunk[i]
+				if r.SyncRootID == "" || r.RelPath == "" {
+					return model.E(model.CodeParamInvalid, "syncstate: UpsertBatch 需要 syncRootID 与 relPath")
+				}
+				res, err := tx.ExecContext(ctx, `UPDATE sync_state SET
+					node_id = ?, is_dir = ?, sync_state = ?, transfer_state = ?, progress = ?,
+					cache_state = ?, cached_bytes = ?, mtime_local = ?, hash_local = ?,
+					base_mtime_local = ?, base_mtime_cloud = ?, base_hash = ?, base_cloud_version = ?,
+					version_seq = ?, conflict_group = ?, conflict_count_24h = ?,
+					error_code = ?, error_detail = ?, retry_count = ?, updated_at = ?
+					WHERE sync_root_id = ? AND rel_path = ?`,
+					r.NodeID, boolToInt(r.IsDir), string(r.SyncState), string(r.TransferState),
+					r.Progress, string(r.CacheState), r.CachedBytes, r.MtimeLocal, r.HashLocal,
+					r.Base.MtimeLocal, r.Base.MtimeCloud, r.Base.Hash, r.Base.CloudVersion,
+					r.VersionSeq, r.ConflictGroup, r.ConflictCount24h,
+					r.ErrorCode, r.ErrorDetail, r.RetryCount, r.UpdatedAt,
+					r.SyncRootID, r.RelPath)
+				if err != nil {
+					return model.Wrap(model.CodeStoreIO, err, "更新同步状态失败 (path=%s)", r.RelPath)
+				}
+				if n, e2 := res.RowsAffected(); e2 == nil && n > 0 {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO sync_state
+					(sync_root_id, node_id, rel_path, is_dir, sync_state, transfer_state, progress,
+					 cache_state, cached_bytes, mtime_local, hash_local,
+					 base_mtime_local, base_mtime_cloud, base_hash, base_cloud_version,
+					 version_seq, conflict_group, conflict_count_24h, error_code, error_detail,
+					 retry_count, updated_at)
+					VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+					r.SyncRootID, r.NodeID, r.RelPath, boolToInt(r.IsDir),
+					string(r.SyncState), string(r.TransferState), r.Progress,
+					string(r.CacheState), r.CachedBytes, r.MtimeLocal, r.HashLocal,
+					r.Base.MtimeLocal, r.Base.MtimeCloud, r.Base.Hash, r.Base.CloudVersion,
+					r.VersionSeq, r.ConflictGroup, r.ConflictCount24h,
+					r.ErrorCode, r.ErrorDetail, r.RetryCount, r.UpdatedAt); err != nil {
+					return model.Wrap(model.CodeStoreIO, err, "写入同步状态失败 (path=%s)", r.RelPath)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Get 实现 store.SyncStateStore。
 func (s *syncStateStore) Get(ctx context.Context, syncRootID, relPath string) (*model.SyncStateRow, error) {
 	row := s.db.read.QueryRowContext(ctx,

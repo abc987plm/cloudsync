@@ -1,0 +1,1200 @@
+// reconcile.go：对账（首次全量 + 增量）——T-14，SDD §9.3/§9.4。
+//
+// 首次对账（Run，mode=full）：
+//
+//	阶段 1  云端目录树 BFS（并发 4，pageSize 200，条目 500/事务落 nodes）
+//	阶段 2  本地快照（internal/fs/local 流式遍历，只元数据不读内容）
+//	阶段 3  差异 → StateInput → Compute（复用 T-13）→ sync_state 批量落库
+//	        → pending_upload/pending_download 提交传输任务
+//
+// 硬性约束（SDD）：
+//   - 只比元数据不拉内容（验收②：下载流量 <50MB —— 本文件从不调用 Download）；
+//   - 分批流式：云端 500/事务落库、本地回调流式消费；全树仅保留比对必需的
+//     元数据索引 cloudIdx（约 80B/条目，9.4 万条 ≈ 8MB，内存预算 ≤150MB）；
+//   - 可取消（ctx 贯穿）、可续跑：断点 = nodes.dir_loaded_at == roundStart，
+//     roundStart 持久化在 settings KV（key= reconcile_round:{rootID}），
+//     续跑时已完成目录改从 DB 读子树，不重复 List（验收③）；
+//   - `<根>/.cloudsync-trash` 在两侧扫描中一律剪枝（SDD §9.5 唯一定义点）。
+//
+// 增量对账（PollOnce，FR-34 路径 B）：目录级 mtime 比对——父目录列举时
+// 记录子目录 mtime，子目录 mtime 未变且已扫描过 → 跳过其 List；未跳过的
+// 目录内做 (新增/修改/删除) 三类元数据 diff，逐条走 T-13 状态机。
+package sync
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	stdsync "sync"
+	"time"
+
+	"github.com/cloudsync/drive/internal/fs/local"
+	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/store"
+)
+
+// CloudLister 是对账所需的云端元数据窄接口（生产注入 driver.Driver，测试注入 fake）。
+//
+// 刻意不依赖完整 Driver 接口：对账只读目录树，测试实现成本从"实现 20+ 方法"
+// 降为"实现 1 个 List"。
+type CloudLister interface {
+	List(ctx context.Context, dir model.CloudPath, page model.Page) (*model.ListResult, error)
+}
+
+// Mode 是对账模式（openapi：full 首次全量 / repair 重建索引）。
+type Mode string
+
+// 对账模式枚举。
+const (
+	// ModeFull 首次/常规全量对账。
+	ModeFull Mode = "full"
+	// ModeRepair 重建：清空该同步盘的 sync_state 后重扫（nodes 走 upsert 覆盖，
+	// 残留孤儿行由 child_count 机制收敛；SDD §13 故障表口径）。
+	ModeRepair Mode = "repair"
+)
+
+// Report 是一次对账的差异报告（四类差异 + 附加计数，SDD §9.3）。
+type Report struct {
+	// OnlyLocal 仅本地存在。
+	OnlyLocal int64
+	// OnlyCloud 仅云端存在。
+	OnlyCloud int64
+	// BothDiffer 双端均有但内容不同（含类型不匹配）。
+	BothDiffer int64
+	// BothSame 双端一致。
+	BothSame int64
+	// PendingDelete 待删除裁决（删除场景单列）。
+	PendingDelete int64
+	// Conflict 双端变且指纹不同（Compute 判 conflict）。
+	Conflict int64
+	// Skipped 被剪枝条目数（.cloudsync-trash 等）。
+	Skipped int64
+	// Errors 非致命错误数（单目录/单条目失败，不中断）。
+	Errors int64
+	// ListRequests 本轮云端 List 请求数（验收③的请求数口径）。
+	ListRequests int64
+	// TasksSubmitted 本轮提交的传输任务数。
+	TasksSubmitted int64
+}
+
+// cloudMeta 是云端条目的比对元数据（紧凑布局：9.4 万条 ≈ 8MB）。
+type cloudMeta struct {
+	NodeID int64
+	IsDir  bool
+	Size   int64
+	Mtime  int64
+	Hash   string
+}
+
+// ReconcilerOptions 是对账器构造参数。
+type ReconcilerOptions struct {
+	// Store 是索引库。
+	Store store.Store
+	// Lister 是云端元数据源（必填）。
+	Lister CloudLister
+	// Transfers 是传输任务提交口；nil = 只算状态不提交（测试 dry-run）。
+	Transfers TransferSubmitter
+	// Now 可注入假时钟（Unix ms）；nil 用 time.Now。
+	Now func() int64
+	// PollIntervalSec 是增量对账周期（秒）；0 = model.DefaultPollIntervalSec。
+	// 仅作为发现延迟的口径依据；周期调度由上层（app/API）驱动 PollOnce。
+	PollIntervalSec int
+	// ListConcurrency 是云端目录列举并发；0 = 4（SDD §9.3 预算表）。
+	ListConcurrency int
+	// MtimeToleranceMs 是 mtime 容差（毫秒）；0 = 2000（SDD §9.4：max(2s, cap 精度)）。
+	MtimeToleranceMs int64
+	// LocalConcurrency 是本地遍历 worker 数；0 = 4。
+	LocalConcurrency int
+	// Logger 可注入日志；nil 用 slog.Default()。
+	Logger *slog.Logger
+	// Progress 可选进度回调（phase ∈ {scan_cloud, scan_local, done}）。
+	Progress func(phase string, done int64)
+}
+
+// Reconciler 实现首次与增量对账。
+type Reconciler struct {
+	opts ReconcilerOptions
+}
+
+// NewReconciler 构造对账器。
+func NewReconciler(opts ReconcilerOptions) (*Reconciler, error) {
+	if opts.Store == nil || opts.Lister == nil {
+		return nil, model.E(model.CodeParamInvalid, "reconciler: 需要 Store 与 Lister")
+	}
+	if opts.Now == nil {
+		opts.Now = func() int64 { return time.Now().UnixMilli() }
+	}
+	if opts.PollIntervalSec <= 0 {
+		opts.PollIntervalSec = model.DefaultPollIntervalSec
+	}
+	if opts.ListConcurrency <= 0 {
+		opts.ListConcurrency = 4
+	}
+	if opts.MtimeToleranceMs <= 0 {
+		opts.MtimeToleranceMs = 2000
+	}
+	if opts.LocalConcurrency <= 0 {
+		opts.LocalConcurrency = 4
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	return &Reconciler{opts: opts}, nil
+}
+
+// progress 触发进度回调（nil 安全）。
+func (r *Reconciler) progress(phase string, done int64) {
+	if r.opts.Progress != nil {
+		r.opts.Progress(phase, done)
+	}
+}
+
+// ---- 断点续跑的轮次游标（settings KV） ----
+
+func roundKey(rootID string) string { return "reconcile_round:" + rootID }
+
+// loadRound 读取未完成的轮次时间戳；不存在返回 0。
+func (r *Reconciler) loadRound(ctx context.Context, rootID string) int64 {
+	v, err := r.opts.Store.Settings().Get(ctx, roundKey(rootID), rootID)
+	if err != nil || v == "" {
+		return 0
+	}
+	n, _ := strconv.ParseInt(v, 10, 64)
+	return n
+}
+
+// saveRound 持久化轮次时间戳（断点续跑的锚点）。
+func (r *Reconciler) saveRound(ctx context.Context, rootID string, round int64) error {
+	return r.opts.Store.Settings().Set(ctx, roundKey(rootID), rootID,
+		strconv.FormatInt(round, 10))
+}
+
+// clearRound 轮次完成后清除断点（下次全量从零开始）。
+func (r *Reconciler) clearRound(ctx context.Context, rootID string) {
+	_ = r.opts.Store.Settings().Delete(ctx, roundKey(rootID), rootID)
+}
+
+// Run 执行一次对账。可取消；中断后再次调用自动续跑（验收③）。
+func (r *Reconciler) Run(ctx context.Context, rootID string, mode Mode) (*Report, error) {
+	root, err := r.opts.Store.SyncRoots().Get(ctx, rootID)
+	if err != nil {
+		return nil, model.Wrap(model.CodeStoreNotFound, err, "同步盘不存在: %s", rootID)
+	}
+
+	rep := &Report{}
+	round := r.loadRound(ctx, rootID)
+	if round == 0 {
+		round = r.opts.Now()
+		if err := r.saveRound(ctx, rootID, round); err != nil {
+			return nil, model.Wrap(model.CodeStoreIO, err, "保存对账轮次失败")
+		}
+	}
+
+	if mode == ModeRepair {
+		// 重建：清本同步盘状态行（nodes 由 upsert 覆盖）。
+		if _, err := r.opts.Store.SyncStates().DeleteByRoot(ctx, rootID); err != nil {
+			return nil, model.Wrap(model.CodeStoreIO, err, "清理同步状态失败")
+		}
+	}
+
+	// ---- 阶段 1：云端目录树（BFS + 断点续跑）----
+	cloudIdx, err := r.scanCloud(ctx, root, round, rep)
+	if err != nil {
+		return rep, err // ctx 取消：断点已落，直接返回（续跑接手）
+	}
+
+	// ---- 阶段 2+3：本地快照 + 差异计算 + 批量落库 ----
+	if err := r.diffAndApply(ctx, root, cloudIdx, rep); err != nil {
+		return rep, err
+	}
+
+	// ---- 收尾：清断点 ----
+	r.clearRound(ctx, rootID)
+	r.progress("done", rep.BothSame+rep.OnlyLocal+rep.OnlyCloud+rep.BothDiffer)
+	r.opts.Logger.Info("sync.reconcile.done",
+		"root", rootID, "mode", mode,
+		"only_local", rep.OnlyLocal, "only_cloud", rep.OnlyCloud,
+		"both_differ", rep.BothDiffer, "both_same", rep.BothSame,
+		"pending_delete", rep.PendingDelete, "conflict", rep.Conflict,
+		"list_requests", rep.ListRequests, "tasks", rep.TasksSubmitted)
+	return rep, nil
+}
+
+// bfsItem 是云端 BFS 队列项。
+type bfsItem struct {
+	rel      string // 同步盘根相对路径（"" = 根）
+	dirMtime int64  // 父目录列举时看到的该目录 mtime（PollOnce 跳过判定用）
+}
+
+// markerFlushEvery 是目录摘要标记的增量落库节奏：每攒够这么多目录刷一次
+// （nodes 批先刷）。中断/崩溃最多重扫这么多目录——这是断点续跑的粒度下限，
+// 也保证验收③的"请求数差异 ≤5%"在中途取消场景下成立。
+const markerFlushEvery = 100
+
+// dirBFS 是云端 BFS 的工作队列（active 计数终止模式，同 local 包的 dirQueue）。
+type dirBFS struct {
+	mu     stdsync.Mutex
+	cond   *stdsync.Cond
+	queue  []bfsItem
+	active int
+	done   bool
+}
+
+func newDirBFS() *dirBFS {
+	b := &dirBFS{}
+	b.cond = stdsync.NewCond(&b.mu)
+	return b
+}
+
+func (b *dirBFS) push(it bfsItem) {
+	b.mu.Lock()
+	b.queue = append(b.queue, it)
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+func (b *dirBFS) pop() (bfsItem, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for {
+		if len(b.queue) > 0 {
+			it := b.queue[0]
+			b.queue = b.queue[1:]
+			b.active++
+			return it, true
+		}
+		if b.active == 0 {
+			b.done = true
+			b.cond.Broadcast()
+			return bfsItem{}, false
+		}
+		b.cond.Wait()
+	}
+}
+
+func (b *dirBFS) finish() {
+	b.mu.Lock()
+	b.active--
+	if b.active == 0 && len(b.queue) == 0 {
+		b.done = true
+		b.cond.Broadcast()
+	}
+	b.mu.Unlock()
+}
+
+// abort 强制终止（ctx 取消时唤醒等待中的 worker）。
+func (b *dirBFS) abort() {
+	b.mu.Lock()
+	b.done = true
+	b.cond.Broadcast()
+	b.mu.Unlock()
+}
+
+// scanCloud 扫描云端目录树：
+//   - 已完成目录（dir_loaded_at == round）从 DB 读子树（续跑不重复 List）；
+//   - 未完成目录走 Lister.List 分页列举，条目 500/事务落 nodes；
+//   - 返回 rel → cloudMeta 索引（比对用；本地遍历阶段逐步 delete 标记已见）。
+func (r *Reconciler) scanCloud(ctx context.Context, root *model.SyncRoot, round int64,
+	rep *Report) (map[string]cloudMeta, error) {
+
+	cloudIdx := make(map[string]cloudMeta, 1024)
+	// cloudIdx 由 BFS worker 并发写（processDir / loadChildrenFromDB），
+	// 单独互斥保护（读侧 diffAndApply 在 scanCloud 完成后才开始，无竞争）。
+	var cloudMu stdsync.Mutex
+	idxPut := func(rel string, m cloudMeta) {
+		cloudMu.Lock()
+		cloudIdx[rel] = m
+		cloudMu.Unlock()
+	}
+	nodeStore := r.opts.Store.Nodes()
+
+	// 扫描期计数（多 worker 并发累加，收尾合并进 rep）。
+	var cntMu stdsync.Mutex
+	var listReqs, skipped, errs int64
+
+	// 根行必须先落库：目录标记与子项挂父都按 rel_path 定位到它
+	//（子项挂父的父行查找 = 根行/父目录行；行缺失会让挂父子查询返回 NULL）。
+	if _, err := r.ensureRootNode(ctx, root); err != nil {
+		return nil, err
+	}
+
+	// 共享批缓冲（worker 间互斥；500/事务）。
+	var batchMu stdsync.Mutex
+	var batch []model.Node
+	flush := func(c context.Context) error {
+		batchMu.Lock()
+		defer batchMu.Unlock()
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := nodeStore.UpsertBatch(c, batch); err != nil {
+			return err
+		}
+		batch = batch[:0]
+		return nil
+	}
+	appendNode := func(n model.Node) error {
+		batchMu.Lock()
+		batch = append(batch, n)
+		over := len(batch) >= 500
+		batchMu.Unlock()
+		if over {
+			return flush(ctx)
+		}
+		return nil
+	}
+
+	// 目录摘要标记（断点续跑的跳过依据）+ 子项挂父（延迟回填）。
+	//
+	// 延迟挂父：子行落库时父行可能尚未提交（拿不到父 ID），故扫描期
+	// parent_id 留空，随目录标记经 UpdateChildCountByPath 统一回填——
+	// 这把每目录两次独立写事务（ensure 占位 + UpdateChildCount）降为
+	// 每 100 目录一次批量事务。没有这一步，唯一写者攒批窗口下
+	// 1.2 万目录就是 40 分钟量级（T-14 heavy 实测踩坑）。
+	var markerMu stdsync.Mutex
+	var markers []store.DirMarker
+	flushMarkers := func(c context.Context) error {
+		markerMu.Lock()
+		if len(markers) == 0 {
+			markerMu.Unlock()
+			return nil
+		}
+		pending := markers
+		markers = make([]store.DirMarker, 0, markerFlushEvery)
+		markerMu.Unlock()
+		if err := nodeStore.UpdateChildCountByPath(c, root.AccountID, pending); err != nil {
+			// 刷失败把批次放回队首：标记略旧只影响续跑起点，不影响正确性。
+			markerMu.Lock()
+			markers = append(pending, markers...)
+			markerMu.Unlock()
+			return err
+		}
+		return nil
+	}
+	addMarker := func(dirCloudRel string, listed int64, childRels []string) {
+		m := store.DirMarker{
+			RelPath: dirCloudRel, ChildCount: listed, LoadedAt: round,
+			Etag: "reconcile", ChildRelPaths: childRels,
+		}
+		markerMu.Lock()
+		markers = append(markers, m)
+		over := len(markers) >= markerFlushEvery
+		markerMu.Unlock()
+		if !over {
+			return
+		}
+		// 不变式：标记落库前必须先刷 nodes 批——否则"标记 ⇒ 子树已落库"
+		// 被破坏，中断续跑会按标记跳过尚未落库的子树（索引丢条目）。
+		if err := flush(ctx); err != nil {
+			return // nodes 刷失败则标记也不落（下轮重扫，无数据损失）
+		}
+		_ = flushMarkers(ctx) // 标记刷失败由收尾兜底
+	}
+
+	bfs := newDirBFS()
+
+	// processDir 处理一个目录：续跑读 DB，否则列举落库。
+	// 目录自身的 nodes 行由其父目录的列举统一落库（本函数只读不写目录行）；
+	// 根行例外，由 ensureRootNode 在扫描开始时确保存在。
+	processDir := func(it bfsItem) error {
+		cloudRel := joinCloudPath(root.CloudRelPath, it.rel)
+
+		// 续跑跳过判定：本轮已完成 → 从 DB 读子树（0 网络请求）。只读判定。
+		if it.rel != "" {
+			n, nerr := nodeStore.GetByPath(ctx, root.AccountID, cloudRel)
+			if nerr == nil {
+				if n.DirLoadedAt == round {
+					return r.loadChildrenFromDB(ctx, root, n, round, idxPut, bfs.push)
+				}
+			} else if model.CodeOf(nerr) != model.CodeStoreNotFound {
+				return model.Wrap(model.CodeStoreIO, nerr, "读目录节点失败: %s", cloudRel)
+			}
+		}
+
+		// 分页列举。
+		var listed int64
+		var childRels []string
+		page := model.Page{Limit: model.PageDefaultLimit}
+		for {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			res, lerr := r.opts.Lister.List(ctx, model.CloudPath{
+				Drive:   "", // 生产由 driver 适配层补全；fake 按 RelPath 匹配
+				Account: root.AccountID, RelPath: cloudRel,
+			}, page)
+			if lerr != nil {
+				// 单目录失败 → 计数继续（SRS：单目录失败不中断整树）。
+				// 不写标记：该目录下轮重扫（子项行已落库的走"无变化不重写"）。
+				cntMu.Lock()
+				errs++
+				cntMu.Unlock()
+				r.opts.Logger.Warn("sync.reconcile.list_failed", "dir", cloudRel, "err", lerr)
+				return nil
+			}
+			cntMu.Lock()
+			listReqs++
+			cntMu.Unlock()
+
+			for i := range res.Entries {
+				e := &res.Entries[i]
+				childRel := it.rel + "/" + e.Name
+				if it.rel == "" {
+					childRel = e.Name
+				}
+				if local.SkipTrash(childRel) {
+					cntMu.Lock()
+					skipped++
+					cntMu.Unlock()
+					continue
+				}
+				idxPut(childRel, cloudMeta{
+					IsDir: e.IsDir, Size: e.Size, Mtime: e.Mtime, Hash: e.Hash,
+				})
+				if e.IsDir {
+					bfs.push(bfsItem{rel: childRel, dirMtime: e.Mtime})
+				}
+				childCloudRel := joinCloudPath(root.CloudRelPath, childRel)
+				childRels = append(childRels, childCloudRel)
+				// 无变化条目不重写行：重写会把 dir_loaded_at 扫描标记清零
+				//（续跑时父目录 re-list 会抹掉已完成子目录的断点），
+				// 同时把全量对账的写量从 O(全树) 降为 O(差异)。
+				// rel_path 本身编码层级（父变则 rel 变），故无需比对 parent_id。
+				if existing, gerr := nodeStore.GetByPath(ctx, root.AccountID, childCloudRel); gerr == nil &&
+					existing.IsDir == e.IsDir && existing.Size == e.Size &&
+					existing.MtimeCloud == e.Mtime && existing.HashCloud == e.Hash &&
+					existing.IsTrashed == e.IsTrashed {
+					listed++
+					continue
+				}
+				// 延迟挂父：parentID 传 0（留空），由目录摘要标记统一回填。
+				if err := appendNode(entryToNode(root, e, childRel, 0, r.opts.Now())); err != nil {
+					return model.Wrap(model.CodeStoreIO, err, "批量落 nodes 失败")
+				}
+				listed++
+			}
+			if !res.HasMore {
+				break
+			}
+			page.Cursor = res.NextCursor
+		}
+
+		// 标记"本轮已扫"（断点续跑的跳过依据）+ 回填本目录子项的 parent_id，
+		// 并把本目录元数据补全进索引。
+		addMarker(cloudRel, listed, childRels)
+		if it.rel != "" {
+			idxPut(it.rel, cloudMeta{IsDir: true, Mtime: it.dirMtime})
+		}
+		r.progress("scan_cloud", listed)
+		return nil
+	}
+
+	// 种子先于 worker 启动入队（否则首个 pop() 会因"空队列 + active=0"
+	// 误判遍历完成，scanCloud 静默返回空索引——已实测踩坑）。
+	bfs.push(bfsItem{})
+
+	// worker 池。
+	var wg stdsync.WaitGroup
+	for i := 0; i < r.opts.ListConcurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				it, ok := bfs.pop()
+				if !ok || ctx.Err() != nil {
+					return
+				}
+				if err := processDir(it); err != nil {
+					cntMu.Lock()
+					errs++
+					cntMu.Unlock()
+					r.opts.Logger.Warn("sync.reconcile.dir_failed", "dir", it.rel, "err", err)
+				}
+				bfs.finish()
+			}
+		}()
+	}
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	// ctx 取消 → 唤醒全部 worker。
+	stop := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			bfs.abort()
+		case <-stop:
+		}
+	}()
+
+	<-doneCh
+	close(stop)
+
+	// 收尾（含取消路径）：finCtx 保证 ctx 取消后仍能把已扫内容落库。
+	// 顺序不可变：先刷 nodes 批、再刷目录标记——"标记 ⇒ 子树已落库"若被
+	// 破坏，续跑会按标记跳过尚未落库的子树（索引丢条目，且会误判为本地多出）。
+	finCtx := context.WithoutCancel(ctx)
+	if err := flush(finCtx); err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "批量落 nodes 失败")
+	}
+	if err := flushMarkers(finCtx); err != nil {
+		// 标记刷失败不中止：断点略旧 → 续跑多扫部分目录，正确性不受影响。
+		r.opts.Logger.Warn("sync.reconcile.marker_flush_failed", "err", err.Error())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	cntMu.Lock()
+	rep.ListRequests, rep.Skipped, rep.Errors = listReqs, skipped, errs
+	cntMu.Unlock()
+	return cloudIdx, nil
+}
+
+// ensureDirNode 确保目录的 nodes 行存在（不存在则建行）。现仅用于同步盘根
+// 行（普通目录行由其父目录的列举统一落库，摘要由目录标记批量补齐）。
+func (r *Reconciler) ensureDirNode(ctx context.Context, root *model.SyncRoot,
+	cloudRel string) (*model.Node, error) {
+
+	nodeStore := r.opts.Store.Nodes()
+	if n, err := nodeStore.GetByPath(ctx, root.AccountID, cloudRel); err == nil {
+		return n, nil
+	} else if model.CodeOf(err) != model.CodeStoreNotFound {
+		return nil, model.Wrap(model.CodeStoreIO, err, "读目录节点失败: %s", cloudRel)
+	}
+	name := path.Base("/" + cloudRel)
+	n := model.Node{
+		AccountID: root.AccountID,
+		RelPath:   cloudRel,
+		Name:      name,
+		IsDir:     true,
+		Origin:    model.OriginCloudScan,
+		CreatedAt: r.opts.Now(),
+		UpdatedAt: r.opts.Now(),
+	}
+	if _, err := nodeStore.Upsert(ctx, &n); err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "建目录节点失败: %s", cloudRel)
+	}
+	return nodeStore.GetByPath(ctx, root.AccountID, cloudRel)
+}
+
+// ensureRootNode 确保同步盘根的 nodes 行存在，返回该行。
+func (r *Reconciler) ensureRootNode(ctx context.Context, root *model.SyncRoot) (*model.Node, error) {
+	if root.CloudRelPath == "" {
+		// 根前缀为空（整账号绑定）：rel_path = "" 的行。
+		return r.ensureDirNode(ctx, root, "")
+	}
+	return r.ensureDirNode(ctx, root, root.CloudRelPath)
+}
+
+// loadChildrenFromDB 续跑路径：目录本轮已扫完，从 nodes 读回子树。
+// 子目录继续入队（它们各自再判断是否已扫）。
+func (r *Reconciler) loadChildrenFromDB(ctx context.Context, root *model.SyncRoot,
+	dirNode *model.Node, round int64, put func(string, cloudMeta),
+	push func(bfsItem)) error {
+
+	q := store.ListQuery{AccountID: root.AccountID, ParentID: &dirNode.ID, Limit: 1000}
+	for {
+		page, err := r.opts.Store.Nodes().List(ctx, q)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "读回子树失败")
+		}
+		for i := range page.Items {
+			n := &page.Items[i]
+			rel := trimCloudPrefix(root.CloudRelPath, n.RelPath)
+			put(rel, cloudMeta{NodeID: n.ID, IsDir: n.IsDir,
+				Size: n.Size, Mtime: n.MtimeCloud, Hash: n.HashCloud})
+			if n.IsDir {
+				push(bfsItem{rel: rel, dirMtime: n.MtimeCloud})
+			}
+		}
+		if !page.HasMore {
+			return nil
+		}
+		q.Cursor = page.NextCursor
+	}
+}
+
+// entryToNode 把云端条目转为 nodes 行（parentID <= 0 时置 NULL——外键约束）。
+func entryToNode(root *model.SyncRoot, e *model.CloudEntry, cloudRel string,
+	parentID int64, now int64) model.Node {
+
+	var parent *int64
+	if parentID > 0 {
+		parent = &parentID
+	}
+	return model.Node{
+		AccountID:  root.AccountID,
+		ParentID:   parent,
+		RelPath:    cloudRel,
+		Name:       e.Name,
+		IsDir:      e.IsDir,
+		Size:       e.Size,
+		SizeKnown:  e.SizeKnown,
+		MtimeCloud: e.Mtime,
+		CtimeCloud: e.CreatedAt,
+		CloudID:    e.CloudID,
+		HashCloud:  e.Hash,
+		HashAlgo:   e.HashAlgo,
+		IsTrashed:  e.IsTrashed,
+		Origin:     model.OriginCloudScan,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+}
+
+// ---- 阶段 2+3：本地快照 + 差异 + 落库 ----
+
+// diffAndApply 流式遍历本地树，逐条与 cloudIdx 比对：
+// 本地遍历命中即 delete(cloudIdx, rel)（遍历结束后剩余 = 仅云端），
+// 差异经 AssembleStateInput + Compute（复用 T-13）产出状态行，500/事务落库。
+func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
+	cloudIdx map[string]cloudMeta, rep *Report) error {
+
+	stateStore := r.opts.Store.SyncStates()
+	now := r.opts.Now()
+
+	var rows []model.SyncStateRow
+	var pendings []pendingTask
+	flush := func() error {
+		if len(rows) == 0 {
+			return nil
+		}
+		if err := stateStore.UpsertBatch(ctx, rows); err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "批量落 sync_state 失败")
+		}
+		rows = rows[:0]
+		return nil
+	}
+
+	// applyOne 对单条目做比对与状态产出；le == nil 表示本地不存在（仅云端剩余项）。
+	applyOne := func(rel string, le *local.Entry) error {
+		if rel == "" {
+			return nil
+		}
+		meta, cloudKnown := cloudIdx[rel]
+		delete(cloudIdx, rel) // 标记"本地已见"（剩余 = 仅云端）
+		var cm *cloudMeta
+		if cloudKnown {
+			m := meta
+			cm = &m
+		}
+
+		// 目录不进 11 态机（面向文件内容），按存在性落固定状态。
+		// 行走与文件相同的批量通道（500/事务）——逐目录一次独立写事务在
+		// 唯一写者攒批窗口下是 O(目录数) × 200ms 的量级（T-14 heavy 踩坑）。
+		isDir := (le != nil && le.IsDir) || (le == nil && cloudKnown && meta.IsDir)
+		if isDir {
+			existing, err := r.getStateRow(ctx, root.ID, rel)
+			if err != nil {
+				return err
+			}
+			st := model.StateSynced
+			mtimeLocal := int64(0)
+			if le != nil {
+				mtimeLocal = le.MtimeMs
+			} else if existing != nil {
+				mtimeLocal = existing.MtimeLocal // 仅云端：保留旧行的本地 mtime
+			}
+			switch {
+			case cm == nil:
+				rep.OnlyLocal++
+				st = model.StateLocalOnly
+			case le == nil:
+				rep.OnlyCloud++
+				st = model.StateCloudOnly
+			default:
+				rep.BothSame++
+			}
+			row := buildStateRow(root.ID, rel, true, StateResult{State: st},
+				model.SubIdle, existing, mtimeLocal, now)
+			row.ErrorCode = existingError(existing)
+			row.ErrorDetail = existingDetail(existing)
+			rows = append(rows, *row)
+			if len(rows) >= 500 {
+				return flush()
+			}
+			return nil
+		}
+
+		existing, err := r.getStateRow(ctx, root.ID, rel)
+		if err != nil {
+			return err
+		}
+
+		localExists := false
+		var size, mtime int64
+		if le != nil {
+			localExists = true
+			size, mtime = le.Size, le.MtimeMs
+		}
+
+		in := AssembleStateInput(existing, root.Direction, root.DeletePolicy,
+			localExists, size, mtime, "", cloudMetaToNode(cm))
+		res := Compute(in)
+		r.classify(rep, res.State)
+
+		// pending 任务预提交（行内直接标记 queued，避免万级单条回写）。
+		transfer := in.Task
+		if task := r.taskFor(root, rel, res, existing, in, cm); task != nil {
+			pendings = append(pendings, pendingTask{task: task, rel: rel})
+			transfer = model.SubQueued
+			rep.TasksSubmitted++
+		}
+
+		row := buildStateRow(root.ID, rel, false, res, transfer, existing, mtime, now)
+		if localExists {
+			// 本地有真实内容 → 缓存态为 cached（删除场景判定依赖此语义：
+			// uncached = 占位（云端文件、内容未落地），cached = 内容在本盘）。
+			row.CacheState = model.CacheCached
+		}
+		rows = append(rows, *row)
+		if len(rows) >= 500 {
+			return flush()
+		}
+		return nil
+	}
+
+	// 本地流式遍历（并发受控、symlink/权限错误不中断）。
+	var walkMu stdsync.Mutex
+	var walkErrs int64
+	werr := local.Walk(ctx, root.LocalPath, local.WalkOptions{
+		Concurrency: r.opts.LocalConcurrency,
+		Exclude:     local.SkipTrash,
+		OnError: func(relPath string, err error) {
+			walkMu.Lock()
+			walkErrs++
+			walkMu.Unlock()
+			r.opts.Logger.Debug("sync.reconcile.walk_skip", "path", relPath, "err", err)
+		},
+	}, func(e local.Entry) error {
+		return applyOne(e.RelPath, &e)
+	})
+	if werr != nil {
+		return werr
+	}
+	rep.Errors += walkErrs
+
+	// 仅云端（cloudIdx 剩余项）。
+	for rel := range cloudIdx {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := applyOne(rel, nil); err != nil {
+			return err
+		}
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+
+	// 批量落库完成后统一提交任务（Submit 失败只计数，不回滚状态）。
+	for i := range pendings {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		p := &pendings[i]
+		if r.opts.Transfers == nil {
+			continue // dry-run：不提交，行内 queued 标记无副作用（测试口径）
+		}
+		if err := r.opts.Transfers.Submit(ctx, p.task); err != nil {
+			rep.Errors++
+			r.opts.Logger.Warn("sync.reconcile.submit_failed", "path", p.rel, "err", err)
+		}
+	}
+	return nil
+}
+
+// pendingTask 是待提交的传输任务。
+type pendingTask struct {
+	task *model.TransferTask
+	rel  string
+}
+
+// taskFor 按状态生成传输任务（pending_upload / pending_download）。
+func (r *Reconciler) taskFor(root *model.SyncRoot, rel string, res StateResult,
+	existing *model.SyncStateRow, in StateInput, cm *cloudMeta) *model.TransferTask {
+
+	if existing != nil && existing.TransferState.IsActivity() {
+		return nil // 已有活动，不重复入队（与 engine 幂等口径一致）
+	}
+	cloudRel := joinCloudPath(root.CloudRelPath, rel)
+	var node *model.Node
+	if cm != nil && cm.NodeID > 0 {
+		node = &model.Node{ID: cm.NodeID}
+	}
+	switch res.State {
+	case model.StatePendingUpload:
+		if !root.Direction.AllowsUpload() {
+			return nil
+		}
+		return NewSyncTask(model.TransferUpload, root, rel, cloudRel, node,
+			localAbs(root.LocalPath, rel), cloudRel, in.SizeLocal)
+	case model.StatePendingDownload:
+		if !root.Direction.AllowsDownload() {
+			return nil
+		}
+		return NewSyncTask(model.TransferDownload, root, rel, cloudRel, node,
+			cloudRel, localAbs(root.LocalPath, rel), in.SizeCloud)
+	}
+	return nil
+}
+
+// classify 按状态累加四类差异计数。
+func (r *Reconciler) classify(rep *Report, st model.SyncState) {
+	switch st {
+	case model.StateSynced:
+		rep.BothSame++
+	case model.StateLocalOnly, model.StatePendingUpload:
+		rep.OnlyLocal++
+	case model.StateCloudOnly, model.StatePendingDownload:
+		rep.OnlyCloud++
+	case model.StatePendingDelete:
+		rep.PendingDelete++
+	case model.StateConflict:
+		rep.Conflict++
+	}
+}
+
+// ---- 增量对账（FR-34 路径 B） ----
+
+// PollOnce 执行一轮增量对账：目录级 mtime 比对——只有 mtime 变化或从未
+// 扫描过的目录才发起 List；目录内做 (新增/修改/删除) 元数据 diff。
+// 每条差异走 T-13 状态机（与全量对账同一 Compute 口径）。
+func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, error) {
+	root, err := r.opts.Store.SyncRoots().Get(ctx, rootID)
+	if err != nil {
+		return nil, model.Wrap(model.CodeStoreNotFound, err, "同步盘不存在: %s", rootID)
+	}
+	rep := &Report{}
+	round := r.opts.Now()
+
+	rootNode, err := r.ensureRootNode(ctx, root)
+	if err != nil {
+		return nil, err
+	}
+
+	// BFS（串行：跳过机制使每轮实际 List 数远小于目录总数）。
+	queue := []bfsItem{{}}
+	for len(queue) > 0 {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+		it := queue[0]
+		queue = queue[1:]
+
+		cloudRel := joinCloudPath(root.CloudRelPath, it.rel)
+		var dirNode *model.Node
+		if it.rel == "" {
+			dirNode = rootNode
+		} else {
+			n, nerr := r.opts.Store.Nodes().GetByPath(ctx, root.AccountID, cloudRel)
+			if nerr != nil {
+				if model.CodeOf(nerr) == model.CodeStoreNotFound {
+					continue // 目录已不存在
+				}
+				rep.Errors++
+				continue
+			}
+			dirNode = n
+			// 跳过判定：已扫描过 且 目录 mtime 未变 → 整目录跳过。
+			if n.DirLoadedAt > 0 && it.dirMtime != 0 &&
+				mtimeEqual(n.MtimeCloud, it.dirMtime, r.opts.MtimeToleranceMs) {
+				continue
+			}
+		}
+
+		// 列举 + 逐条 diff。
+		seen := make(map[string]struct{}, 64)
+		page := model.Page{Limit: model.PageDefaultLimit}
+		for {
+			res, lerr := r.opts.Lister.List(ctx, model.CloudPath{
+				Drive: "", Account: root.AccountID, RelPath: cloudRel,
+			}, page)
+			if lerr != nil {
+				rep.Errors++
+				r.opts.Logger.Warn("sync.reconcile.poll_list_failed", "dir", cloudRel, "err", lerr)
+				break
+			}
+			rep.ListRequests++
+			for i := range res.Entries {
+				e := &res.Entries[i]
+				childRel := it.rel + "/" + e.Name
+				if it.rel == "" {
+					childRel = e.Name
+				}
+				if local.SkipTrash(childRel) {
+					rep.Skipped++
+					continue
+				}
+				seen[e.Name] = struct{}{}
+				if e.IsDir {
+					queue = append(queue, bfsItem{rel: childRel, dirMtime: e.Mtime})
+					if err := r.pollDirEntry(ctx, root, childRel, e); err != nil {
+						rep.Errors++
+					}
+					continue
+				}
+				if err := r.pollFileEntry(ctx, root, childRel, e, rep); err != nil {
+					rep.Errors++
+				}
+			}
+			if !res.HasMore {
+				break
+			}
+			page.Cursor = res.NextCursor
+		}
+
+		// 删除检测：DB 子项中不在本次列举里的 → 云端已删。
+		if err := r.pollDetectDeletes(ctx, root, dirNode, seen, rep); err != nil {
+			rep.Errors++
+		}
+		// 标记扫描时刻（下轮跳过判定的 DirLoadedAt 依据）。
+		if err := r.opts.Store.Nodes().UpdateChildCount(ctx, dirNode.ID,
+			int64(len(seen)), round, "poll"); err != nil {
+			rep.Errors++
+		}
+	}
+	r.progress("done", rep.OnlyCloud+rep.OnlyLocal)
+	return rep, nil
+}
+
+// pollDirEntry 处理列举到的子目录：确保 nodes 行存在（新目录建行/刷新 mtime）。
+func (r *Reconciler) pollDirEntry(ctx context.Context, root *model.SyncRoot,
+	rel string, e *model.CloudEntry) error {
+
+	cloudRel := joinCloudPath(root.CloudRelPath, rel)
+	n, err := r.opts.Store.Nodes().GetByPath(ctx, root.AccountID, cloudRel)
+	if err == nil {
+		if n.MtimeCloud == e.Mtime {
+			return nil
+		}
+		n.MtimeCloud = e.Mtime
+		n.UpdatedAt = r.opts.Now()
+		_, err = r.opts.Store.Nodes().Upsert(ctx, n)
+		return err
+	}
+	if model.CodeOf(err) != model.CodeStoreNotFound {
+		return model.Wrap(model.CodeStoreIO, err, "读目录节点失败")
+	}
+	node := entryToNode(root, e, cloudRel, 0, r.opts.Now())
+	_, err = r.opts.Store.Nodes().Upsert(ctx, &node)
+	return err
+}
+
+// pollFileEntry 处理列举到的文件：新增/修改 → 状态机；无变化 → 跳过。
+func (r *Reconciler) pollFileEntry(ctx context.Context, root *model.SyncRoot,
+	rel string, e *model.CloudEntry, rep *Report) error {
+
+	cloudRel := joinCloudPath(root.CloudRelPath, rel)
+	node, err := r.opts.Store.Nodes().GetByPath(ctx, root.AccountID, cloudRel)
+	if err != nil {
+		if model.CodeOf(err) != model.CodeStoreNotFound {
+			return model.Wrap(model.CodeStoreIO, err, "读文件节点失败")
+		}
+		node = nil
+	} else if node.Size == e.Size && node.MtimeCloud == e.Mtime && node.HashCloud == e.Hash {
+		return nil // 无变化快速路径：size/mtime/hash 三元组全等
+	}
+
+	// 云端有变（或新文件）→ 刷新 nodes → 状态机。
+	if node != nil {
+		node.Size = e.Size
+		node.SizeKnown = e.SizeKnown
+		node.MtimeCloud = e.Mtime
+		node.HashCloud = e.Hash
+		node.IsTrashed = e.IsTrashed
+		node.UpdatedAt = r.opts.Now()
+		if _, err := r.opts.Store.Nodes().Upsert(ctx, node); err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "刷新文件节点失败")
+		}
+	} else {
+		n := entryToNode(root, e, cloudRel, 0, r.opts.Now())
+		id, uerr := r.opts.Store.Nodes().Upsert(ctx, &n)
+		if uerr != nil {
+			return model.Wrap(model.CodeStoreIO, uerr, "建文件节点失败")
+		}
+		node = &n
+		node.ID = id
+	}
+
+	existing, err := r.getStateRow(ctx, root.ID, rel)
+	if err != nil {
+		return err
+	}
+	le, leOK := statLocal(root, rel)
+	in := AssembleStateInput(existing, root.Direction, root.DeletePolicy,
+		leOK, le.Size, le.MtimeMs, "", node)
+	res := Compute(in)
+	r.classify(rep, res.State)
+
+	if err := r.opts.Store.SyncStates().UpdateState(ctx, root.ID, rel,
+		res.State, in.Task, existingError(existing), existingDetail(existing),
+		r.opts.Now()); err != nil {
+		return err
+	}
+	if task := r.taskFor(root, rel, res, existing, in, cloudNodeMeta(node)); task != nil &&
+		r.opts.Transfers != nil {
+		if err := r.opts.Transfers.Submit(ctx, task); err != nil {
+			return model.Wrap(model.CodeSysInternal, err, "提交任务失败: %s", rel)
+		}
+		rep.TasksSubmitted++
+		return r.opts.Store.SyncStates().UpdateState(ctx, root.ID, rel,
+			res.State, model.SubQueued, "", "", r.opts.Now())
+	}
+	return nil
+}
+
+// pollDetectDeletes 对比 DB 子项与本次列举：消失者走状态机（删除传播判定）。
+func (r *Reconciler) pollDetectDeletes(ctx context.Context, root *model.SyncRoot,
+	dirNode *model.Node, seen map[string]struct{}, rep *Report) error {
+
+	q := store.ListQuery{AccountID: root.AccountID, ParentID: &dirNode.ID, Limit: 1000}
+	for {
+		page, err := r.opts.Store.Nodes().List(ctx, q)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "读子项失败")
+		}
+		for i := range page.Items {
+			n := &page.Items[i]
+			if _, ok := seen[n.Name]; ok {
+				continue
+			}
+			rel := trimCloudPrefix(root.CloudRelPath, n.RelPath)
+			existing, err := r.getStateRow(ctx, root.ID, rel)
+			if err != nil {
+				return err
+			}
+			var cm *cloudMeta
+			if n.IsDir {
+				m := cloudMeta{NodeID: n.ID, IsDir: true, Size: n.Size, Mtime: n.MtimeCloud}
+				cm = &m
+			}
+			// 云端视角：条目已不在列举里 → CloudExists=false；本地存在性按磁盘实况。
+			le, leOK := statLocal(root, rel)
+			in := AssembleStateInput(existing, root.Direction, root.DeletePolicy,
+				leOK, le.Size, le.MtimeMs, "", cloudMetaToNode(cm))
+			// cloudMetaToNode(cm) 对文件返回 nil（cm 为 nil）→ CloudExists=false 正确；
+			// 对目录保留 DB 元数据仅供展示（CloudExists 由 Compute 的删除场景解释）。
+			if n.IsDir {
+				in.CloudExists = false // 删除场景以"列举中不存在"为准
+			}
+			res := Compute(in)
+			r.classify(rep, res.State)
+			if err := r.opts.Store.SyncStates().UpdateState(ctx, root.ID, rel,
+				res.State, in.Task, existingError(existing), existingDetail(existing),
+				r.opts.Now()); err != nil {
+				return err
+			}
+		}
+		if !page.HasMore {
+			return nil
+		}
+		q.Cursor = page.NextCursor
+	}
+}
+
+// ---- 小工具 ----
+
+// getStateRow 读状态行；不存在返回 nil。
+func (r *Reconciler) getStateRow(ctx context.Context, rootID, rel string) (*model.SyncStateRow, error) {
+	row, err := r.opts.Store.SyncStates().Get(ctx, rootID, rel)
+	if err == nil {
+		return row, nil
+	}
+	if model.CodeOf(err) == model.CodeStoreNotFound {
+		return nil, nil
+	}
+	return nil, model.Wrap(model.CodeStoreIO, err, "读状态行失败")
+}
+
+// buildStateRow 组装 sync_state 行（批量落库用）。
+func buildStateRow(rootID, rel string, isDir bool, res StateResult, transfer model.TransferSubState,
+	existing *model.SyncStateRow, mtimeLocal int64, now int64) *model.SyncStateRow {
+
+	row := &model.SyncStateRow{
+		SyncRootID:    rootID,
+		RelPath:       rel,
+		IsDir:         isDir,
+		SyncState:     res.State,
+		TransferState: transfer,
+		MtimeLocal:    mtimeLocal,
+		UpdatedAt:     now,
+	}
+	if existing != nil {
+		row.Base = existing.Base
+		row.CacheState = existing.CacheState
+		row.CachedBytes = existing.CachedBytes
+		row.VersionSeq = existing.VersionSeq
+		row.ConflictGroup = existing.ConflictGroup
+		row.ConflictCount24h = existing.ConflictCount24h
+		row.RetryCount = existing.RetryCount
+	} else {
+		row.CacheState = model.CacheUncached
+	}
+	return row
+}
+
+// cloudMetaToNode 把比对元数据还原为 StateInput 所需的最小 Node 视图。
+func cloudMetaToNode(cm *cloudMeta) *model.Node {
+	if cm == nil {
+		return nil
+	}
+	return &model.Node{ID: cm.NodeID, IsDir: cm.IsDir, Size: cm.Size,
+		SizeKnown: true, MtimeCloud: cm.Mtime, HashCloud: cm.Hash}
+}
+
+// cloudNodeMeta 反向打包（poll 路径任务构造用）。
+func cloudNodeMeta(n *model.Node) *cloudMeta {
+	if n == nil {
+		return nil
+	}
+	return &cloudMeta{NodeID: n.ID, IsDir: n.IsDir, Size: n.Size, Mtime: n.MtimeCloud, Hash: n.HashCloud}
+}
+
+// trimCloudPrefix 把账号级云端路径还原为同步盘相对路径。
+func trimCloudPrefix(prefix, cloudRel string) string {
+	if prefix == "" || prefix == "/" {
+		return cloudRel
+	}
+	return strings.TrimPrefix(cloudRel, prefix+"/")
+}
+
+// mtimeEqual 按 mtime 容差比较（SDD §9.4）。
+func mtimeEqual(a, b, tolMs int64) bool {
+	d := a - b
+	if d < 0 {
+		d = -d
+	}
+	return d <= tolMs
+}
+
+// statLocal 取本地条目元数据；不存在返回 ok=false。
+func statLocal(root *model.SyncRoot, rel string) (local.Entry, bool) {
+	st, err := os.Stat(localAbs(root.LocalPath, rel))
+	if err != nil {
+		return local.Entry{}, false
+	}
+	return local.Entry{IsDir: st.IsDir(), Size: st.Size(),
+		MtimeMs: st.ModTime().UnixMilli()}, true
+}
+
+// existingError/Detail 取旧行的错误面（保持 failed 语义不丢）。
+func existingError(existing *model.SyncStateRow) string {
+	if existing == nil {
+		return ""
+	}
+	return existing.ErrorCode
+}
+
+func existingDetail(existing *model.SyncStateRow) string {
+	if existing == nil {
+		return ""
+	}
+	return existing.ErrorDetail
+}

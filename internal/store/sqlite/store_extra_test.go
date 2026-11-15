@@ -144,6 +144,89 @@ func TestUpdateChildCount(t *testing.T) {
 	}
 }
 
+// TestUpdateChildCountByPath 校验对账批量目录摘要写入与子项延迟挂父（T-14）。
+func TestUpdateChildCountByPath(t *testing.T) {
+	db := openTestDB(t)
+	acc := seedAccount(t, db, "acc-1", "主账号")
+	ctx := context.Background()
+
+	// 模拟对账扫描期的落库形态：根行 + 目录行 + 子项行，parent_id 全部留空。
+	batch := []model.Node{
+		{AccountID: acc, RelPath: "", Name: ".", IsDir: true, Origin: model.OriginCloudScan},
+		{AccountID: acc, RelPath: "d", Name: "d", IsDir: true, Origin: model.OriginCloudScan},
+		{AccountID: acc, RelPath: "d/a.txt", Name: "a.txt", Origin: model.OriginCloudScan},
+		{AccountID: acc, RelPath: "d/b.txt", Name: "b.txt", Origin: model.OriginCloudScan},
+		{AccountID: acc, RelPath: "d/sub", Name: "sub", IsDir: true, Origin: model.OriginCloudScan},
+		{AccountID: acc, RelPath: "top.txt", Name: "top.txt", Origin: model.OriginCloudScan},
+	}
+	if err := db.Nodes().UpsertBatch(ctx, batch); err != nil {
+		t.Fatalf("批量落库失败: %v", err)
+	}
+
+	// 一个批量调用同时完成：目录摘要（d）+ 子项挂父 + 根摘要与根子项挂父。
+	markers := []store.DirMarker{
+		{RelPath: "d", ChildCount: 3, LoadedAt: 1700000000000, Etag: "reconcile",
+			ChildRelPaths: []string{"d/a.txt", "d/b.txt", "d/sub"}},
+		{RelPath: "", ChildCount: 2, LoadedAt: 1700000000000, Etag: "reconcile",
+			ChildRelPaths: []string{"d", "top.txt"}},
+	}
+	if err := db.Nodes().UpdateChildCountByPath(ctx, acc, markers); err != nil {
+		t.Fatalf("批量目录摘要失败: %v", err)
+	}
+
+	dir, err := db.Nodes().GetByPath(ctx, acc, "d")
+	if err != nil {
+		t.Fatalf("读目录行失败: %v", err)
+	}
+	if dir.ChildCount != 3 || dir.DirLoadedAt != 1700000000000 || dir.DirEtag != "reconcile" {
+		t.Fatalf("目录摘要不一致: %+v", dir)
+	}
+	root, err := db.Nodes().GetByPath(ctx, acc, "")
+	if err != nil {
+		t.Fatalf("读根行失败: %v", err)
+	}
+	if root.ChildCount != 2 || root.DirLoadedAt != 1700000000000 {
+		t.Fatalf("根摘要不一致: %+v", root)
+	}
+
+	// 子项挂父：三个子项 + 根的两个子项。
+	for _, rel := range []string{"d/a.txt", "d/b.txt", "d/sub"} {
+		n, gerr := db.Nodes().GetByPath(ctx, acc, rel)
+		if gerr != nil {
+			t.Fatalf("读子项 %s 失败: %v", rel, gerr)
+		}
+		if n.ParentID == nil || *n.ParentID != dir.ID {
+			t.Fatalf("子项 %s 未挂到正确父级: %+v", rel, n.ParentID)
+		}
+	}
+	for _, rel := range []string{"d", "top.txt"} {
+		n, gerr := db.Nodes().GetByPath(ctx, acc, rel)
+		if gerr != nil {
+			t.Fatalf("读子项 %s 失败: %v", rel, gerr)
+		}
+		if n.ParentID == nil || *n.ParentID != root.ID {
+			t.Fatalf("根子项 %s 未挂到根: %+v", rel, n.ParentID)
+		}
+	}
+
+	// 幂等重放：已有 parent_id 不被改写（不应报错、父级不变）。
+	if err := db.Nodes().UpdateChildCountByPath(ctx, acc, markers); err != nil {
+		t.Fatalf("重放应幂等: %v", err)
+	}
+	n, _ := db.Nodes().GetByPath(ctx, acc, "d/a.txt")
+	if n.ParentID == nil || *n.ParentID != dir.ID {
+		t.Fatalf("重放后父级被破坏: %+v", n)
+	}
+
+	// 边界：空 marker 不做事；缺 accountID 报参数错误。
+	if err := db.Nodes().UpdateChildCountByPath(ctx, acc, nil); err != nil {
+		t.Fatalf("空 marker 应为 no-op: %v", err)
+	}
+	if err := db.Nodes().UpdateChildCountByPath(ctx, "", markers); err == nil {
+		t.Fatal("缺 accountID 应报参数错误")
+	}
+}
+
 // TestUSNIndex 覆盖 FRN 索引的写入、乱序保护与整卷清理。
 func TestUSNIndex(t *testing.T) {
 	db := openTestDB(t)

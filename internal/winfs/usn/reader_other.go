@@ -6,6 +6,8 @@ package usn
 import (
 	"context"
 	"fmt"
+
+	"github.com/cloudsync/drive/internal/winapi"
 )
 
 // errNotSupported 是存根统一错误。
@@ -33,6 +35,16 @@ func (r *Reader) Close() error { return nil }
 
 // VolumePath 存根。
 func (r *Reader) VolumePath() string { return "" }
+
+// Query 查询 journal 元数据。存根（journal 是 NTFS 专属机制）。
+func (r *Reader) Query() (winapi.JournalInfo, error) {
+	return winapi.JournalInfo{}, errNotSupported("Query")
+}
+
+// Ensure 确保 journal 存在。存根。
+func (r *Reader) Ensure() (winapi.JournalInfo, error) {
+	return winapi.JournalInfo{}, errNotSupported("Ensure")
+}
 
 // ReadBatch 存根。
 func (r *Reader) ReadBatch(startUsn int64) (Batch, error) {

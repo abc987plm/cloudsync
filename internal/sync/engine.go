@@ -177,38 +177,14 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 		errorDetail = row.ErrorDetail
 	}
 
+	// ---- 组装 StateInput（与 reconcile 共用 apply.go 的唯一组装函数）----
+	node, nodeErr := e.lookupCloudNode(ctx, root, relPath)
+	if nodeErr != nil {
+		return nodeErr
+	}
+	in := AssembleStateInput(existing, root.Direction, root.DeletePolicy,
+		localExists, size, mtime, hashLocal, node)
 	cloudRel := joinCloudPath(root.CloudRelPath, relPath)
-	node, nodeErr := e.opts.Store.Nodes().GetByPath(ctx, root.AccountID, cloudRel)
-	cloudExists := nodeErr == nil
-	if nodeErr != nil && model.CodeOf(nodeErr) != model.CodeStoreNotFound {
-		// 非"不存在"类错误（真 IO 故障）才上抛；不存在/软删都视为云端无此条目。
-		return model.Wrap(model.CodeStoreIO, nodeErr, "读取云端节点失败: %s", cloudRel)
-	}
-
-	in := StateInput{
-		Direction:    root.Direction,
-		DeletePolicy: root.DeletePolicy,
-		LocalExists:  localExists,
-		CloudExists:  cloudExists,
-		MtimeLocal:   mtime,
-		MtimeCloud:   cloudMtime(node),
-		SizeLocal:    size,
-		SizeCloud:    cloudSize(node),
-		HashLocal:    hashLocal,
-		HashCloud:    cloudHash(node),
-		Task:         model.SubIdle,
-		TaskKind:     model.TransferUpload,
-		CacheState:   model.CacheUncached,
-	}
-	if existing != nil {
-		in.Task = existing.TransferState
-		in.CacheState = existing.CacheState
-		in.Base = existing.Base
-		in.LastError = existing.ErrorCode
-	}
-	if in.Task == model.SubQueued || in.Task == model.SubRunning {
-		in.TaskKind = inferTaskKind(in, root)
-	}
 
 	// ---- Compute（纯函数）----
 	res := Compute(in)
@@ -223,6 +199,23 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 
 	// ---- 触发动作：pending → 提交传输任务（幂等）----
 	return e.maybeSubmit(ctx, root, relPath, res, existing, in, cloudRel, node)
+}
+
+// lookupCloudNode 读取云端节点；不存在（含软删）返回 (nil, nil)，
+// 真 IO 故障返回错误（上抛给调用方计数）。
+func (e *StateEngine) lookupCloudNode(ctx context.Context, root *model.SyncRoot,
+	relPath string) (*model.Node, error) {
+
+	cloudRel := joinCloudPath(root.CloudRelPath, relPath)
+	node, err := e.opts.Store.Nodes().GetByPath(ctx, root.AccountID, cloudRel)
+	if err == nil {
+		return node, nil
+	}
+	if model.CodeOf(err) == model.CodeStoreNotFound {
+		// "不存在"类错误（含软删）→ 云端无此条目，不视为故障。
+		return nil, nil
+	}
+	return nil, model.Wrap(model.CodeStoreIO, err, "读取云端节点失败: %s", cloudRel)
 }
 
 // maybeSubmit 在结果为 pending_upload / pending_download 时提交传输任务。
@@ -246,14 +239,14 @@ func (e *StateEngine) maybeSubmit(ctx context.Context, root *model.SyncRoot, rel
 		if !root.Direction.AllowsUpload() {
 			return nil
 		}
-		task = e.newTask(model.TransferUpload, root, relPath, cloudRel, node,
+		task = NewSyncTask(model.TransferUpload, root, relPath, cloudRel, node,
 			localAbs(root.LocalPath, relPath), cloudRel, in.SizeLocal)
 
 	case model.StatePendingDownload:
 		if !root.Direction.AllowsDownload() {
 			return nil
 		}
-		task = e.newTask(model.TransferDownload, root, relPath, cloudRel, node,
+		task = NewSyncTask(model.TransferDownload, root, relPath, cloudRel, node,
 			cloudRel, localAbs(root.LocalPath, relPath), in.SizeCloud)
 
 	default:
@@ -270,30 +263,11 @@ func (e *StateEngine) maybeSubmit(ctx context.Context, root *model.SyncRoot, rel
 		res.State, model.SubQueued, "", "", e.opts.Now())
 }
 
-// newTask 构造 sync 优先级的传输任务；ID/State/CreatedAt/MaxAttempt 由 transport 补齐。
-func (e *StateEngine) newTask(kind model.TransferKind, root *model.SyncRoot, relPath, cloudRel string,
-	node *model.Node, src, dst string, size int64) *model.TransferTask {
-	t := &model.TransferTask{
-		Kind:       kind,
-		Priority:   model.PrioritySync,
-		AccountID:  root.AccountID,
-		SyncRootID: &root.ID,
-		SrcPath:    src,
-		DstPath:    dst,
-		FileKey:    root.ID + ":" + relPath, // 单飞键：同一文件不并发（FR-65）
-		Size:       size,
-	}
-	if node != nil {
-		t.NodeID = &node.ID
-	}
-	return t
-}
-
 // inferTaskKind 在条目有排队/执行活动时推断活动类型：
 // 本地存在 → 大概率在上传管线；否则在下载管线。仅用于 Compute 的
 // running/queued 分档展示，真正的类型由 transport 回调在完成时校正。
-func inferTaskKind(in StateInput, root *model.SyncRoot) model.TransferKind {
-	if in.LocalExists && root.Direction.AllowsUpload() {
+func inferTaskKind(in StateInput, direction model.Direction) model.TransferKind {
+	if in.LocalExists && direction.AllowsUpload() {
 		return model.TransferUpload
 	}
 	return model.TransferDownload

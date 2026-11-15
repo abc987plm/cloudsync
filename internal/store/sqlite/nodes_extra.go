@@ -126,6 +126,70 @@ func (s *nodeStore) UpdateChildCount(ctx context.Context, id int64, childCount i
 	})
 }
 
+// UpdateChildCountByPath 实现 store.NodeStore（对账批量写目录摘要 + 子项挂父）。
+//
+// 全部定位走 rel_path_hash（唯一索引），不扫 rel_path 字符串；
+// 每 500 条 marker 一个事务（SDD 长事务禁令）。
+func (s *nodeStore) UpdateChildCountByPath(ctx context.Context, accountID string, markers []store.DirMarker) error {
+	if accountID == "" {
+		return model.E(model.CodeParamInvalid, "nodes: UpdateChildCountByPath 缺少 account_id")
+	}
+	if len(markers) == 0 {
+		return nil
+	}
+	const batch = 500
+	for start := 0; start < len(markers); start += batch {
+		end := start + batch
+		if end > len(markers) {
+			end = len(markers)
+		}
+		chunk := markers[start:end]
+		if err := s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			for i := range chunk {
+				m := &chunk[i]
+				// 1) 子项挂父：parent_id IS NULL 的子行回填（幂等，重扫不重写）。
+				//    父行不存在时子查询返回 NULL → 置回 NULL，无外键风险。
+				if len(m.ChildRelPaths) > 0 {
+					hashes := make([]int64, 0, len(m.ChildRelPaths))
+					for _, childRel := range m.ChildRelPaths {
+						hashes = append(hashes, HashNodePath(accountID, childRel))
+					}
+					q := `UPDATE nodes SET parent_id = (
+							SELECT p.id FROM nodes p
+							 WHERE p.account_id = ? AND p.rel_path_hash = ?),
+							updated_at = ?
+						  WHERE account_id = ? AND rel_path_hash IN (` + placeholders(len(hashes)) + `)
+							AND parent_id IS NULL`
+					args := make([]any, 0, 3+len(hashes)+1)
+					args = append(args, accountID, HashNodePath(accountID, m.RelPath), nowMillis(), accountID)
+					for _, h := range hashes {
+						args = append(args, h)
+					}
+					if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+						return model.Wrap(model.CodeStoreIO, err, "回填子项父级失败 dir=%s", m.RelPath)
+					}
+				}
+				// 2) 目录摘要。
+				var etagArg any
+				if m.Etag != "" {
+					etagArg = m.Etag
+				}
+				if _, err := tx.ExecContext(ctx,
+					`UPDATE nodes SET child_count = ?, dir_loaded_at = ?, dir_etag = ?, updated_at = ?
+					 WHERE account_id = ? AND rel_path_hash = ?`,
+					m.ChildCount, m.LoadedAt, etagArg, nowMillis(), accountID,
+					HashNodePath(accountID, m.RelPath)); err != nil {
+					return model.Wrap(model.CodeStoreIO, err, "批量更新目录摘要失败 dir=%s", m.RelPath)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // nowMillis 返回当前毫秒时间戳（全库统一的时间单位）。
 func nowMillis() int64 { return time.Now().UnixMilli() }
 

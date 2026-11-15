@@ -52,6 +52,10 @@ func (r *Reader) VolumePath() string { return r.vol.Path() }
 // Query 查询 journal 元数据（journal id / NextUsn / 大小）。
 func (r *Reader) Query() (winapi.JournalInfo, error) { return r.vol.QueryJournal() }
 
+// Ensure 确保 journal 存在（NOT_ACTIVE 时按 SDD 默认参数创建），返回元数据。
+// journal 溢出自愈（watcher 恢复阶段）的标准入口。
+func (r *Reader) Ensure() (winapi.JournalInfo, error) { return r.vol.EnsureJournal() }
+
 // DeleteJournal 删除卷的 USN Journal（验收 ③ 人为截断；生产只在卸载时调用）。
 func (r *Reader) DeleteJournal() error {
 	info, err := r.vol.QueryJournal()

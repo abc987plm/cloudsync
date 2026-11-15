@@ -84,6 +84,35 @@ type NodeStore interface {
 	RestoreSoftDeleted(ctx context.Context, id int64) error
 	// UpdateChildCount 写入目录的子项数与枚举时刻（child_count=-1 表示未完全加载）。
 	UpdateChildCount(ctx context.Context, id int64, childCount int64, loadedAt int64, etag string) error
+	// UpdateChildCountByPath 批量写目录摘要并回填子项 parent_id（对账专用，T-14）。
+	//
+	// 与逐条 UpdateChildCount 等价，但一次提交多目录：对账全量扫描 1.2 万目录
+	// 若逐目录提交独立写事务，按唯一写者攒批窗口就是 1.2 万 × 200ms ≈ 40 分钟；
+	// 批量后降为 O(目录数/500) 次事务。
+	//
+	// 每条 DirMarker 做两件事（同一事务内，保证原子）：
+	//  1. 把 ChildRelPaths 列出的子项行 parent_id 回填为本目录（延迟挂父：
+	//     子行落库时父行可能尚未提交，故扫描期 parent_id 留空、随标记统一回填）；
+	//  2. 写目录摘要 child_count / dir_loaded_at / dir_etag。
+	//
+	// 调用方必须保证相关子项行已落库（先刷 nodes 批再刷标记）；按 500 条切片
+	// 分事务提交（SDD 长事务禁令）。幂等：子项已有 parent_id 时不重写。
+	UpdateChildCountByPath(ctx context.Context, accountID string, markers []DirMarker) error
+}
+
+// DirMarker 是 UpdateChildCountByPath 的单条载荷（目录摘要 + 子项挂父）。
+type DirMarker struct {
+	// RelPath 是目录的账号级云端相对路径（含同步盘前缀；根可为 ""）。
+	RelPath string
+	// ChildCount 是本次列举到的直接子项数。
+	ChildCount int64
+	// LoadedAt 是本轮扫描时间戳（dir_loaded_at，断点续跑的跳过依据）。
+	LoadedAt int64
+	// Etag 是枚举来源标识（"reconcile"/"poll"）；空串不清空旧值。
+	Etag string
+	// ChildRelPaths 是本次列举到的直接子项的 rel_path（挂父回填用）。
+	// 空表示只写目录摘要、不动子项。
+	ChildRelPaths []string
 }
 
 // AccountStore 是 accounts 表的读写接口。凭证本体不在此（见 secrets.dat）。
@@ -172,6 +201,9 @@ type SyncStateStore interface {
 	UpdateState(ctx context.Context, syncRootID, relPath string,
 		st model.SyncState, transfer model.TransferSubState,
 		errorCode, errorDetail string, at int64) error
+	// UpsertBatch 批量幂等写入（按 500 行切片提交，SDD 长事务禁令）。
+	// 对账批量落库用（T-14）；行为与逐行 Upsert 完全一致。
+	UpsertBatch(ctx context.Context, rows []model.SyncStateRow) error
 	// DeleteByRoot 清空某同步盘的全部状态行（解绑时）。
 	DeleteByRoot(ctx context.Context, syncRootID string) (int64, error)
 	// Count 返回行数（自检用）。

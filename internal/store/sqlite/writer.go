@@ -98,19 +98,35 @@ func (w *writer) loop() {
 	}
 }
 
-// collect 从 first 开始收拢一批请求：最多 writeBatchMax 条或等 writeFlushInterval。
+// collect 从 first 开始收拢一批请求。
+//
+// 攒批的收益来自**并发提交**：请求背靠背到达时，批次持续增长到 writeBatchMax
+// 或到达 writeFlushInterval 总窗口。对**串行调用方**（队列里只有当前这一笔），
+// 若仍等满 200ms 总窗口，每次独立写事务就固定延迟 200ms——对账逐目录写摘要是
+// 1.2 万次独立写，正好是 40 分钟（T-14 heavy 实测踩坑）。因此引入空闲即刷：
+// writeIdleFlush 内等不到新请求就立刻提交本批，串行写延迟从 200ms 降到 ~10ms，
+// 而并发突发下批次仍能攒满（新请求不断重置空闲窗口），NFR-1B 的批合并不受影响。
 func (w *writer) collect(first *writeReq) []*writeReq {
 	batch := make([]*writeReq, 0, writeBatchMax)
 	batch = append(batch, first)
-	timer := time.NewTimer(writeFlushInterval)
-	defer timer.Stop()
+	deadline := time.Now().Add(writeFlushInterval)
 	for len(batch) < writeBatchMax {
+		wait := writeIdleFlush
+		if d := time.Until(deadline); d < wait {
+			wait = d
+		}
+		if wait <= 0 {
+			return batch
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case r := <-w.ch:
+			timer.Stop()
 			batch = append(batch, r)
 		case <-timer.C:
 			return batch
 		case <-w.quit:
+			timer.Stop()
 			return batch
 		}
 	}
