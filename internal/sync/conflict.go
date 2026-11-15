@@ -878,12 +878,17 @@ func (s *ConflictService) applyResolution(ctx context.Context, root *model.SyncR
 		state, transfer, "", "", nowMs); err != nil {
 		return err
 	}
-	if rec.KeepCopyPath != "" && res != model.ResolveKeepBoth {
-		// 副本行收尾（cloud_win/keep_both 删除副本后副本行转墓碑；
-		// local_win 副本已改名为原名）。
-		if res == model.ResolveIgnore {
+	if rec.KeepCopyPath != "" {
+		// 副本行收尾：ignore → ignored；keep_both → 双行 synced（两份都保留，
+		// 与 Resolve 的文档口径一致）；local_win 副本已改名为原名（行随
+		// 上面的 rel 更新覆盖）、cloud_win 副本已删除 → 墓碑 synced。
+		switch res {
+		case model.ResolveIgnore:
 			_ = s.opts.Store.SyncStates().UpdateState(ctx, rec.SyncRootID, rec.KeepCopyPath,
 				model.StateIgnored, model.SubIdle, "", "", nowMs)
+		case model.ResolveKeepBoth, model.ResolveCloudWin, model.ResolveLocalWin:
+			_ = s.opts.Store.SyncStates().UpdateState(ctx, rec.SyncRootID, rec.KeepCopyPath,
+				model.StateSynced, model.SubIdle, "", "", nowMs)
 		}
 	}
 	s.submitAll(ctx, tasks)

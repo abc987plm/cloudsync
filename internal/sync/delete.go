@@ -401,9 +401,12 @@ func (e *DeleteExecutor) executeOne(ctx context.Context, root *model.SyncRoot,
 		if e.opts.Cloud != nil {
 			if err := e.opts.Cloud.Delete(ctx,
 				model.CloudPath{Account: root.AccountID, RelPath: cloudRel},
-				decision.CloudAction == CloudTrash); err != nil {
+				decision.CloudAction == CloudTrash); err != nil &&
+				model.CodeOf(err) != model.CodeCloudNotFound {
 				return model.Wrap(model.CodeSysInternal, err, "云端删除失败: %s", it.RelPath)
 			}
+			// CodeCloudNotFound：目标已不在云端——按幂等成功继续
+			//（上一轮执行过、重复消费 pending_delete 行、或用户已手动删除）。
 		}
 	case CloudNone:
 	}
@@ -438,11 +441,19 @@ func (e *DeleteExecutor) finalizeEntry(ctx context.Context, root *model.SyncRoot
 		return states.UpdateState(ctx, root.ID, it.RelPath,
 			model.StateIgnored, model.SubIdle, "", "", nowMs)
 	}
-	// 墓碑（双端已消失）：清 nodes 行（级联清状态行）；行不存在时仅清状态行。
+	// 墓碑（双端已消失）：清 nodes 行；状态行同步收尾为 synced
+	//（sync_state 按 (root, rel_path) 键、无外键级联——若只删 nodes 行，
+	// 行会停留 pending_delete 被下一轮 ProcessPendingDeletes 重复消费）。
+	// 行不存在时仅清状态行。
 	node, err := e.opts.Store.Nodes().GetByPath(ctx, root.AccountID,
 		joinCloudPath(root.CloudRelPath, it.RelPath))
 	if err == nil {
-		return e.opts.Store.Nodes().DeleteByID(ctx, node.ID)
+		derr := e.opts.Store.Nodes().DeleteByID(ctx, node.ID)
+		if uerr := states.UpdateState(ctx, root.ID, it.RelPath,
+			model.StateSynced, model.SubIdle, "", "", nowMs); uerr != nil && derr == nil {
+			derr = uerr
+		}
+		return derr
 	}
 	if model.CodeOf(err) != model.CodeStoreNotFound {
 		return model.Wrap(model.CodeStoreIO, err, "读节点失败: %s", it.RelPath)

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	stdsync "sync"
 	"time"
@@ -32,6 +33,14 @@ type TransferSubmitter interface {
 	Submit(ctx context.Context, t *model.TransferTask) error
 }
 
+// CloudMover 是云端改名的窄接口（生产注入 driver.Driver.Move 的适配层，
+// 测试注入 fake）。重命名零流量的唯一通道：本地纯改名 + 云端未变 →
+// 直接 Move 云端条目，不产生上传/下载任务（SRS"100 文件改名上传流量 < 2MB"）。
+type CloudMover interface {
+	// Move 把云端条目从 from 改名/移动到 to。
+	Move(ctx context.Context, from, to model.CloudPath) error
+}
+
 // StateEngineOptions 是状态引擎的构造参数。
 type StateEngineOptions struct {
 	// Store 是索引库（状态落库 + 云端元数据 + 同步盘配置）。
@@ -44,6 +53,9 @@ type StateEngineOptions struct {
 	// 配置后：recalc 以 conflicts 表的 open 态记录作为 ConflictOpen 输入；
 	// Compute 判出 conflict 且无 open 记录时触发 Detect（副本生成/降级）。
 	Conflicts *ConflictService
+	// CloudMover 是云端改名口；nil = 重命名退化为「旧路径删除传播 +
+	// 新路径上传」（内容重传，T-16 及更早版本的兜底行为）。
+	CloudMover CloudMover
 	// Logger 可注入日志；nil 用 slog.Default()。
 	Logger *slog.Logger
 }
@@ -53,12 +65,22 @@ type StateEngine struct {
 	opts StateEngineOptions
 	mu   stdsync.Mutex
 
+	// 排除规则匹配器的按 root 缓存（FR-38；rules 文本变更自动失效）。
+	exMu    stdsync.Mutex
+	exCache map[string]exCacheEntry
+
 	// 统计计数（观测/测试断言用）。
 	processed       int64 // 成功处理的变更数
 	stateUpserts    int64 // 状态落库次数
 	tasksSubmitted  int64 // 实际提交的传输任务数
 	taskSkipped     int64 // 因已有活动而跳过的提交数
 	computeFailures int64 // 组装输入/落库失败次数
+}
+
+// exCacheEntry 是单 root 的排除匹配器缓存项。
+type exCacheEntry struct {
+	rules string
+	m     *ExcludeMatcher
 }
 
 // NewStateEngine 构造状态引擎；Store 必填。
@@ -124,7 +146,12 @@ func (e *StateEngine) Submit(ctx context.Context, cs ChangeSet) error {
 func (e *StateEngine) processOne(ctx context.Context, root *model.SyncRoot, ch StableChange) error {
 	switch ch.Kind {
 	case ChangeRename:
-		// 旧路径：文件已不在 → LocalExists=false。
+		// 纯改名 + 云端条目在 + 内容未变 → 云端 Move 零流量（SRS 改名验收）。
+		// Move 不可用（无 CloudMover / 云端无旧条目 / 内容已变 / 失败）→
+		// 拆分兜底：旧路径按"已消失"重算（删除传播/墓碑），新路径按 upsert 重算。
+		if ch.FromRelPath != "" && e.tryCloudRename(ctx, root, ch) {
+			return nil
+		}
 		if ch.FromRelPath != "" {
 			if err := e.recalc(ctx, root, ch.FromRelPath, false, 0, 0, ""); err != nil {
 				return err
@@ -196,10 +223,22 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 		conflictOpen = e.opts.Conflicts.IsOpen(ctx, root.ID, relPath)
 	}
 	in.ConflictOpen = conflictOpen
+	// 排除规则输入（FR-38）。
+	in.ExcludedBy = e.excludedBy(root, relPath)
 	cloudRel := joinCloudPath(root.CloudRelPath, relPath)
 
 	// ---- Compute（纯函数）----
 	res := Compute(in)
+
+	// ---- 排除覆盖（FR-71）：排除条目不产生传输任务、不进冲突流程——
+	// pending 与 conflict 档强制落 ignored（pending_delete 保持链上优先，
+	// 删除裁决照常进行）。----
+	if in.ExcludedBy != "" {
+		switch res.State {
+		case model.StatePendingUpload, model.StatePendingDownload, model.StateConflict:
+			res = StateResult{State: model.StateIgnored, Reason: reasonExcluded}
+		}
+	}
 
 	// ---- 状态落库（UpdateState 是状态面唯一入口）----
 	now := e.opts.Now()
@@ -220,6 +259,94 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 
 	// ---- 触发动作：pending → 提交传输任务（幂等）----
 	return e.maybeSubmit(ctx, root, relPath, res, existing, in, cloudRel, node)
+}
+
+// excludedBy 计算路径命中的排除规则（FR-38）。匹配器按 root 缓存，
+// rules 文本变更自动失效；空规则/根路径零开销直通。
+func (e *StateEngine) excludedBy(root *model.SyncRoot, rel string) string {
+	if rel == "" || root.ExcludeRules == "" {
+		return ""
+	}
+	e.exMu.Lock()
+	defer e.exMu.Unlock()
+	if e.exCache == nil {
+		e.exCache = make(map[string]exCacheEntry, 4)
+	}
+	c, ok := e.exCache[root.ID]
+	if !ok || c.rules != root.ExcludeRules {
+		c = exCacheEntry{rules: root.ExcludeRules, m: NewExcludeMatcher(root.ExcludeRules)}
+		e.exCache[root.ID] = c
+	}
+	return c.m.Match(rel)
+}
+
+// tryCloudRename 尝试把重命名落成云端 Move（零流量）。
+//
+// 前提全部满足才走本路径：配置了 CloudMover、云端索引存在旧路径条目、
+// 内容未变（目录恒可；文件要求采样 size 与索引一致）。任一不满足返回
+// false，调用方走"删旧 + 传新"拆分兜底。
+//
+// Move 成功后：nodes 行迁移到新路径，旧路径状态行落墓碑（synced），
+// 新路径状态行落 synced 并携带基线（双端内容一致，无需传输）。
+// 索引收尾失败只告警——云端已改名是事实，状态由下一轮对账收敛。
+func (e *StateEngine) tryCloudRename(ctx context.Context, root *model.SyncRoot,
+	ch StableChange) bool {
+
+	if e.opts.CloudMover == nil {
+		return false
+	}
+	from := joinCloudPath(root.CloudRelPath, ch.FromRelPath)
+	to := joinCloudPath(root.CloudRelPath, ch.RelPath)
+	node, err := e.opts.Store.Nodes().GetByPath(ctx, root.AccountID, from)
+	if err != nil {
+		return false // 云端无旧条目（含真故障走兜底，重算会重新暴露错误）
+	}
+	if !ch.IsDir && ch.Size >= 0 && node.Size != ch.Size {
+		return false // 内容已变：改名+修改混合事件 → 拆分走上传
+	}
+	if err := e.opts.CloudMover.Move(ctx,
+		model.CloudPath{Account: root.AccountID, RelPath: from},
+		model.CloudPath{Account: root.AccountID, RelPath: to}); err != nil {
+		e.opts.Logger.Warn("sync.engine.cloud_move_failed",
+			"from", from, "to", to, "err", err.Error())
+		return false
+	}
+
+	now := e.opts.Now()
+	// nodes 行迁移：新路径已有残留行（CaseOnly 往返的罕见形态）先清掉。
+	if stale, serr := e.opts.Store.Nodes().GetByPath(ctx, root.AccountID, to); serr == nil &&
+		stale.ID != node.ID {
+		_ = e.opts.Store.Nodes().DeleteByID(ctx, stale.ID)
+	}
+	node.RelPath = to
+	node.Name = path.Base("/" + to)
+	node.UpdatedAt = now
+	if _, uerr := e.opts.Store.Nodes().Upsert(ctx, node); uerr != nil {
+		e.opts.Logger.Warn("sync.engine.rename_node_upsert_failed", "to", to, "err", uerr.Error())
+	}
+	// 旧路径状态行 → 墓碑；新路径 → synced + 基线。
+	if uerr := e.opts.Store.SyncStates().UpdateState(ctx, root.ID, ch.FromRelPath,
+		model.StateSynced, model.SubIdle, "", "", now); uerr != nil {
+		e.opts.Logger.Warn("sync.engine.rename_old_state_failed",
+			"from", ch.FromRelPath, "err", uerr.Error())
+	}
+	cache := model.CacheUncached
+	if !ch.IsDir {
+		cache = model.CacheCached
+	}
+	row := &model.SyncStateRow{
+		SyncRootID: root.ID, RelPath: ch.RelPath, IsDir: ch.IsDir,
+		SyncState: model.StateSynced, TransferState: model.SubIdle,
+		MtimeLocal: ch.Mtime, CacheState: cache,
+		Base: model.BaseVersion{MtimeLocal: ch.Mtime, MtimeCloud: node.MtimeCloud,
+			Hash: node.HashCloud},
+		UpdatedAt: now,
+	}
+	if uerr := e.opts.Store.SyncStates().Upsert(ctx, row); uerr != nil {
+		e.opts.Logger.Warn("sync.engine.rename_new_state_failed",
+			"to", ch.RelPath, "err", uerr.Error())
+	}
+	return true
 }
 
 // lookupCloudNode 读取云端节点；不存在（含软删）返回 (nil, nil)，

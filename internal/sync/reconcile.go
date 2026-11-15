@@ -185,6 +185,8 @@ func (r *Reconciler) Run(ctx context.Context, rootID string, mode Mode) (*Report
 	}
 
 	rep := &Report{}
+	// 排除规则匹配器（FR-38）：一次解析，云端剪枝与本地比对共用同一口径。
+	ex := NewExcludeMatcher(root.ExcludeRules)
 	round := r.loadRound(ctx, rootID)
 	if round == 0 {
 		round = r.opts.Now()
@@ -201,13 +203,13 @@ func (r *Reconciler) Run(ctx context.Context, rootID string, mode Mode) (*Report
 	}
 
 	// ---- 阶段 1：云端目录树（BFS + 断点续跑）----
-	cloudIdx, err := r.scanCloud(ctx, root, round, rep)
+	cloudIdx, err := r.scanCloud(ctx, root, round, rep, ex)
 	if err != nil {
 		return rep, err // ctx 取消：断点已落，直接返回（续跑接手）
 	}
 
 	// ---- 阶段 2+3：本地快照 + 差异计算 + 批量落库 ----
-	if err := r.diffAndApply(ctx, root, cloudIdx, rep, false); err != nil {
+	if err := r.diffAndApply(ctx, root, cloudIdx, rep, false, ex); err != nil {
 		return rep, err
 	}
 
@@ -296,9 +298,10 @@ func (b *dirBFS) abort() {
 // scanCloud 扫描云端目录树：
 //   - 已完成目录（dir_loaded_at == round）从 DB 读子树（续跑不重复 List）；
 //   - 未完成目录走 Lister.List 分页列举，条目 500/事务落 nodes；
-//   - 返回 rel → cloudMeta 索引（比对用；本地遍历阶段逐步 delete 标记已见）。
+//   - 返回 rel → cloudMeta 索引（比对用；本地遍历阶段逐步 delete 标记已见）；
+//   - 排除规则命中（FR-38）与 .cloudsync-trash 一样剪枝，不进索引不落 nodes。
 func (r *Reconciler) scanCloud(ctx context.Context, root *model.SyncRoot, round int64,
-	rep *Report) (map[string]cloudMeta, error) {
+	rep *Report, ex *ExcludeMatcher) (map[string]cloudMeta, error) {
 
 	cloudIdx := make(map[string]cloudMeta, 1024)
 	// cloudIdx 由 BFS worker 并发写（processDir / loadChildrenFromDB），
@@ -446,6 +449,14 @@ func (r *Reconciler) scanCloud(ctx context.Context, root *model.SyncRoot, round 
 					childRel = e.Name
 				}
 				if local.SkipTrash(childRel) {
+					cntMu.Lock()
+					skipped++
+					cntMu.Unlock()
+					continue
+				}
+				if ex != nil && ex.Match(childRel) != "" {
+					// 排除规则命中（FR-38）：不进索引、不落 nodes、不入 BFS
+					//（整棵子树剪枝），计数进 Skipped。
 					cntMu.Lock()
 					skipped++
 					cntMu.Unlock()
@@ -656,8 +667,11 @@ func entryToNode(root *model.SyncRoot, e *model.CloudEntry, cloudRel string,
 //
 // dry=true 为只读预估模式（T-16 Estimate）：跳过 sync_state 落库与任务
 // 提交，其余判定路径（分类计数 / TasksSubmitted）与实际完全一致。
+//
+// ex 是排除规则匹配器（FR-38，可为 nil）：命中的条目不进 11 态机、
+// 不产生任务，落 ignored 状态行并计入 Skipped。
 func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
-	cloudIdx map[string]cloudMeta, rep *Report, dry bool) error {
+	cloudIdx map[string]cloudMeta, rep *Report, dry bool, ex *ExcludeMatcher) error {
 
 	stateStore := r.opts.Store.SyncStates()
 	now := r.opts.Now()
@@ -680,6 +694,33 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 	applyOne := func(rel string, le *local.Entry) error {
 		if rel == "" {
 			return nil
+		}
+		// 排除规则命中（FR-38）：先于一切判定——不进状态机、不产生任务，
+		// 落 ignored 行（UI 观测"已忽略"），同时从 cloudIdx 标记已见
+		//（仅云端的排除项同样短路，绝不产生下载）。
+		if ex != nil {
+			if hit := ex.Match(rel); hit != "" {
+				rep.Skipped++
+				var isDir bool
+				if le != nil {
+					isDir = le.IsDir
+				} else if m, ok := cloudIdx[rel]; ok {
+					isDir = m.IsDir // 仅云端剩余项：类型取云端元数据
+				}
+				delete(cloudIdx, rel)
+				existing, gerr := r.getStateRow(ctx, root.ID, rel)
+				if gerr != nil {
+					return gerr
+				}
+				row := buildStateRow(root.ID, rel, isDir,
+					StateResult{State: model.StateIgnored, Reason: reasonExcluded},
+					model.SubIdle, existing, 0, now)
+				rows = append(rows, *row)
+				if len(rows) >= 500 {
+					return flush()
+				}
+				return nil
+			}
 		}
 		meta, cloudKnown := cloudIdx[rel]
 		delete(cloudIdx, rel) // 标记"本地已见"（剩余 = 仅云端）
@@ -880,6 +921,7 @@ func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, erro
 	}
 	rep := &Report{}
 	round := r.opts.Now()
+	ex := NewExcludeMatcher(root.ExcludeRules)
 
 	rootNode, err := r.ensureRootNode(ctx, root)
 	if err != nil {
@@ -937,6 +979,10 @@ func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, erro
 				}
 				if local.SkipTrash(childRel) {
 					rep.Skipped++
+					continue
+				}
+				if ex != nil && ex.Match(childRel) != "" {
+					rep.Skipped++ // 排除规则命中（FR-38）：不进 diff、不入删除检测
 					continue
 				}
 				seen[e.Name] = struct{}{}

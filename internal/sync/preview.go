@@ -23,11 +23,13 @@ func (r *Reconciler) Estimate(ctx context.Context, root *model.SyncRoot) (*Repor
 		return nil, model.E(model.CodeParamInvalid, "estimate: root 不得为空")
 	}
 	rep := &Report{}
-	cloudIdx, err := r.collectCloud(ctx, root, rep)
+	// 排除规则（FR-38）：预估口径与实际对账严格一致（"预览=实际"前提）。
+	ex := NewExcludeMatcher(root.ExcludeRules)
+	cloudIdx, err := r.collectCloud(ctx, root, rep, ex)
 	if err != nil {
 		return nil, err
 	}
-	if err := r.diffAndApply(ctx, root, cloudIdx, rep, true); err != nil {
+	if err := r.diffAndApply(ctx, root, cloudIdx, rep, true, ex); err != nil {
 		return nil, err
 	}
 	return rep, nil
@@ -37,12 +39,13 @@ func (r *Reconciler) Estimate(ctx context.Context, root *model.SyncRoot) (*Repor
 // 不写 nodes / 目录标记。索引语义与 scanCloud 严格一致（这是"预览=实际"
 // 的前提，改动任何一侧必须同步另一侧）：
 //   - SkipTrash 剪枝计数进 Skipped；
+//   - 排除规则命中（FR-38）同样剪枝计数进 Skipped（与 scanCloud 语义一致）；
 //   - 单目录列举失败不中断整树（Errors 计数），该目录自身不进索引、
 //     已列举的部分子项保留（与 scanCloud 的半页落库口径一致）；
 //   - 目录条目先按列举元数据入索引，随后被 {IsDir:true, Mtime} 覆盖
 //     （对应 scanCloud 里 addMarker 后的目录补全 idxPut）。
 func (r *Reconciler) collectCloud(ctx context.Context, root *model.SyncRoot,
-	rep *Report) (map[string]cloudMeta, error) {
+	rep *Report, ex *ExcludeMatcher) (map[string]cloudMeta, error) {
 
 	idx := make(map[string]cloudMeta, 1024)
 	type bfsItem struct {
@@ -84,6 +87,10 @@ func (r *Reconciler) collectCloud(ctx context.Context, root *model.SyncRoot,
 					childRel = it.rel + "/" + e.Name
 				}
 				if local.SkipTrash(childRel) {
+					rep.Skipped++
+					continue
+				}
+				if ex != nil && ex.Match(childRel) != "" {
 					rep.Skipped++
 					continue
 				}
