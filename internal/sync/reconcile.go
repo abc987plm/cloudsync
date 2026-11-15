@@ -207,7 +207,7 @@ func (r *Reconciler) Run(ctx context.Context, rootID string, mode Mode) (*Report
 	}
 
 	// ---- 阶段 2+3：本地快照 + 差异计算 + 批量落库 ----
-	if err := r.diffAndApply(ctx, root, cloudIdx, rep); err != nil {
+	if err := r.diffAndApply(ctx, root, cloudIdx, rep, false); err != nil {
 		return rep, err
 	}
 
@@ -653,8 +653,11 @@ func entryToNode(root *model.SyncRoot, e *model.CloudEntry, cloudRel string,
 // diffAndApply 流式遍历本地树，逐条与 cloudIdx 比对：
 // 本地遍历命中即 delete(cloudIdx, rel)（遍历结束后剩余 = 仅云端），
 // 差异经 AssembleStateInput + Compute（复用 T-13）产出状态行，500/事务落库。
+//
+// dry=true 为只读预估模式（T-16 Estimate）：跳过 sync_state 落库与任务
+// 提交，其余判定路径（分类计数 / TasksSubmitted）与实际完全一致。
 func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
-	cloudIdx map[string]cloudMeta, rep *Report) error {
+	cloudIdx map[string]cloudMeta, rep *Report, dry bool) error {
 
 	stateStore := r.opts.Store.SyncStates()
 	now := r.opts.Now()
@@ -662,7 +665,8 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 	var rows []model.SyncStateRow
 	var pendings []pendingTask
 	flush := func() error {
-		if len(rows) == 0 {
+		if len(rows) == 0 || dry {
+			rows = rows[:0]
 			return nil
 		}
 		if err := stateStore.UpsertBatch(ctx, rows); err != nil {
@@ -795,6 +799,9 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 
 	// 批量落库完成后统一提交任务（Submit 失败只计数，不回滚状态）。
 	for i := range pendings {
+		if dry {
+			break // 只读预估：任务已计入 TasksSubmitted，不提交
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

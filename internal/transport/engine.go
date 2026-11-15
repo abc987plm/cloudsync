@@ -338,6 +338,12 @@ func (e *Engine) runTask(parent context.Context, id string) {
 
 	task, err := e.opts.Store.Transfers().Get(ctx, id)
 	if err != nil {
+		// Get 的等待被取消打断：行还是 queued（终态缺失），按取消收尾，
+		// 否则 Cancel 已返回 200 而任务永远停在 queued（幽灵态，同 T-16 flaky）。
+		if ctx.Err() != nil {
+			e.finishCanceled(parent, id)
+			return
+		}
 		if !errors.Is(err, store.ErrTransferNotFound) {
 			e.opts.Logger.Warn("transport.load_task_failed", "id", id, "err", err)
 		}
@@ -347,13 +353,30 @@ func (e *Engine) runTask(parent context.Context, id string) {
 		return // 已被取消或已完成（队列里可能留有陈旧 ID）
 	}
 	if err := e.opts.Store.Transfers().MarkRunning(ctx, id, e.now().UnixMilli()); err != nil {
-		return // 并发下被别人抢先/已取消
+		// MarkRunning 的写回执等待被打断的两种情形：
+		//   a) ctx 已取消（Cancel 落在 MarkRunning 提交与写者回执之间）——
+		//      此时行可能已被写成 running，绝不能静默 return 留幽灵态
+		//      （T-16 flaky 根因：TestTransfersListDetailCancel 等不到 canceled）；
+		//      按取消收尾（SetState canceled 幂等覆盖 running）。
+		//   b) 写者真故障——保持现状，由重启恢复（running→queued）兜底。
+		if ctx.Err() != nil {
+			e.finishCanceled(parent, id)
+		} else {
+			e.opts.Logger.Warn("transport.mark_running_failed", "id", id, "err", err.Error())
+		}
+		return
 	}
 	task.State = model.TransferRunning
 	e.emit(Event{Kind: EventStarted, TaskID: id, Total: task.Size, Attempt: task.Attempt})
 
 	for attempt := task.Attempt + 1; ; attempt++ {
 		err := e.execute(ctx, task)
+		if err == nil && ctx.Err() != nil {
+			// 取消落在"驱动不感知 ctx 的执行窗口"内且驱动返回成功：
+			// 用户取消意图优先，不得以 done 收尾（否则取消与完成竞态时
+			// 出现"取消了却 done"的幽灵结果——T-16 flaky 根因修复）。
+			err = ctx.Err()
+		}
 		if err == nil {
 			e.finishOK(parent, id, task)
 			return

@@ -1,0 +1,593 @@
+// handlers_sync_test.go：同步盘组 handler 的 API 级测试（T-16 验收①~④）。
+//
+// 装配复用 handlers_test.go 的 apiHarness（真库 + mock 驱动 + 真传输引擎）。
+// 验收点对应：
+//   ① TestValidateSyncRootBinding      五类非法绑定拦截 + 边界放行
+//   ②③ TestSyncRootCreateReconcileE2E  创建→对账 ≤3s；预览与实际误差 0
+//   ④  TestSyncRootDirectionSwitch     三方向切换预估数 = 实际任务数
+//   功能面：状态分页筛选 / ConfirmToken 确认门 / 解绑清理
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/sync"
+)
+
+// ---- 验收①：五类非法绑定（独立校验函数，SDD 负向用例组 1-7） ----
+
+// TestValidateSyncRootBinding 五类各 1 用例 + 放行边界。
+func TestValidateSyncRootBinding(t *testing.T) {
+	ctx := context.Background()
+	existing := []model.SyncRoot{
+		{ID: "r1", AccountID: "acc1", CloudRelPath: "docs", LocalPath: `D:\data\docs`},
+		{ID: "r2", AccountID: "acc1", CloudRelPath: "docs/sub", LocalPath: `D:\data\docs\sub`},
+	}
+
+	okStat := func(string) (bool, bool, error) { return true, true, nil }
+	okWrite := func(string) error { return nil }
+	okCloud := func(context.Context, string) (bool, bool, error) { return false, false, nil }
+
+	probe := func(statLocal func(string) (bool, bool, error), probeWrite func(string) error,
+		statCloud func(context.Context, string) (bool, bool, error)) BindingProbes {
+		if statLocal == nil {
+			statLocal = okStat
+		}
+		if probeWrite == nil {
+			probeWrite = okWrite
+		}
+		if statCloud == nil {
+			statCloud = okCloud
+		}
+		return BindingProbes{Existing: existing, StatLocal: statLocal,
+			ProbeWritable: probeWrite, StatCloud: statCloud}
+	}
+
+	// 类别 1：云端嵌套/重复（子、父、完全重复、规范化后重复）。
+	for _, cloudRel := range []string{"docs/sub", "docs", "//docs/", "docs/"} {
+		err := ValidateSyncRootBinding(ctx, "acc1", normalizeCloudRelPath(cloudRel),
+			`E:\other`, probe(nil, nil, nil))
+		if model.CodeOf(err) != model.CodeParamCloudNested {
+			t.Fatalf("云端嵌套 %q 应 PARAM_CLOUD_NESTED，got %v", cloudRel, err)
+		}
+	}
+
+	// 类别 1 放行：不同账号（跨账号云端嵌套允许，SDD 负向用例 6）。
+	err := ValidateSyncRootBinding(ctx, "acc2", "docs/sub", `E:\other`, probe(nil, nil, nil))
+	if err != nil {
+		t.Fatalf("跨账号云端嵌套应放行: %v", err)
+	}
+
+	// 类别 2：本地嵌套（子、父、大小写不敏感）。
+	for _, local := range []string{`D:\data\docs\sub`, `D:\data`, `D:\DATA\DOCS`} {
+		err = ValidateSyncRootBinding(ctx, "acc1", "pics", local, probe(nil, nil, nil))
+		if model.CodeOf(err) != model.CodeParamLocalNested {
+			t.Fatalf("本地嵌套 %q 应 PARAM_LOCAL_NESTED，got %v", local, err)
+		}
+	}
+
+	// 类别 2 放行：/ab 不是 /a 的子路径（边界用例 4）；云端不冲突。
+	err = ValidateSyncRootBinding(ctx, "acc1", "pics", `D:\data\docsx`, probe(nil, nil, nil))
+	if err != nil {
+		t.Fatalf("非嵌套同级目录应放行: %v", err)
+	}
+
+	// 类别 3：系统目录（卷根 / Windows / Program Files / 主目录 AppData）。
+	home, _ := os.UserHomeDir()
+	for _, local := range []string{`D:\`, `D:\Windows`, `C:\Program Files\App`,
+		filepath.Join(home, "AppData", "Roaming", "someapp")} {
+		err = ValidateSyncRootBinding(ctx, "acc1", "pics", local, probe(nil, nil, nil))
+		if model.CodeOf(err) != model.CodeParamLocalSystemDir {
+			t.Fatalf("系统目录 %q 应 PARAM_LOCAL_SYSTEM_DIR，got %v", local, err)
+		}
+	}
+	// %TEMP% 之下刻意放行（自动化/测试场景，见 isSystemLocalDir 注释）。
+	err = ValidateSyncRootBinding(ctx, "acc1", "pics", os.TempDir(), probe(nil, nil, nil))
+	if model.CodeOf(err) == model.CodeParamLocalSystemDir {
+		t.Fatalf("临时目录不应判为系统目录: %v", err)
+	}
+
+	// 类别 4：不可写（探测写失败）。
+	err = ValidateSyncRootBinding(ctx, "acc1", "pics", `D:\data\ro`, probe(nil,
+		func(string) error { return fmt.Errorf("access denied") }, nil))
+	if model.CodeOf(err) != model.CodeParamLocalNotWritable {
+		t.Fatalf("不可写应 PARAM_LOCAL_NOT_WRITABLE，got %v", err)
+	}
+
+	// 类别 5：云端为文件。
+	err = ValidateSyncRootBinding(ctx, "acc1", "pics", `D:\data\ro`, probe(nil, nil,
+		func(context.Context, string) (bool, bool, error) { return true, false, nil }))
+	if model.CodeOf(err) != model.CodeParamCloudNotDir {
+		t.Fatalf("云端为文件应 PARAM_CLOUD_NOT_DIR，got %v", err)
+	}
+
+	// 本地路径不存在 → PARAM_INVALID（前置校验）。
+	err = ValidateSyncRootBinding(ctx, "acc1", "pics", `D:\no-such`, probe(
+		func(string) (bool, bool, error) { return false, false, nil }, nil, nil))
+	if model.CodeOf(err) != model.CodeParamInvalid {
+		t.Fatalf("本地不存在应 PARAM_INVALID，got %v", err)
+	}
+
+	// 全部合法 → nil（新账号、新路径、新本地目录）。
+	err = ValidateSyncRootBinding(ctx, "acc2", "pics", `E:\pics`, probe(nil, nil, nil))
+	if err != nil {
+		t.Fatalf("合法绑定应放行: %v", err)
+	}
+}
+
+// ---- 验收②③：创建 → 首次对账端到端 ----
+
+// seedCloudFiles 经真实 API 在云端造内容（mkdir + upload，上传任务等待完成——
+// mock 驱动文件只有在传输任务跑完后才可见，预览/对账才能列到）。
+func seedCloudFiles(a *apiHarness, cloudRel string, files map[string]string) {
+	a.t.Helper()
+	a.mustStatus(a.do(http.MethodPost, "/api/v1/files/mkdir",
+		map[string]string{"path": a.vpath(cloudRel)}), http.StatusCreated)
+	for name, body := range files {
+		rec := a.do(http.MethodPost, "/api/v1/files/upload?path="+
+			url.QueryEscape(a.vpath(cloudRel+"/"+name)), []byte(body))
+		data := a.mustStatus(rec, http.StatusAccepted)
+		var resp struct {
+			TaskID string `json:"taskId"`
+		}
+		if err := json.Unmarshal(data, &resp); err != nil || resp.TaskID == "" {
+			a.t.Fatalf("上传响应异常: %v %s", err, data)
+		}
+		a.waitTransferState(resp.TaskID, model.TransferDone, 30*time.Second)
+	}
+}
+
+// cloudMtime 读云端条目的 mtime（毫秒）。
+func cloudMtime(a *apiHarness, vpath string) int64 {
+	a.t.Helper()
+	rec := a.do(http.MethodGet, "/api/v1/files/stat?path="+url.QueryEscape(vpath), nil)
+	data := a.mustStatus(rec, http.StatusOK)
+	var ent struct {
+		Mtime int64 `json:"mtime"`
+	}
+	if err := json.Unmarshal(data, &ent); err != nil {
+		a.t.Fatalf("stat 响应解析失败: %v", err)
+	}
+	return ent.Mtime
+}
+
+// syncRootPreview 是预览/报告的公共形状。
+type syncRootPreview struct {
+	OnlyLocal      int64 `json:"onlyLocal"`
+	OnlyCloud      int64 `json:"onlyCloud"`
+	BothDiffer     int64 `json:"bothDiffer"`
+	BothSame       int64 `json:"bothSame"`
+	PendingDelete  int64 `json:"pendingDelete"`
+	Conflict       int64 `json:"conflict"`
+	TasksSubmitted int64 `json:"tasksSubmitted"`
+}
+
+// TestSyncRootCreateReconcileE2E 验收②③：dryRun 预览 → 创建 → 异步首跑
+// ≤3s → 报告与预览逐项相等（误差 0）。
+func TestSyncRootCreateReconcileE2E(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+
+	// 云端 docs/：same（将与本地对齐）、diff（与本地不同）、cloud1（仅云端）。
+	seedCloudFiles(a, "docs", map[string]string{
+		"same.txt": "SAME-CONTENT", "diff.txt": "CLOUD-DIFF", "cloud1.txt": "CLOUD-ONLY",
+	})
+
+	// 本地：same（mtime 对齐云端）、diff（尺寸不同）、local1（仅本地）。
+	local := filepath.Join(a.dir, "syncroot-e2e")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLocal := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(local, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeLocal("same.txt", "SAME-CONTENT")
+	writeLocal("diff.txt", "LOCAL-DIFF-BODY")
+	writeLocal("local1.txt", "LOCAL-ONLY")
+	// same.txt 的本地 mtime 对齐云端 → 无基线 + 双端一致 → synced。
+	mt := cloudMtime(a, a.vpath("docs/same.txt"))
+	if err := os.Chtimes(filepath.Join(local, "same.txt"),
+		time.UnixMilli(mt), time.UnixMilli(mt)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 验收③前置：dryRun 预览（不落库）。
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": "docs", "localPath": local,
+		"direction": "bidir", "dryRun": true,
+	})
+	data := a.mustStatus(rec, http.StatusOK)
+	var dry struct {
+		DryRun bool            `json:"dryRun"`
+		Impact syncRootPreview `json:"impact"`
+	}
+	if err := json.Unmarshal(data, &dry); err != nil || !dry.DryRun {
+		t.Fatalf("dryRun 响应异常: %v %s", err, data)
+	}
+
+	// 正式创建（响应里同样带预览；随后异步首跑）。
+	t0 := time.Now()
+	rec = a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": "docs", "localPath": local, "direction": "bidir",
+	})
+	data = a.mustStatus(rec, http.StatusCreated)
+	var created struct {
+		Root   model.SyncRoot  `json:"root"`
+		Impact syncRootPreview `json:"impact"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatalf("创建响应解析失败: %v %s", err, data)
+	}
+	if created.Root.ID == "" || created.Root.Engine != model.EngineHydrateOnOpen {
+		t.Fatalf("创建响应缺 root/engine（M2 应固定 hydrate_on_open）: %+v", created.Root)
+	}
+	if created.Impact != dry.Impact {
+		t.Fatalf("dryRun 预览与创建预览不一致: %+v vs %+v", dry.Impact, created.Impact)
+	}
+
+	// 预览口径（无基线、无状态行的首次对账）：
+	// local1 → pending_upload（OnlyLocal, 1 任务）；cloud1 → pending_download
+	// （OnlyCloud, 1 任务）；diff → conflict（0 任务）；same → synced。
+	want := syncRootPreview{OnlyLocal: 1, OnlyCloud: 1, BothSame: 1, Conflict: 1, TasksSubmitted: 2}
+	if created.Impact != want {
+		t.Fatalf("预览口径不符: got %+v want %+v", created.Impact, want)
+	}
+
+	// 验收②：轮询首跑报告，创建 → 对账完成 ≤3s（小数据集，完成即代表开始）。
+	rootID := created.Root.ID
+	deadline := t0.Add(3 * time.Second)
+	var reportBody string
+	for {
+		v, err := a.svc.Store().Settings().Get(ctx, reconcileReportKey(rootID), rootID)
+		if err == nil && v != "" {
+			reportBody = v
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("创建到首跑完成超 3s（验收②失败）: err=%v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if elapsed := time.Since(t0); elapsed > 3*time.Second {
+		t.Fatalf("验收②超时: %v", elapsed)
+	}
+
+	// 验收③：实际报告与预览逐项相等（误差 0）。
+	var report syncRootPreview
+	if err := json.Unmarshal([]byte(reportBody), &report); err != nil {
+		t.Fatalf("报告解析失败: %v %s", err, reportBody)
+	}
+	if report != want {
+		t.Fatalf("验收③预览与实际不一致: preview=%+v actual=%+v", want, report)
+	}
+
+	// 状态行已落库：4 个文件行可分页查到。
+	rec = a.do(http.MethodGet, "/api/v1/sync-roots/"+rootID+"/states?limit=100", nil)
+	data = a.mustStatus(rec, http.StatusOK)
+	var page struct {
+		Entries []model.SyncStateRow `json:"entries"`
+	}
+	if err := json.Unmarshal(data, &page); err != nil || len(page.Entries) != 4 {
+		t.Fatalf("状态列表应 4 行: %v %s", err, data)
+	}
+}
+
+// ---- 验收④：三方向切换的预估数与实际一致 ----
+
+// TestSyncRootDirectionSwitch 对 up_only/down_only/bidir 各建一个空盘根
+// （首跑无行），播种差异后：切换预览 = 实际对账任务数（且非零，保证有意义）。
+func TestSyncRootDirectionSwitch(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+
+	type dirCase struct {
+		name      string
+		direction model.Direction
+		wantTasks int64 // 预期任务数（口径见各断言）
+	}
+	for _, tc := range []dirCase{
+		{"up_only", model.DirUpOnly, 1},     // 仅本地 a.txt 上传；c 仅云端不下载；b 冲突 0
+		{"down_only", model.DirDownOnly, 1}, // 仅云端 c.txt 下载；a 不上传；b 冲突 0
+		{"bidir", model.DirBidir, 2},        // a 上传 + c 下载
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloudRel := "switch-" + tc.name
+			local := filepath.Join(a.dir, "switch-"+tc.name)
+			if err := os.MkdirAll(local, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// 空盘创建（首跑无差异），等首跑完成（报告落 KV）。
+			rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+				"accountId": a.accID, "cloudPath": cloudRel, "localPath": local,
+				"direction": "bidir",
+			})
+			data := a.mustStatus(rec, http.StatusCreated)
+			var created struct {
+				Root model.SyncRoot `json:"root"`
+			}
+			if err := json.Unmarshal(data, &created); err != nil {
+				t.Fatalf("创建响应解析失败: %v %s", err, data)
+			}
+			rootID := created.Root.ID
+			waitReport(a, rootID, 5*time.Second)
+
+			// 播种差异：a 仅本地、b 双端不同（冲突）、c 仅云端。
+			if err := os.WriteFile(filepath.Join(local, "a.txt"), []byte("LOCAL-A"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(local, "b.txt"), []byte("LOCAL-B"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			seedCloudFiles(a, cloudRel, map[string]string{
+				"b.txt": "CLOUD-B", "c.txt": "CLOUD-C",
+			})
+
+			// 切换预览（只读，不改库）。
+			rec = a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+				"syncRootId": rootID, "direction": string(tc.direction), "dryRun": true,
+			})
+			data = a.mustStatus(rec, http.StatusOK)
+			var dry struct {
+				Impact syncRootPreview `json:"impact"`
+			}
+			if err := json.Unmarshal(data, &dry); err != nil {
+				t.Fatalf("切换预览解析失败: %v %s", err, data)
+			}
+
+			// 实际切换方向后跑对账，取实际任务数。
+			if err := a.svc.Store().SyncRoots().UpdateDirection(ctx, rootID, tc.direction); err != nil {
+				t.Fatal(err)
+			}
+			rc, err := a.s.syncReconciler()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rep, err := rc.Run(ctx, rootID, sync.ModeFull)
+			if err != nil {
+				t.Fatalf("对账失败: %v", err)
+			}
+
+			if dry.Impact.TasksSubmitted != rep.TasksSubmitted {
+				t.Fatalf("%s：预估 %d ≠ 实际 %d", tc.name, dry.Impact.TasksSubmitted, rep.TasksSubmitted)
+			}
+			if rep.TasksSubmitted != tc.wantTasks {
+				t.Fatalf("%s：任务数口径不符，got %d want %d", tc.name, rep.TasksSubmitted, tc.wantTasks)
+			}
+		})
+	}
+}
+
+// waitReport 轮询首跑报告落 KV。
+func waitReport(a *apiHarness, rootID string, timeout time.Duration) {
+	a.t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(timeout)
+	for {
+		v, err := a.svc.Store().Settings().Get(ctx, reconcileReportKey(rootID), rootID)
+		if err == nil && v != "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			a.t.Fatalf("等待首跑报告超时: err=%v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+// ---- 功能面：状态分页筛选 / 确认 / 解绑 ----
+
+// TestSyncRootStatesPagination 游标分页 + status 筛选 + 404/400。
+func TestSyncRootStatesPagination(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+
+	rootID := "st-root"
+	{
+		root := &model.SyncRoot{ID: rootID, AccountID: a.accID,
+			LocalPath: filepath.Join(a.dir, "st"), Direction: model.DirBidir}
+		if err := a.svc.Store().SyncRoots().Create(ctx, root); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 播种 30 行：10 conflict / 10 synced / 10 pending_download。
+	states := []model.SyncState{model.StateConflict, model.StateSynced, model.StatePendingDownload}
+	upsert := func(st model.SyncState, i int) {
+		row := &model.SyncStateRow{
+			SyncRootID: rootID, RelPath: fmt.Sprintf("dir%02d/f%02d.txt", i/10, i),
+			SyncState: st, TransferState: model.SubIdle, CacheState: model.CacheCached,
+			UpdatedAt: int64(1700000000000 + i),
+		}
+		if err := a.svc.Store().SyncStates().Upsert(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for k, st := range states {
+		for i := 0; i < 10; i++ {
+			upsert(st, k*10+i)
+		}
+	}
+
+	// 404：未知同步盘。
+	if rec := a.do(http.MethodGet, "/api/v1/sync-roots/no-such/states", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("未知同步盘状态码 = %d", rec.Code)
+	}
+
+	// 400：非法状态筛选。
+	if rec := a.do(http.MethodGet, "/api/v1/sync-roots/"+rootID+"/states?status=zzz", nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("非法 status 状态码 = %d", rec.Code)
+	}
+
+	// 筛选 conflict：10 行，limit=4 走 3 页，无重复无遗漏、按 rel_path 有序。
+	got := map[string]bool{}
+	cursor := ""
+	pages := 0
+	for {
+		target := fmt.Sprintf("/api/v1/sync-roots/%s/states?status=conflict&limit=4&cursor=%s",
+			rootID, url.QueryEscape(cursor))
+		rec := a.do(http.MethodGet, target, nil)
+		data := a.mustStatus(rec, http.StatusOK)
+		var page struct {
+			Entries    []model.SyncStateRow `json:"entries"`
+			NextCursor string               `json:"nextCursor"`
+			HasMore    bool                 `json:"hasMore"`
+		}
+		if err := json.Unmarshal(data, &page); err != nil {
+			t.Fatalf("分页响应解析失败: %v %s", err, data)
+		}
+		pages++
+		for i := range page.Entries {
+			e := &page.Entries[i]
+			if e.SyncState != model.StateConflict {
+				t.Fatalf("筛选泄漏非 conflict 行: %+v", e)
+			}
+			if got[e.RelPath] {
+				t.Fatalf("分页重复: %s", e.RelPath)
+			}
+			got[e.RelPath] = true
+		}
+		if !page.HasMore {
+			break
+		}
+		cursor = page.NextCursor
+		if pages > 10 {
+			t.Fatal("分页未收敛")
+		}
+	}
+	if len(got) != 10 || pages != 3 {
+		t.Fatalf("筛选分页结果: %d 行 %d 页，期望 10 行 3 页", len(got), pages)
+	}
+
+	// 无筛选：30 行全部可达（limit=100 一页）。
+	rec := a.do(http.MethodGet, fmt.Sprintf("/api/v1/sync-roots/%s/states?limit=100", rootID), nil)
+	data := a.mustStatus(rec, http.StatusOK)
+	var all struct {
+		Entries []model.SyncStateRow `json:"entries"`
+		HasMore bool                 `json:"hasMore"`
+	}
+	if err := json.Unmarshal(data, &all); err != nil || len(all.Entries) != 30 || all.HasMore {
+		t.Fatalf("全量分页应 30 行无更多: %v %s", err, data)
+	}
+}
+
+// TestSyncRootConfirmToken 确认门：空 token → REQUIRED；伪造 → STALE；
+// 正确 token → 执行（消费 T-15 的 PlanBatch/executePlan 面经 API）。
+func TestSyncRootConfirmToken(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+
+	root := &model.SyncRoot{ID: "cf-root", AccountID: a.accID,
+		LocalPath: filepath.Join(a.dir, "cf"), Direction: model.DirBidir,
+		DeletePolicy: model.DeleteMirror}
+	if err := a.svc.Store().SyncRoots().Create(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root.LocalPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 播种 51 条 pending_delete（本地文件在 → 来源推断为云端删 → mirror 直删本地）。
+	for i := 0; i < 51; i++ {
+		rel := fmt.Sprintf("batch/f%02d.txt", i)
+		if err := os.MkdirAll(filepath.Join(root.LocalPath, "batch"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root.LocalPath, rel), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.svc.Store().SyncStates().Upsert(ctx, &model.SyncStateRow{
+			SyncRootID: root.ID, RelPath: rel, SyncState: model.StatePendingDelete,
+			TransferState: model.SubIdle, CacheState: model.CacheCached,
+			CachedBytes: 1, UpdatedAt: int64(1700000000000 + i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 空 token → SYS_CONFIRM_REQUIRED（403 族）。
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots/"+root.ID+"/confirm", map[string]string{})
+	if rec.Code == http.StatusOK {
+		t.Fatalf("空 token 不应执行: %s", rec.Body.String())
+	}
+	if code, _ := a.env(rec); code != string(model.CodeSysConfirmRequired) {
+		t.Fatalf("空 token code = %v", code)
+	}
+
+	// 伪造 token → SYS_CONFIRM_STALE。
+	rec = a.do(http.MethodPost, "/api/v1/sync-roots/"+root.ID+"/confirm",
+		map[string]string{"token": "forged-token"})
+	if code, _ := a.env(rec); code != string(model.CodeSysConfirmStale) {
+		t.Fatalf("伪造 token code = %v", code)
+	}
+
+	// 正确 token（与 ProcessPendingDeletes 同口径构造影响面）→ 执行。
+	items := make([]sync.DeleteItem, 0, 51)
+	for i := 0; i < 51; i++ {
+		items = append(items, sync.DeleteItem{
+			RelPath: fmt.Sprintf("batch/f%02d.txt", i), Size: 1, Source: sync.SourceCloud,
+		})
+	}
+	plan := sync.PlanBatch(root.ID, items)
+	rec = a.do(http.MethodPost, "/api/v1/sync-roots/"+root.ID+"/confirm",
+		map[string]string{"token": plan.ConfirmToken})
+	a.mustStatus(rec, http.StatusOK)
+
+	// 本地文件已删、状态行已收尾。
+	for i := 0; i < 51; i++ {
+		rel := fmt.Sprintf("batch/f%02d.txt", i)
+		if _, serr := os.Stat(filepath.Join(root.LocalPath, rel)); !os.IsNotExist(serr) {
+			t.Fatalf("confirm 后 %s 应已删除", rel)
+		}
+	}
+}
+
+// TestSyncRootDeleteUnbind 解绑：204 → 列表无该盘 → 状态行/冲突记录清空 → 404。
+func TestSyncRootDeleteUnbind(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+
+	root := &model.SyncRoot{ID: "del-root", AccountID: a.accID,
+		LocalPath: filepath.Join(a.dir, "del"), Direction: model.DirBidir}
+	if err := a.svc.Store().SyncRoots().Create(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.svc.Store().SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: root.ID, RelPath: "a.txt", SyncState: model.StateSynced,
+		UpdatedAt: 1700000000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 列表可见。
+	data := a.mustStatus(a.do(http.MethodGet, "/api/v1/sync-roots", nil), http.StatusOK)
+	if !strings.Contains(string(data), root.ID) {
+		t.Fatalf("列表缺 %s: %s", root.ID, data)
+	}
+
+	// 解绑 → 200（契约 removed:true）→ 状态面清空 → 再删 404。
+	rec := a.do(http.MethodDelete, "/api/v1/sync-roots/"+root.ID, nil)
+	data = a.mustStatus(rec, http.StatusOK)
+	if !strings.Contains(string(data), `"removed":true`) {
+		t.Fatalf("解绑响应缺 removed: %s", data)
+	}
+	n, err := a.svc.Store().SyncStates().DeleteByRoot(ctx, root.ID)
+	if err != nil || n != 0 {
+		t.Fatalf("解绑后状态行应清空: n=%d err=%v", n, err)
+	}
+	if rec := a.do(http.MethodDelete, "/api/v1/sync-roots/"+root.ID, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("重复解绑状态码 = %d", rec.Code)
+	}
+}

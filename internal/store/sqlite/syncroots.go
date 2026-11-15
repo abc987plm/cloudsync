@@ -162,6 +162,22 @@ func (s *syncRootStore) UpdateUSNCursor(ctx context.Context, id string, journalI
 	})
 }
 
+// UpdateDirection 实现 store.SyncRootStore（T-16 方向切换落库点）。
+func (s *syncRootStore) UpdateDirection(ctx context.Context, id string, d model.Direction) error {
+	if !d.IsValid() {
+		return model.E(model.CodeParamInvalid, "非法同步方向: %s", d)
+	}
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			"UPDATE sync_roots SET direction = ?, updated_at = ? WHERE id = ?",
+			string(d), time.Now().UnixMilli(), id)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "更新同步方向失败: %s", id)
+		}
+		return nil
+	})
+}
+
 // Delete 实现 store.SyncRootStore。
 func (s *syncRootStore) Delete(ctx context.Context, id string) error {
 	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {

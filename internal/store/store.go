@@ -138,6 +138,8 @@ type SyncRootStore interface {
 	List(ctx context.Context) ([]model.SyncRoot, error)
 	ListByAccount(ctx context.Context, accountID string) ([]model.SyncRoot, error)
 	UpdateState(ctx context.Context, id string, state model.SyncRootState, pausedBy model.PausedBy, code, detail string) error
+	// UpdateDirection 修改同步方向（T-16 方向切换的落库点；校验由 API 层做）。
+	UpdateDirection(ctx context.Context, id string, d model.Direction) error
 	UpdateUSNCursor(ctx context.Context, id string, journalID uint64, cursor int64, at int64) error
 	Delete(ctx context.Context, id string) error
 }
@@ -208,6 +210,13 @@ type SyncStateStore interface {
 	// T-15）。按 updated_at ASC 返回（先进先出，避免饿死早到的待处理项）；
 	// limit <= 0 用 500。
 	ListByState(ctx context.Context, syncRootID string, st model.SyncState, limit int) ([]model.SyncStateRow, error)
+	// ListPage 游标分页 + 状态筛选（T-16 验收⑤，openapi GET /sync-roots/{id}/states）。
+	//
+	// cursor 为上一页最后一行的 rel_path（字典序续读；空串 = 从头）；
+	// status 为合法 SyncState 字符串时只返回该状态（空串 = 全部）。
+	// 返回 (rows, nextCursor)：nextCursor 非空表示还有下一页（把它作为
+	// 下一次调用的 cursor 即可）；行按 rel_path 字典序排列。
+	ListPage(ctx context.Context, syncRootID, status, cursor string, limit int) ([]model.SyncStateRow, string, error)
 	// DeleteByRoot 清空某同步盘的全部状态行（解绑时）。
 	DeleteByRoot(ctx context.Context, syncRootID string) (int64, error)
 	// Count 返回行数（自检用）。

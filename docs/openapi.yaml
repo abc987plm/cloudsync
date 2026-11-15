@@ -1373,6 +1373,19 @@ paths:
     post:
       tags: [sync]
       summary: 创建同步盘（返回影响面预览）
+      description: |
+        M2 实现（T-16）：绑定校验为独立函数，五类非法绑定拦截率 100%
+        （云端嵌套/重复、本地嵌套、系统目录、不可写、云端为文件）。
+        请求体可选字段：
+          - `dryRun=true`：只做校验 + 影响面预览（walk 本地 + 云端枚举，与实际
+            对账同一判定管线，误差 0），不落库不触发对账；
+          - `syncRootId` 非空：对既有同步盘做**方向切换预览**（必须同时
+            `dryRun=true`，覆盖 direction 后只读预估）。
+        创建成功（dryRun 缺省/false）后**异步触发首次全量对账**，创建到对账
+        开始 ≤3s（验收②）；`engine` 固定 `hydrate_on_open`（SDD §15 M2 注记）。
+        影响面 `impact` 输出 Estimate 全量计数（onlyLocal/onlyCloud/bothDiffer/
+        bothSame/pendingDelete/conflict/tasksSubmitted），替代本文件原占位的
+        toAdd/toDelete/toConflict 三数（架构师回写时更新 schema）。
       requestBody:
         required: true
         content:
@@ -1480,6 +1493,98 @@ paths:
                   - type: object
                     properties:
                       data: { type: object, properties: { removed: { type: boolean } } }
+
+  /sync-roots/{syncRootId}/states:
+    parameters:
+      - $ref: "#/components/parameters/SyncRootId"
+    get:
+      tags: [sync]
+      summary: 条目同步状态列表（T-16：游标分页 + status 筛选）
+      description: |
+        M2 实现（openapi #59 `/sync-entries` 的按盘分页形态）。游标为上一页
+        最后一行的 `relPath`（字典序续读）；`status` 为空返回全部状态。
+        走 `idx_ss_root_state`（筛选）/ `idx_ss_root_path`（全量，0004 迁移），
+        10 万行按状态筛选 P95 < 600ms（验收⑤）。
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema: { $ref: "#/components/schemas/SyncStateEnum" }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, default: 100, maximum: 1000 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          entries:
+                            type: array
+                            items: { $ref: "#/components/schemas/SyncStateRow" }
+                          nextCursor: { type: string }
+                          hasMore: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /sync-roots/{syncRootId}/confirm:
+    post:
+      tags: [sync]
+      summary: 执行待裁决的批量删除（T-15/T-16 危险操作确认流闭环）
+      description: |
+        消费删除传播（T-15）的 `ConfirmToken`（影响面确定性摘要，
+        `sha256(rootId|files|bytes|sample)` 前 32 hex）。空 token 在影响面
+        超过阈值（>50 文件或 >1GB）时返回 **403 `SYS_CONFIRM_REQUIRED`**；
+        影响面已变化（token 失配）返回 **409 `SYS_CONFIRM_STALE`**。
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, description: T-15 PlanBatch 产出的 ConfirmToken }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { type: object, properties: { status: { type: string } } }
+        "403":
+          description: |
+            `SYS_CONFIRM_REQUIRED`：影响面超过阈值（>50 文件或 >1GB）需要二次确认。
+            重发请求并携带上一次预览返回的 `confirmToken` 即可执行。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "409":
+          description: |
+            `SYS_CONFIRM_STALE`：影响面已变化（token 失配），需重新预览获取新 token
+            （【评审 P0-04 整改】语义）。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sync-roots/{syncRootId}/pause:
     post:
@@ -3213,6 +3318,26 @@ components:
         `/files?state=`、`/sync-entries?state=`、`FileEntry.syncState`、`SyncEntry.state`
         全部引用本枚举，禁止自由字符串。
       enum: [cloud_only, pending_download, downloading, synced, local_only, pending_upload, uploading, conflict, failed, ignored, pending_delete]
+
+    SyncStateRow:
+      type: object
+      description: |
+        sync_state 行的 API 视图（T-16 `GET /sync-roots/{id}/states` 的 entries 元素）。
+        基线字段（base_*）与内部 ID 不外显。
+      properties:
+        relPath: { type: string }
+        isDir: { type: boolean }
+        syncState: { $ref: "#/components/schemas/SyncStateEnum" }
+        transferState: { type: string, enum: [idle, queued, running, done, failed] }
+        progress: { type: integer, description: 0-10000 万分比 }
+        cacheState: { $ref: "#/components/schemas/CacheStateEnum" }
+        cachedBytes: { type: integer, format: int64 }
+        mtimeLocal: { type: integer, format: int64, nullable: true }
+        versionSeq: { type: integer }
+        conflictGroup: { type: string }
+        conflictCount24h: { type: integer }
+        errorCode: { type: string }
+        errorDetail: { type: string }
 
     CacheStateEnum:
       type: string

@@ -426,10 +426,15 @@ func TestTransfersListDetailCancel(t *testing.T) {
 	a := newHarness(t, harnessOptions{slowDownload: true})
 
 	// 先上传一个文件供下载任务用（Upload 无故障注入，能正常跑完）。
-	a.mustStatus(a.do(http.MethodPost, "/api/v1/files/upload?path="+url.QueryEscape(a.vpath("src.bin")), []byte("download-me")), http.StatusAccepted)
+	// 必须等待上传任务完成——下载依赖云端文件存在（原实现不等待，
+	// 全量负载下引擎排队慢时下载任务会拿不到源文件，这是本次 flaky 的根因）。
+	rec := a.do(http.MethodPost, "/api/v1/files/upload?path="+url.QueryEscape(a.vpath("src.bin")), []byte("download-me"))
+	a.mustStatus(rec, http.StatusAccepted)
+	upID := a.dataField(rec, "taskId").(string)
+	a.waitTransferState(upID, model.TransferDone, 30*time.Second)
 
 	// 非法 kind → 400（M1 只受理 download）。
-	rec := a.do(http.MethodPost, "/api/v1/transfers", map[string]string{"kind": "upload", "path": a.vpath("src.bin"), "dstPath": filepath.Join(a.dir, "x.bin")})
+	rec = a.do(http.MethodPost, "/api/v1/transfers", map[string]string{"kind": "upload", "path": a.vpath("src.bin"), "dstPath": filepath.Join(a.dir, "x.bin")})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("非法 kind 状态码 = %d", rec.Code)
 	}
@@ -464,8 +469,10 @@ func TestTransfersListDetailCancel(t *testing.T) {
 
 	// 取消任务：Download 有 3s 故障注入，任务必然还在跑/排队 → 取消成功 →
 	// 终态 canceled（用户取消不可重试，避免"幽灵任务"复活）。
+	// 等待预算 30s（T-16 flaky 加固：waitTransferState 本就是 deadline 轮询、
+	// 条件满足即返回；全量负载下 3s 故障注入 + 引擎调度可能超出 10s 窗口）。
 	a.mustStatus(a.do(http.MethodPost, "/api/v1/transfers/"+created.TaskID+"/cancel", nil), http.StatusOK)
-	task := a.waitTransferState(created.TaskID, model.TransferCanceled, 10*time.Second)
+	task := a.waitTransferState(created.TaskID, model.TransferCanceled, 30*time.Second)
 	if task.ErrorCode != string(model.CodeNetCanceled) {
 		t.Fatalf("取消任务错误码 = %q, 期望 %s", task.ErrorCode, model.CodeNetCanceled)
 	}
@@ -482,7 +489,7 @@ func TestTransfersListDetailCancel(t *testing.T) {
 	})
 	a.mustStatus(rec, http.StatusAccepted)
 	id2 := a.dataField(rec, "taskId").(string)
-	a.waitTransferState(id2, model.TransferDone, 10*time.Second)
+	a.waitTransferState(id2, model.TransferDone, 30*time.Second)
 	raw, err := os.ReadFile(dst2)
 	if err != nil {
 		t.Fatalf("下载产物缺失: %v", err)

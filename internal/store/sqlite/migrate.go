@@ -20,7 +20,8 @@ import (
 // v1：初版全量 schema（T-02/T-05）。
 // v2：sync_state 业务键修正（T-13：node_id 允许 0、唯一键改 (sync_root_id, rel_path)）。
 // v3：conflicts 路径索引（T-15：ConflictOpen 判定按 (root, rel_path, state) 精确查）。
-const supportedUserVersion = 3
+// v4：sync_state 路径索引（T-16：状态列表游标分页，全量/筛选两形态都走索引）。
+const supportedUserVersion = 4
 
 // migrationFS 内嵌全部迁移脚本（规则 1：脚本内嵌，文件名单调递增）。
 //

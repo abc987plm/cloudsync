@@ -57,12 +57,37 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   <div class="tabs">
     <button id="tab-files" class="on" onclick="showTab('files')">文件</button>
     <button id="tab-accounts" onclick="showTab('accounts')">账号</button>
+    <button id="tab-sync" onclick="showTab('sync')">同步盘</button>
     <button id="tab-transfers" onclick="showTab('transfers')">传输</button>
   </div>
   <div class="sys" id="sysinfo">连接中…</div>
 </header>
 <main id="main"></main>
 <div class="bar" id="bar"><div class="inner" id="bar-inner"></div></div>
+
+<dialog id="dlg-sync">
+  <form id="form-sync" style="display:flex;flex-direction:column">
+    <h2 style="margin-bottom:12px">绑定同步盘</h2>
+    <label>云盘账号</label><select id="sync-acc" required></select>
+    <label>云端目录（相对账号根，如 docs）</label><input id="sync-cloud" placeholder="docs" required>
+    <label>本地目录（绝对路径，如 D:\Docs）</label><input id="sync-local" placeholder="D:\Docs" required>
+    <label>同步方向</label>
+    <select id="sync-dir">
+      <option value="bidir">双向同步</option>
+      <option value="up_only">仅上传</option>
+      <option value="down_only">仅下载</option>
+    </select>
+    <div class="row" style="margin-top:10px">
+      <button type="button" class="ghost" onclick="previewSync()">预览影响面</button>
+      <span class="muted" id="sync-preview"></span>
+    </div>
+    <div class="err-tip" id="sync-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button type="button" class="ghost" onclick="closeDlg('dlg-sync')">取消</button>
+      <button type="submit">绑定并对账</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="dlg-account">
   <form id="form-account" style="display:flex;flex-direction:column">
@@ -85,7 +110,7 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 "use strict";
 const API = "/api/v1";
 const $ = s => document.querySelector(s);
-let curPath = "", state = { accounts: [], transfers: [] };
+let curPath = "", state = { accounts: [], transfers: [], roots: [], syncStates: { rows: [], cursor: "", filter: "" } };
 
 async function api(method, path, body, raw) {
   const opt = { method, headers: { "X-CSD-Request": "1" } };
@@ -275,6 +300,128 @@ async function mkdirHere(path) {
   catch (e) { alert(e.message); }
 }
 
+/* ---------- 同步盘（T-16） ---------- */
+const SYNC_STATE_LABELS = { synced:"已同步", local_only:"仅本地", cloud_only:"仅云端",
+  pending_upload:"待上传", pending_download:"待下载", pending_delete:"待删除",
+  conflict:"冲突", failed:"失败", ignored:"已忽略" };
+const STATE_BADGE = { synced:"b-ok", pending_upload:"b-run", pending_download:"b-run",
+  pending_delete:"b-warn", conflict:"b-err", failed:"b-err", ignored:"b-off",
+  local_only:"b-off", cloud_only:"b-off" };
+
+async function loadSyncRoots() {
+  state.roots = (await api("GET", "/sync-roots")) || [];
+  renderSyncRoots();
+}
+function renderSyncRoots() {
+  const dirs = { bidir:"双向", up_only:"仅上传", down_only:"仅下载" };
+  const rows = state.roots.map(rt => `
+    <tr>
+      <td title="${esc(rt.localPath)}">${esc(rt.localPath.split(/[\\/]/).pop() || rt.localPath)}</td>
+      <td>${esc(rt.cloudPath || rt.cloudRelPath || "-")}</td>
+      <td>${esc(dirs[rt.direction] || rt.direction)}</td>
+      <td><span class="badge ${rt.state==="active"?"b-ok":rt.state==="error"?"b-err":"b-off"}">${esc(rt.state)}</span></td>
+      <td class="muted">${fmtTime(rt.lastReconcileAt)}</td>
+      <td><div class="actions">
+        <button class="ghost" onclick="viewSyncStates('${rt.id}')">状态</button>
+        <button class="danger" onclick="unbindSyncRoot('${rt.id}')">解绑</button>
+      </div></td>
+    </tr>`).join("");
+  $("#main").innerHTML = `
+    <div class="panel"><h2>同步盘</h2>
+      <div class="row" style="margin-bottom:12px">
+        <button onclick="openSyncDlg()">＋ 绑定同步盘</button>
+        <span class="muted">绑定后自动开始首次对账（引擎：打开时回源）</span>
+      </div>
+      ${state.roots.length ? `<table><tr><th>本地目录</th><th>云端目录</th><th>方向</th><th>状态</th><th>上次对账</th><th></th></tr>${rows}</table>`
+        : `<div class="empty">还没有同步盘，点「绑定同步盘」开始</div>`}
+    </div>`;
+}
+async function previewSync() {
+  const body = {
+    accountId: $("#sync-acc").value, cloudPath: $("#sync-cloud").value.trim(),
+    localPath: $("#sync-local").value.trim(), direction: $("#sync-dir").value, dryRun: true,
+  };
+  $("#sync-err").textContent = "";
+  try {
+    const res = await api("POST", "/sync-roots", body);
+    const i = res.impact;
+    $("#sync-preview").innerHTML = `仅本地 <b>${i.onlyLocal}</b> · 仅云端 <b>${i.onlyCloud}</b> · 冲突 <b>${i.conflict}</b> · 一致 <b>${i.bothSame}</b> · 预计任务 <b>${i.tasksSubmitted}</b>`;
+  } catch (e) { $("#sync-err").textContent = "预览失败：" + e.message; $("#sync-preview").textContent = ""; }
+}
+$("#form-sync").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  $("#sync-err").textContent = "";
+  const body = {
+    accountId: $("#sync-acc").value, cloudPath: $("#sync-cloud").value.trim(),
+    localPath: $("#sync-local").value.trim(), direction: $("#sync-dir").value,
+  };
+  try {
+    await api("POST", "/sync-roots", body);
+    closeDlg("dlg-sync");
+    $("#sync-preview").textContent = "";
+    await loadSyncRoots();
+  } catch (e) { $("#sync-err").textContent = "绑定失败：" + e.message; }
+});
+async function openSyncDlg() {
+  const accs = (await api("GET", "/accounts")) || [];
+  $("#sync-acc").innerHTML = accs.map(a =>
+    `<option value="${esc(a.id)}">${esc(a.alias)}（${esc(a.driveId)}）</option>`).join("");
+  $("#sync-err").textContent = ""; $("#sync-preview").textContent = "";
+  $("#dlg-sync").showModal();
+}
+async function unbindSyncRoot(id) {
+  if (!confirm("解绑将清除该同步盘的条目状态（本地与云端文件不受影响）。确定？")) return;
+  try { await api("DELETE", "/sync-roots/" + id); await loadSyncRoots(); } catch (e) { alert(e.message); }
+}
+async function viewSyncStates(id) {
+  const filterEl = document.getElementById("sync-filter");
+  state.syncStates = { rootId: id, rows: [], cursor: "", filter: (filterEl && filterEl.value) || "" };
+  await loadSyncStatesPage(true);
+}
+async function loadSyncStatesPage(reset) {
+  const st = state.syncStates;
+  if (reset) st.rows = [];
+  const q = `/sync-roots/${st.rootId}/states?limit=50&status=${encodeURIComponent(st.filter)}` +
+    (st.cursor ? "&cursor=" + encodeURIComponent(st.cursor) : "");
+  const res = await api("GET", q);
+  st.rows = st.rows.concat(res.entries || []);
+  st.cursor = res.nextCursor || "";
+  renderSyncStates();
+}
+function renderSyncStates() {
+  const st = state.syncStates;
+  const rows = st.rows.map(e => `
+    <tr>
+      <td>${esc(e.relPath)}</td>
+      <td><span class="badge ${STATE_BADGE[e.syncState]||"b-off"}">${esc(SYNC_STATE_LABELS[e.syncState]||e.syncState)}</span></td>
+      <td>${esc(e.transferState)}</td>
+      <td class="muted">${e.errorCode ? esc(e.errorCode) : "-"}</td>
+    </tr>`).join("");
+  const root = state.roots.find(r => r.id === st.rootId) || {};
+  $("#main").innerHTML = `
+    <div class="panel"><h2>同步状态 — ${esc(root.localPath || st.rootId)}</h2>
+      <div class="row" style="margin-bottom:12px">
+        <button class="ghost" onclick="loadSyncRoots()">← 返回</button>
+        <select id="sync-filter" style="width:160px" onchange="viewSyncStates('${st.rootId}')">
+          <option value="">全部状态</option>
+          ${Object.keys(SYNC_STATE_LABELS).map(k => `<option value="${k}" ${st.filter===k?"selected":""}>${SYNC_STATE_LABELS[k]}</option>`).join("")}
+        </select>
+        <span class="muted">已加载 ${st.rows.length} 条</span>
+        ${st.cursor ? `<button class="ghost" onclick="loadSyncStatesPage(false)">加载更多</button>` : ""}
+        <div class="actions"><button class="danger" onclick="confirmBatchDelete('${st.rootId}')">执行待删除</button></div>
+      </div>
+      ${st.rows.length ? `<table><tr><th>路径</th><th>状态</th><th>传输</th><th>错误</th></tr>${rows}</table>` : `<div class="empty">无条目</div>`}
+    </div>`;
+}
+async function confirmBatchDelete(id) {
+  const token = prompt("粘贴待删除批次的影响面确认令牌（留空将返回待确认错误）：", "") || "";
+  try {
+    await api("POST", `/sync-roots/${id}/confirm`, { token });
+    showToast("批量删除已执行");
+    await viewSyncStates(id);
+  } catch (e) { alert("确认执行失败：" + e.message); }
+}
+
 /* ---------- 传输 ---------- */
 async function loadTransfers() {
   const tasks = await api("GET", "/transfers?limit=50");
@@ -340,12 +487,13 @@ async function cancelTransfer(id) {
 /* ---------- 框架 ---------- */
 let pollTimer = null;
 function showTab(tab) {
-  ["files", "accounts", "transfers"].forEach(t =>
+  ["files", "accounts", "sync", "transfers"].forEach(t =>
     document.getElementById("tab-" + t).classList.toggle("on", t === tab));
   clearInterval(pollTimer); pollTimer = null;
   stopSSE();
   if (tab === "files") { loadFiles(curPath || "/"); }
   if (tab === "accounts") { loadAccounts(); }
+  if (tab === "sync") { loadSyncRoots(); }
   if (tab === "transfers") { loadTransfers(); startSSE(); if (pollTimer === null) pollTimer = setInterval(loadTransfers, 2000); }
 }
 function showToast(msg) {

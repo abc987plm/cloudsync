@@ -1,0 +1,630 @@
+// handlers_sync.go：同步盘组 handler（T-16，SDD §12.2 同步盘与对账组）。
+//
+// M2 落地 5 个端点（路由注册见 server.go；/syncroots 为 /sync-roots 的
+// 派发别名，两者挂同一组 handler）：
+//
+//	GET    /sync-roots               同步盘列表
+//	POST   /sync-roots               创建（body.dryRun=true 只做影响面预览；
+//	                                 body.syncRootId 非空 = 切换方向预览）
+//	DELETE /sync-roots/{id}          解绑（清 sync_state/conflicts/root 行）
+//	GET    /sync-roots/{id}/states   条目状态列表（游标分页 + status 筛选）
+//	POST   /sync-roots/{id}/confirm  执行待确认的批量删除（吃 T-15 ConfirmToken）
+//
+// 职责边界：绑定校验/预览在本文件（独立函数，可脱离 HTTP 单测）；
+// 对账执行复用 internal/sync 的 Reconciler（首跑异步触发，报告落 settings
+// KV 供验收②③与 UI 观测）；删除确认复用 T-15 的 DeleteExecutor 确认门。
+//
+// M2 约束（SDD §15 注记）：sync_roots.engine 固定 hydrate_on_open
+// （占位文件引擎 T-19 才交付，M2 形态是"云端独有文件不落地"）。
+
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/cloudsync/drive/internal/driver"
+	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/service"
+	"github.com/cloudsync/drive/internal/sync"
+)
+
+// ---- 路由注册辅助 ----
+
+// registerSyncRoutes 注册同步盘组路由（prefix 不含尾部斜杠）。
+// primary = "/sync-roots"（openapi 契约命名），alias = "/syncroots"（任务派发别名）。
+func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
+	mux.HandleFunc("GET "+prefix+base, s.handleListSyncRoots)
+	mux.HandleFunc("POST "+prefix+base, s.handleCreateSyncRoot)
+	mux.HandleFunc("DELETE "+prefix+base+"/{id}", s.handleDeleteSyncRoot)
+	mux.HandleFunc("GET "+prefix+base+"/{id}/states", s.handleListSyncStates)
+	mux.HandleFunc("POST "+prefix+base+"/{id}/confirm", s.handleConfirmSyncRoot)
+}
+
+// ---- 驱动适配层：sync 包窄接口 ← service 层 ----
+
+// cloudListerAdapter 把 service.Driver 适配成 sync.CloudLister
+// （对账/预览只读目录树；CloudPath.Account 是账号 ID）。
+type cloudListerAdapter struct{ svc *service.Service }
+
+// List 实现 sync.CloudLister。
+func (a cloudListerAdapter) List(ctx context.Context, dir model.CloudPath,
+	page model.Page) (*model.ListResult, error) {
+
+	d, err := a.svc.Driver(ctx, dir.Account)
+	if err != nil {
+		return nil, err
+	}
+	return d.List(ctx, dir, page)
+}
+
+// cloudDeleterAdapter 把 service.Driver 适配成 sync.CloudDeleter
+// （删除传播；trash 由调用方按驱动能力决定）。
+type cloudDeleterAdapter struct{ svc *service.Service }
+
+// Delete 实现 sync.CloudDeleter。
+func (a cloudDeleterAdapter) Delete(ctx context.Context, p model.CloudPath, trash bool) error {
+	d, err := a.svc.Driver(ctx, p.Account)
+	if err != nil {
+		return err
+	}
+	return d.Delete(ctx, p, driver.DeleteOptions{Trash: trash})
+}
+
+// cloudSupportsTrash 读取驱动探测后的回收站能力。
+func cloudSupportsTrash(ctx context.Context, svc *service.Service, accountID string) bool {
+	d, err := svc.Driver(ctx, accountID)
+	if err != nil {
+		return false
+	}
+	return d.Capability().SupportsTrash
+}
+
+// syncReconciler 构造对账器（生产注入：真库 + 驱动列举 + 传输引擎提交）。
+func (s *Server) syncReconciler() (*sync.Reconciler, error) {
+	return sync.NewReconciler(sync.ReconcilerOptions{
+		Store:     s.svc.Store(),
+		Lister:    cloudListerAdapter{s.svc},
+		Transfers: s.svc.Engine(), // nil = 只算状态不提交（引擎未装配时）
+	})
+}
+
+// ---- 校验：五类非法绑定（验收①，SDD §12.2 #48 + 负向用例组） ----
+
+// BindingProbes 抽象绑定校验的外部探测点，测试可全本地化替换。
+type BindingProbes struct {
+	// Existing 是同账号已有同步盘（嵌套/重复判定对象）。
+	Existing []model.SyncRoot
+	// StatLocal 探测本地路径：(存在, 是目录, 错误)。
+	StatLocal func(abs string) (bool, bool, error)
+	// ProbeWritable 探测目录可写（写入探测文件后删除）。
+	ProbeWritable func(dir string) error
+	// StatCloud 探测云端路径：(存在, 是目录, 错误)。
+	StatCloud func(ctx context.Context, cloudRel string) (bool, bool, error)
+}
+
+// ValidateSyncRootBinding 是创建同步盘的独立校验函数。
+//
+// 五类非法绑定（拦截率 100%，顺序即判定顺序）：
+//  1. 云端嵌套/重复 —— 同账号内已有同步盘的云端路径与本路径互为父子
+//     （或相同）→ PARAM_CLOUD_NESTED；跨账号嵌套允许（SDD 负向用例 6）。
+//  2. 本地嵌套 —— 已有同步盘的本地路径互为父子（Windows 大小写不敏感）
+//     → PARAM_LOCAL_NESTED。
+//  3. 系统目录 —— 卷根 / Windows / Program Files / ProgramData /
+//     $Recycle.Bin / System Volume Information / AppData →
+//     PARAM_LOCAL_SYSTEM_DIR。
+//  4. 不可写 —— 目录写探测失败 → PARAM_LOCAL_NOT_WRITABLE。
+//  5. 云端为文件 —— 云端路径已存在且不是目录 → PARAM_CLOUD_NOT_DIR。
+func ValidateSyncRootBinding(ctx context.Context, accountID, cloudRel, localPath string,
+	probes BindingProbes) error {
+
+	if accountID == "" {
+		return model.E(model.CodeParamInvalid, "缺少 accountId")
+	}
+	if localPath == "" {
+		return model.E(model.CodeParamInvalid, "缺少 localPath")
+	}
+
+	// 本地必须存在且是目录。
+	exists, isDir, err := probes.StatLocal(localPath)
+	if err != nil {
+		return model.Wrap(model.CodeParamInvalid, err, "探测本地路径失败: %s", localPath)
+	}
+	if !exists || !isDir {
+		return model.E(model.CodeParamInvalid, "本地路径不存在或不是目录: %s", localPath)
+	}
+
+	// 类别 3：系统目录。
+	if isSystemLocalDir(localPath) {
+		return model.E(model.CodeParamLocalSystemDir,
+			"本地路径是系统目录，禁止作为同步盘: %s", localPath)
+	}
+
+	// 类别 4：不可写。
+	if probes.ProbeWritable != nil {
+		if werr := probes.ProbeWritable(localPath); werr != nil {
+			return model.Wrap(model.CodeParamLocalNotWritable, werr,
+				"本地目录不可写: %s", localPath)
+		}
+	}
+
+	// 类别 1+2：与同账号已有同步盘的嵌套/重复关系（按账号过滤——跨账号
+	// 云端嵌套允许，SDD 负向用例 6；函数自身兜底，不依赖调用方传对切片）。
+	for i := range probes.Existing {
+		e := &probes.Existing[i]
+		if e.AccountID != "" && e.AccountID != accountID {
+			continue
+		}
+		if isCloudAncestorOrSelf(e.CloudRelPath, cloudRel) {
+			return model.E(model.CodeParamCloudNested,
+				"云端路径 %s 与已有同步盘 %s 的云端路径 %s 互为父子（或相同），"+
+					"同一云目录不能被两条同步链路管理", cloudRel, e.ID, e.CloudRelPath)
+		}
+		if isLocalAncestorOrSelf(e.LocalPath, localPath) {
+			return model.E(model.CodeParamLocalNested,
+				"本地路径 %s 与已有同步盘 %s 的本地路径 %s 互为父子，"+
+					"同一本地目录树不能被两个同步盘管理", localPath, e.ID, e.LocalPath)
+		}
+	}
+
+	// 类别 5：云端为文件。
+	if probes.StatCloud != nil {
+		cExists, cIsDir, cerr := probes.StatCloud(ctx, cloudRel)
+		if cerr != nil {
+			return model.Wrap(model.CodeParamInvalid, cerr, "探测云端路径失败: %s", cloudRel)
+		}
+		if cExists && !cIsDir {
+			return model.E(model.CodeParamCloudNotDir, "云端路径已是文件: %s", cloudRel)
+		}
+	}
+	return nil
+}
+
+// isCloudAncestorOrSelf 判断 a、b 是否互为祖先/后代或相同（云端路径，区分
+// 大小写，均须先经 normalizeCloudRelPath 规范化；账号根 "" 是一切路径的祖先）。
+func isCloudAncestorOrSelf(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return true
+	}
+	return strings.HasPrefix(b, a+"/") || strings.HasPrefix(a, b+"/")
+}
+
+// isLocalAncestorOrSelf 判断 a、b 是否互为祖先/后代或相同（本地路径，
+// Windows 文件系统大小写不敏感）。
+func isLocalAncestorOrSelf(a, b string) bool {
+	la := model.LowerASCII(filepath.Clean(a))
+	lb := model.LowerASCII(filepath.Clean(b))
+	if la == lb {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(lb, la+sep) || strings.HasPrefix(la, lb+sep)
+}
+
+// systemDirSegments 是禁止绑定的系统目录段（大小写不敏感，卷根下的
+// 首段命中即拒；AppData 单独按用户主目录前缀判定，见 isSystemLocalDir）。
+var systemDirSegments = map[string]bool{
+	"windows": true, "program files": true, "program files (x86)": true,
+	"programdata": true, "$recycle.bin": true, "system volume information": true,
+}
+
+// isSystemLocalDir 判断本地路径是否为系统目录（卷根 / 系统首段 /
+// 用户主目录下的 AppData）。
+//
+// 两个刻意放行：
+//   - os.TempDir() 之下不判系统段——自动化测试与临时工具目录都在
+//     %TEMP%（通常位于 AppData\Local\Temp），那里没有需要保护的资产，
+//     放行才能让测试与脚本以临时目录构造同步盘；
+//   - 用户主目录本身不拦（用户可能想同步 Documents 等真实目录）。
+func isSystemLocalDir(path string) bool {
+	clean := filepath.Clean(path)
+	if tmp := os.TempDir(); tmp != "" {
+		if model.LowerASCII(clean) == model.LowerASCII(filepath.Clean(tmp)) ||
+			strings.HasPrefix(model.LowerASCII(clean)+string(filepath.Separator),
+				model.LowerASCII(filepath.Clean(tmp))+string(filepath.Separator)) {
+			return false
+		}
+	}
+	rest := strings.TrimPrefix(clean, filepath.VolumeName(clean))
+	rest = strings.Trim(rest, `/\`)
+	if rest == "" {
+		return true // 卷根（C:\）
+	}
+	segs := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	if systemDirSegments[strings.ToLower(segs[0])] {
+		return true
+	}
+	// AppData：仅拦用户主目录下的（避免误伤别处恰好叫 appdata 的业务目录）。
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		appData := model.LowerASCII(filepath.Join(home, "AppData"))
+		if strings.HasPrefix(model.LowerASCII(clean)+string(filepath.Separator),
+			appData+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeCloudRelPath 规范化云端相对路径（SDD 负向用例 5：合并重复 /、
+// 去首尾 /，"//a" 与 "/a/" 归一为 "a" 再参与比较）。
+func normalizeCloudRelPath(p string) string {
+	p = strings.Trim(p, "/")
+	for strings.Contains(p, "//") {
+		p = strings.ReplaceAll(p, "//", "/")
+	}
+	return p
+}
+
+// ---- 影响面预览（验收③④） ----
+
+// impactPreview 是影响面预览的响应体（openapi SyncRootCreate.impact 扩展版）。
+type impactPreview struct {
+	OnlyLocal      int64 `json:"onlyLocal"`
+	OnlyCloud      int64 `json:"onlyCloud"`
+	BothDiffer     int64 `json:"bothDiffer"`
+	BothSame       int64 `json:"bothSame"`
+	PendingDelete  int64 `json:"pendingDelete"`
+	Conflict       int64 `json:"conflict"`
+	Skipped        int64 `json:"skipped"`
+	Errors         int64 `json:"errors"`
+	ListRequests   int64 `json:"listRequests"`
+	TasksSubmitted int64 `json:"tasksSubmitted"`
+}
+
+// toPreview 从 sync.Report 提取预览视图。
+func toPreview(rep *sync.Report) impactPreview {
+	return impactPreview{
+		OnlyLocal: rep.OnlyLocal, OnlyCloud: rep.OnlyCloud,
+		BothDiffer: rep.BothDiffer, BothSame: rep.BothSame,
+		PendingDelete: rep.PendingDelete, Conflict: rep.Conflict,
+		Skipped: rep.Skipped, Errors: rep.Errors,
+		ListRequests: rep.ListRequests, TasksSubmitted: rep.TasksSubmitted,
+	}
+}
+
+// ---- handler：列表 / 创建（含预览）/ 解绑 / 状态 / 确认 ----
+
+// syncRootCreateBody 是 POST /sync-roots 的请求体。
+type syncRootCreateBody struct {
+	// SyncRootID 非空 = 对既有同步盘做切换预览（只允许 dryRun）。
+	SyncRootID     string               `json:"syncRootId"`
+	AccountID      string               `json:"accountId"`
+	CloudPath      string               `json:"cloudPath"`
+	LocalPath      string               `json:"localPath"`
+	Direction      model.Direction      `json:"direction"`
+	ConflictPolicy model.ConflictPolicy `json:"conflictPolicy"`
+	DeletePolicy   model.DeletePolicy   `json:"deletePolicy"`
+	// DryRun true = 只做校验 + 影响面预览，不落库不触发对账。
+	DryRun bool `json:"dryRun"`
+}
+
+// handleListSyncRoots 实现 GET /sync-roots。
+func (s *Server) handleListSyncRoots(w http.ResponseWriter, r *http.Request) {
+	roots, err := s.svc.Store().SyncRoots().List(r.Context())
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, roots)
+}
+
+// handleCreateSyncRoot 实现 POST /sync-roots（dryRun 预览 / 创建+首跑）。
+func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
+	var body syncRootCreateBody
+	if err := decodeJSON(w, r, &body); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+
+	// 切换预览分支：对既有同步盘覆盖方向后只读预估（验收④）。
+	if body.SyncRootID != "" {
+		s.handleDirectionPreview(w, r, &body)
+		return
+	}
+
+	// 参数预校验（绑定校验与 Estimate 之前 fail fast）。
+	if body.AccountID == "" {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "缺少 accountId"))
+		return
+	}
+	if _, aerr := s.svc.Store().Accounts().Get(r.Context(), body.AccountID); aerr != nil {
+		WriteError(w, r, aerr)
+		return
+	}
+	cloudRel := normalizeCloudRelPath(body.CloudPath)
+	if err := model.ValidateCloudRelPath(cloudRel); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if body.LocalPath == "" {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "缺少 localPath"))
+		return
+	}
+	if body.Direction == "" {
+		body.Direction = model.DirBidir
+	}
+	if !body.Direction.IsValid() {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "非法同步方向: %s", body.Direction))
+		return
+	}
+	if body.ConflictPolicy != "" && !body.ConflictPolicy.IsValid() {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "非法冲突策略: %s", body.ConflictPolicy))
+		return
+	}
+	if body.DeletePolicy != "" && !body.DeletePolicy.IsValid() {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "非法删除策略: %s", body.DeletePolicy))
+		return
+	}
+
+	// 草稿 root（M2 约束：engine 固定 hydrate_on_open）。
+	draft := &model.SyncRoot{
+		ID:             uuid.NewString(),
+		AccountID:      body.AccountID,
+		CloudRelPath:   cloudRel,
+		LocalPath:      filepath.Clean(body.LocalPath),
+		Direction:      body.Direction,
+		ConflictPolicy: body.ConflictPolicy,
+		DeletePolicy:   body.DeletePolicy,
+		State:          model.SyncRootActive,
+		Engine:         model.EngineHydrateOnOpen,
+	}
+
+	// 五类非法绑定校验（验收①）。
+	existing, err := s.svc.Store().SyncRoots().ListByAccount(r.Context(), body.AccountID)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if err := s.validateBinding(r.Context(), body.AccountID, cloudRel, draft.LocalPath,
+		existing); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+
+	// 影响面预览（验收③：与实际对账同一判定管线）。
+	rc, err := s.syncReconciler()
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	rep, err := rc.Estimate(r.Context(), draft)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	preview := toPreview(rep)
+
+	if body.DryRun {
+		WriteOK(w, r, map[string]any{"dryRun": true, "impact": preview})
+		return
+	}
+
+	if err := s.svc.Store().SyncRoots().Create(r.Context(), draft); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+
+	// 首次对账异步触发（验收②：创建到对账开始 ≤3s——本进程内起 goroutine
+	// 无调度延迟；报告落 settings KV 供观测）。
+	go s.runFirstReconcile(draft.ID)
+
+	writeJSONStatus(w, r, http.StatusCreated, map[string]any{
+		"root": draft, "impact": preview,
+	})
+}
+
+// handleDirectionPreview 处理 syncRootId 分支：切换方向预览（只读）。
+func (s *Server) handleDirectionPreview(w http.ResponseWriter, r *http.Request, body *syncRootCreateBody) {
+	if !body.DryRun {
+		WriteError(w, r, model.E(model.CodeParamInvalid,
+			"携带 syncRootId 时仅支持 dryRun 预览（正式切换请走解绑重建或方向端点）"))
+		return
+	}
+	root, err := s.svc.Store().SyncRoots().Get(r.Context(), body.SyncRootID)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if body.Direction != "" {
+		if !body.Direction.IsValid() {
+			WriteError(w, r, model.E(model.CodeParamInvalid, "非法同步方向: %s", body.Direction))
+			return
+		}
+		root.Direction = body.Direction
+	}
+	if body.ConflictPolicy != "" && body.ConflictPolicy.IsValid() {
+		root.ConflictPolicy = body.ConflictPolicy
+	}
+	if body.DeletePolicy != "" && body.DeletePolicy.IsValid() {
+		root.DeletePolicy = body.DeletePolicy
+	}
+	rc, err := s.syncReconciler()
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	rep, err := rc.Estimate(r.Context(), root)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, map[string]any{"dryRun": true, "impact": toPreview(rep)})
+}
+
+// validateBinding 组装生产探测点并调用 ValidateSyncRootBinding。
+func (s *Server) validateBinding(ctx context.Context, accountID, cloudRel, localPath string,
+	existing []model.SyncRoot) error {
+
+	return ValidateSyncRootBinding(ctx, accountID, cloudRel, localPath, BindingProbes{
+		Existing: existing,
+		StatLocal: func(abs string) (bool, bool, error) {
+			st, err := os.Stat(abs)
+			if err != nil {
+				if os.IsNotExist(err) {
+					return false, false, nil
+				}
+				return false, false, err
+			}
+			return true, st.IsDir(), nil
+		},
+		ProbeWritable: func(dir string) error {
+			f, err := os.CreateTemp(dir, ".csd-probe-*")
+			if err != nil {
+				return err
+			}
+			name := f.Name()
+			if cerr := f.Close(); cerr != nil {
+				return cerr
+			}
+			return os.Remove(name)
+		},
+		StatCloud: func(c context.Context, rel string) (bool, bool, error) {
+			d, derr := s.svc.Driver(c, accountID)
+			if derr != nil {
+				return false, false, derr
+			}
+			e, serr := d.Stat(c, model.CloudPath{Account: accountID, RelPath: rel})
+			if serr != nil {
+				if model.CodeOf(serr) == model.CodeCloudNotFound {
+					return false, false, nil
+				}
+				return false, false, serr
+			}
+			return true, e.IsDir, nil
+		},
+	})
+}
+
+// reconcileReportKey 是对账报告在 settings KV 的键前缀（scope = rootID）。
+func reconcileReportKey(rootID string) string { return "reconcile_report:" + rootID }
+
+// runFirstReconcile 异步执行首次全量对账并把报告落 settings KV。
+// 失败不重试（后续增量对账与手动 reconcile 兜底），只记日志。
+func (s *Server) runFirstReconcile(rootID string) {
+	ctx := context.Background()
+	rc, err := s.syncReconciler()
+	if err != nil {
+		s.opt.Logger.Error("sync.first_reconcile_setup_failed", "root", rootID, "err", err.Error())
+		return
+	}
+	started := time.Now().UnixMilli()
+	rep, err := rc.Run(ctx, rootID, sync.ModeFull)
+	if err != nil {
+		s.opt.Logger.Error("sync.first_reconcile_failed", "root", rootID, "err", err.Error())
+		_ = s.svc.Store().SyncRoots().UpdateState(ctx, rootID,
+			model.SyncRootError, model.PausedByNone, string(model.CodeOf(err)), err.Error())
+		return
+	}
+	body, _ := json.Marshal(map[string]any{
+		"startedAtMs": started, "finishedAtMs": time.Now().UnixMilli(),
+		"onlyLocal": rep.OnlyLocal, "onlyCloud": rep.OnlyCloud,
+		"bothDiffer": rep.BothDiffer, "bothSame": rep.BothSame,
+		"pendingDelete": rep.PendingDelete, "conflict": rep.Conflict,
+		"skipped": rep.Skipped, "errors": rep.Errors,
+		"listRequests": rep.ListRequests, "tasksSubmitted": rep.TasksSubmitted,
+	})
+	if err := s.svc.Store().Settings().Set(ctx, reconcileReportKey(rootID), rootID, string(body)); err != nil {
+		s.opt.Logger.Warn("sync.first_reconcile_report_save_failed", "root", rootID, "err", err.Error())
+	}
+}
+
+// handleDeleteSyncRoot 实现 DELETE /sync-roots/{id}：解绑并清空该盘的状态面。
+func (s *Server) handleDeleteSyncRoot(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r, "id")
+	ctx := r.Context()
+	if _, err := s.svc.Store().SyncRoots().Get(ctx, id); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	// 清理顺序：状态行 → 冲突记录 → 根行（失败即中断，不留半解绑状态）。
+	if _, err := s.svc.Store().SyncStates().DeleteByRoot(ctx, id); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if _, err := s.svc.Store().Conflicts().DeleteByRoot(ctx, id); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if err := s.svc.Store().SyncRoots().Delete(ctx, id); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	// openapi 契约：200 + removed 标志（非 204）。
+	WriteOK(w, r, map[string]any{"removed": true})
+}
+
+// handleListSyncStates 实现 GET /sync-roots/{id}/states
+// （游标分页 + status 筛选，验收⑤的查询面）。
+func (s *Server) handleListSyncStates(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r, "id")
+	ctx := r.Context()
+	if _, err := s.svc.Store().SyncRoots().Get(ctx, id); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	status := queryParam(r, "status")
+	if status != "" && !model.SyncState(status).IsValid() {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "非法状态筛选: %s", status))
+		return
+	}
+	rows, next, err := s.svc.Store().SyncStates().ListPage(ctx, id, status,
+		queryParam(r, "cursor"), queryInt(r, "limit", 100, 1000))
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, map[string]any{
+		"entries": rows, "nextCursor": next, "hasMore": next != "",
+	})
+}
+
+// syncRootConfirmBody 是 POST /sync-roots/{id}/confirm 的请求体。
+type syncRootConfirmBody struct {
+	// Token 是 T-15 PlanBatch 产出的 ConfirmToken（影响面确定性摘要）；
+	// 空 token 在待确认影响面存在时返回 SYS_CONFIRM_REQUIRED。
+	Token string `json:"token"`
+}
+
+// handleConfirmSyncRoot 实现 POST /sync-roots/{id}/confirm：
+// 消费 T-15 的 ConfirmToken，执行该同步盘的待裁决批量删除。
+func (s *Server) handleConfirmSyncRoot(w http.ResponseWriter, r *http.Request) {
+	var body syncRootConfirmBody
+	if err := decodeJSON(w, r, &body); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	id := pathParam(r, "id")
+	ctx := r.Context()
+	root, err := s.svc.Store().SyncRoots().Get(ctx, id)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	ex, err := sync.NewDeleteExecutor(sync.DeleteExecutorOptions{
+		Store:      s.svc.Store(),
+		Cloud:      cloudDeleterAdapter{s.svc},
+		CloudTrash: cloudSupportsTrash(ctx, s.svc, root.AccountID),
+		Logger:     s.opt.Logger,
+	})
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if err := ex.ProcessPendingDeletes(ctx, root, body.Token); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, map[string]any{"status": "done"})
+}

@@ -130,6 +130,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+prefix+"/transfers", s.handleCreateTransfer)
 	mux.HandleFunc("GET "+prefix+"/transfers/{id}", s.handleGetTransfer)
 	mux.HandleFunc("POST "+prefix+"/transfers/{id}/cancel", s.handleCancelTransfer)
+	// 同步盘（T-16）：主命名走 openapi 契约 /sync-roots，
+	// /syncroots 为派发别名（同一组 handler）。
+	registerSyncRoutes(mux, prefix, "/sync-roots", s)
+	registerSyncRoutes(mux, prefix, "/syncroots", s)
 	// 内嵌 Web UI（T-10 M1 版）
 	mux.Handle("GET /", webui.Handler())
 }

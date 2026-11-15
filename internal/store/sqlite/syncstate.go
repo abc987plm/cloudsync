@@ -169,6 +169,66 @@ func (s *syncStateStore) ListByState(ctx context.Context, syncRootID string,
 	return out, nil
 }
 
+// ListPage 实现 store.SyncStateStore：游标分页 + 状态筛选（T-16 验收⑤）。
+//
+// 查询形态与索引对应关系（0001/0004 迁移）：
+//   - status 非空：WHERE (sync_root_id, sync_state) 前缀 + rel_path 有序 →
+//     idx_ss_root_state (sync_root_id, sync_state, rel_path) 区间扫描；
+//   - status 为空：idx_ss_root_path (sync_root_id, rel_path) 区间扫描。
+//
+// 多取 1 行判定 hasMore，避免 COUNT(*) 全表扫。
+func (s *syncStateStore) ListPage(ctx context.Context, syncRootID, status, cursor string,
+	limit int) ([]model.SyncStateRow, string, error) {
+
+	if syncRootID == "" {
+		return nil, "", model.E(model.CodeParamInvalid, "syncstate: ListPage 缺少 syncRootID")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	q := "SELECT " + syncStateColumns + " FROM sync_state WHERE sync_root_id = ?"
+	args := []any{syncRootID}
+	if status != "" {
+		q += " AND sync_state = ?"
+		args = append(args, status)
+	}
+	if cursor != "" {
+		q += " AND rel_path > ?"
+		args = append(args, cursor)
+	}
+	q += " ORDER BY rel_path LIMIT ?"
+	args = append(args, limit+1)
+
+	rows, err := s.db.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, "", model.Wrap(model.CodeStoreIO, err, "分页查询同步状态失败")
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]model.SyncStateRow, 0, limit+1)
+	for rows.Next() {
+		r, scanErr := scanSyncState(rows)
+		if scanErr != nil {
+			return nil, "", scanErr
+		}
+		out = append(out, *r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", model.Wrap(model.CodeStoreIO, err, "遍历同步状态失败")
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	next := ""
+	if hasMore && len(out) > 0 {
+		next = out[len(out)-1].RelPath
+	}
+	return out, next, nil
+}
+
 // Get 实现 store.SyncStateStore。
 func (s *syncStateStore) Get(ctx context.Context, syncRootID, relPath string) (*model.SyncStateRow, error) {
 	row := s.db.read.QueryRowContext(ctx,

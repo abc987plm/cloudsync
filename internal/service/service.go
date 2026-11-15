@@ -75,6 +75,10 @@ func (s *Service) SetEngine(e *transport.Engine) { s.engine = e }
 // Engine 返回传输引擎（nil = 未装配，API 应拒绝传输类端点）。
 func (s *Service) Engine() *transport.Engine { return s.engine }
 
+// Store 返回索引库（同步盘 handler 需要直接读写 sync_roots / sync_state，
+// 这些面没有包一层 service 方法的必要——store 接口本身就是业务契约）。
+func (s *Service) Store() store.Store { return s.opt.Store }
+
 // Driver 实现 transport.DriverProvider：按账号取已 Init 的驱动实例。
 //
 // 缓存策略：一个账号一个实例（驱动是 stateful 的：连接池、能力探测位）。

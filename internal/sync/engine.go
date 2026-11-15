@@ -321,6 +321,11 @@ func joinCloudPath(prefix, relPath string) string {
 	if prefix == "" || prefix == "/" {
 		return relPath
 	}
+	if relPath == "" {
+		// 根目录自身：不得产生尾部斜杠（"docs/" 会让 List 的前缀匹配
+		// 变成 "docs//"，整树列空——T-16 预览/对账实测踩坑）。
+		return prefix
+	}
 	return prefix + "/" + relPath
 }
 
