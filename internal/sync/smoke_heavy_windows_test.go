@@ -108,6 +108,10 @@ func TestHeavySmokeOneHour(t *testing.T) {
 			//（1h ≈ 1.8 万条），污染内存断言——冒烟只看任务计数。
 			o.Transfers = sm
 		})
+	// Reconciler / ConflictService 与引擎共享 fixture 的 mockTransfers——
+	// 同样替换为有界计数（Reconciler 是每小时数万任务的主要提交方）。
+	env.rc.opts.Transfers = sm
+	env.svc.opts.Transfers = sm
 	ctx := context.Background()
 
 	// 建立基线：首次全量（空树）+ 云端负载目录进根列表
@@ -165,13 +169,16 @@ func TestHeavySmokeOneHour(t *testing.T) {
 	}
 
 	// 云端负载：增删交错、文件名循环复用（云端面有界 ≤ 600 条）。
+	// 奇数步删除的是上一步刚加的同一个名字（偶数步 add 的 (i-1)%600）——
+	// 名字错位会让 remove 空转、重复条目无界累积（首跑 heap profile 实测
+	// addFile 留存 5.5MB 的根因）。
 	go func() {
 		for i := 0; !stop.Load(); i++ {
-			name := fmt.Sprintf("c%04d.dat", i%600)
 			if i%2 == 0 {
-				env.fc.addFile("cloud", name, int64(100+i), time.Now().UnixMilli())
+				env.fc.addFile("cloud", fmt.Sprintf("c%04d.dat", i%600),
+					int64(100+i), time.Now().UnixMilli())
 			} else {
-				env.fc.removeFile("cloud", name)
+				env.fc.removeFile("cloud", fmt.Sprintf("c%04d.dat", (i-1)%600))
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
