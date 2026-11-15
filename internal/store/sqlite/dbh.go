@@ -65,6 +65,7 @@ type DB struct {
 	settings  *settingStore
 	audit     *auditLogStore
 	usn       *usnStore
+	selfWrite *selfWriteStore
 	transfers *transferStore
 	chunks    *chunkStore
 }
@@ -119,6 +120,7 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.settings = &settingStore{db: db}
 	db.audit = &auditLogStore{db: db}
 	db.usn = &usnStore{db: db}
+	db.selfWrite = &selfWriteStore{db: db}
 	db.transfers = &transferStore{db: db}
 	db.chunks = &chunkStore{db: db}
 	return db, nil
@@ -211,6 +213,9 @@ func (d *DB) AuditLog() store.AuditLogStore { return d.audit }
 
 // USNIndex 实现 store.Store。
 func (d *DB) USNIndex() store.USNIndexStore { return d.usn }
+
+// SelfWrites 实现 store.Store。
+func (d *DB) SelfWrites() store.SelfWriteStore { return d.selfWrite }
 
 // Transfers 实现 store.Store。
 func (d *DB) Transfers() store.TransferTaskStore { return d.transfers }

@@ -141,6 +141,21 @@ type USNIndexStore interface {
 	Count(ctx context.Context) (int64, error)
 }
 
+// SelfWriteStore 是 self_writes 表的读写接口（ADR-02 回环抑制票据的持久化层）。
+//
+// 语义（SDD §4.2.2）：仅保留"未封票"与"120s 内封票"的票据；
+// Suppressor 负责清理，存储层只做 CRUD。
+type SelfWriteStore interface {
+	// Put 批量写入票据（ID 由实现按自增主键回填）。
+	Put(ctx context.Context, tickets []*model.SelfWrite) error
+	// Seal 封票（写 seal_usn；票已不存在时静默成功）。
+	Seal(ctx context.Context, id uint64, sealUSN int64) error
+	// Delete 按 id 批量删除（票据消费/过期后的清理）。
+	Delete(ctx context.Context, ids []uint64) error
+	// ListAll 列出全部票据（重启恢复用；活跃票据量级 ≤ 千，全量即可）。
+	ListAll(ctx context.Context) ([]model.SelfWrite, error)
+}
+
 // TransferQuery 是传输任务查询参数。
 type TransferQuery struct {
 	// AccountID 为空表示不过滤账号。
@@ -202,6 +217,7 @@ type Store interface {
 	Settings() SettingStore
 	AuditLog() AuditLogStore
 	USNIndex() USNIndexStore
+	SelfWrites() SelfWriteStore
 	Transfers() TransferTaskStore
 	Chunks() TransferChunkStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。
