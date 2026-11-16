@@ -296,6 +296,56 @@ type TransferChunkStore interface {
 	CountByState(ctx context.Context, taskID string) (map[string]int64, error)
 }
 
+// AccountSpaceStore 是 account_spaces 表的读写接口（T-35 多空间元数据的唯一事实来源）。
+//
+// path_segment 的账号内唯一性由 DDL 的 idx_spaces_segment 唯一索引兜底；
+// 段冲突在写入层返回参数错误（上层无需提前查重也可安全调用）。
+type AccountSpaceStore interface {
+	// Upsert 按 (account_id, space_id) 幂等写入。
+	Upsert(ctx context.Context, sp *model.AccountSpace) error
+	// Get 按 (account_id, space_id) 读取；不存在返回 CodeStoreNotFound。
+	Get(ctx context.Context, accountID, spaceID string) (*model.AccountSpace, error)
+	// GetBySegment 按虚拟路径第 3 段反查空间（区分"空间根 vs 普通目录"的判定源）。
+	GetBySegment(ctx context.Context, accountID, pathSegment string) (*model.AccountSpace, error)
+	// List 列举某账号的全部空间（按 space_id 排序）。
+	List(ctx context.Context, accountID string) ([]model.AccountSpace, error)
+	// DeleteByAccount 清空某账号的空间元数据（账号删除时外键级联兜底）。
+	DeleteByAccount(ctx context.Context, accountID string) (int64, error)
+	// Count 返回总行数（自检与迁移验证用）。
+	Count(ctx context.Context) (int64, error)
+}
+
+// AuthProbeStore 是 auth_probes 表的追加/查询接口（SessionCookie 型驱动的探测记账）。
+//
+// 保留 7 天（model.ProbeRetention），由调用方（app.checkpoint，每 6h）调 PruneBefore；
+// 记录只含 verdict 与错误面，绝不含凭证内容（FR-17 脱敏边界）。
+type AuthProbeStore interface {
+	// Append 追加一行探测记录（ID 回填自增主键）。
+	Append(ctx context.Context, r *model.AuthProbeRecord) error
+	// ListRecent 返回某账号在 [sinceMs, +∞) 的记录，按 at DESC；limit<=0 用 100，上限 1000。
+	ListRecent(ctx context.Context, accountID string, sinceMs, limit int64) ([]model.AuthProbeRecord, error)
+	// PruneBefore 删除 beforeMs 之前的记录，返回删除行数。
+	PruneBefore(ctx context.Context, beforeMs int64) (int64, error)
+	// Count 返回总行数。
+	Count(ctx context.Context) (int64, error)
+}
+
+// DriverSourceStore 是 driver_sources 表的读写接口（驱动来源与许可证，CI/UI 双读）。
+//
+// 不加外键：TierOptional 驱动在安装前可能不在 drives 表中。
+type DriverSourceStore interface {
+	// Upsert 按 drive_id 覆盖写。
+	Upsert(ctx context.Context, src *model.DriverSource) error
+	// Get 按 drive_id 读取；不存在返回 CodeStoreNotFound。
+	Get(ctx context.Context, driveID string) (*model.DriverSource, error)
+	// List 列举全部驱动来源（按 drive_id 排序）。
+	List(ctx context.Context) ([]model.DriverSource, error)
+	// ListByTier 按分级列举（idx_sources_tier 命中）。
+	ListByTier(ctx context.Context, tier string) ([]model.DriverSource, error)
+	// Count 返回总行数。
+	Count(ctx context.Context) (int64, error)
+}
+
 // Store 是索引存储的聚合根：一个实例对应一个 index.db。
 type Store interface {
 	// UpsertDrive 写入/更新驱动注册镜像（drives 表；账号行的外键目标）。
@@ -311,6 +361,9 @@ type Store interface {
 	Conflicts() ConflictStore
 	Transfers() TransferTaskStore
 	Chunks() TransferChunkStore
+	Spaces() AccountSpaceStore
+	AuthProbes() AuthProbeStore
+	DriverSources() DriverSourceStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。
 	SchemaVersion(ctx context.Context) (int, error)
 	// Ping 检查读写连通性（健康检查用）。

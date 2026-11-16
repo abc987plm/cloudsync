@@ -73,6 +73,9 @@ type DB struct {
 	conflicts *conflictStore
 	transfers *transferStore
 	chunks    *chunkStore
+	spaces    *accountSpaceStore
+	probes    *authProbeStore
+	sources   *driverSourceStore
 }
 
 // Open 打开（必要时创建）索引库，执行自检与迁移，并启动写者 goroutine。
@@ -130,6 +133,9 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.conflicts = &conflictStore{db: db}
 	db.transfers = &transferStore{db: db}
 	db.chunks = &chunkStore{db: db}
+	db.spaces = &accountSpaceStore{db: db}
+	db.probes = &authProbeStore{db: db}
+	db.sources = &driverSourceStore{db: db}
 	return db, nil
 }
 
@@ -235,6 +241,15 @@ func (d *DB) Transfers() store.TransferTaskStore { return d.transfers }
 
 // Chunks 实现 store.Store。
 func (d *DB) Chunks() store.TransferChunkStore { return d.chunks }
+
+// Spaces 实现 store.Store。
+func (d *DB) Spaces() store.AccountSpaceStore { return d.spaces }
+
+// AuthProbes 实现 store.Store。
+func (d *DB) AuthProbes() store.AuthProbeStore { return d.probes }
+
+// DriverSources 实现 store.Store。
+func (d *DB) DriverSources() store.DriverSourceStore { return d.sources }
 
 // SchemaVersion 实现 store.Store。
 func (d *DB) SchemaVersion(ctx context.Context) (int, error) {
