@@ -529,3 +529,41 @@ type AuthProbeResult struct {
 	RetryAfter time.Duration `json:"-"`
 	Suggest    string        `json:"suggest,omitempty"`
 }
+
+// ThrottleVerdict 是限速徽标的三态结论（增量设计 §6.2.1 / UAT-24 口径）。
+type ThrottleVerdict string
+
+// 三态枚举。文案载体：locales/zh-CN.json 的 throttle.* 键。
+const (
+	// ThrottleUnknown 未知：MembershipProbeable=false 时恒为此值，
+	// **禁止任何推断词**（疑似/可能/大概…），也禁止从 ExpectedSpeedBps>0 反推会员身份。
+	// 该态不计入 UAT-24 一致率，断言为「徽标 == 未知」。
+	ThrottleUnknown ThrottleVerdict = "unknown"
+	// ThrottleTiered 非会员限速：会员分级存在且探测为非会员。
+	ThrottleTiered ThrottleVerdict = "tiered"
+	// ThrottleMember 会员：会员分级存在且探测为会员。
+	ThrottleMember ThrottleVerdict = "member"
+	// ThrottleNone 无会员分级：探测可用但没有会员分级（SpeedTieredByMembership=false）。
+	ThrottleNone ThrottleVerdict = "none"
+)
+
+// ThrottleVerdict 返回该能力声明下的限速徽标三态（§6.2.1 表的唯一 model 侧事实源）。
+//
+// 硬约束：
+//  1. MembershipProbeable=false 时**短路返回 ThrottleUnknown**，连 ExpectedSpeedBps 都不读
+//     （防止 0 值被渲染成 "0 KB/s" 这类假数据）；
+//  2. SpeedTieredByMembership=false 且探测可用 → ThrottleNone（不展示限速徽标）；
+//  3. SpeedTiered=true 且探测可用 → Tiered/Member 二选一由 membership 实参决定，
+//     本函数按 isMember 参数落定（探测结果不进 Capability，调用方传入）。
+func (c Capability) ThrottleVerdict(isMember bool) ThrottleVerdict {
+	if !c.MembershipProbeable {
+		return ThrottleUnknown
+	}
+	if !c.SpeedTieredByMembership {
+		return ThrottleNone
+	}
+	if isMember {
+		return ThrottleMember
+	}
+	return ThrottleTiered
+}
