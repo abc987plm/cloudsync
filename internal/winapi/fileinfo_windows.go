@@ -18,6 +18,17 @@ import (
 // fileIDType 枚举（FILE_ID_TYPE）：0 = 8 字节 FileID（NTFS FRN）。
 const fileIDTypeFileID = 0
 
+// fileReadAttributes 是 FILE_READ_ATTRIBUTES（0x80）：只读元数据的最小权限访问。
+//
+// 根因记录（2026-11-16 排查，TestOpenByFRNRoundtrip 确定性失败）：
+// 本机系统对「按 ID 打开 + 数据读」的组合返回 ERROR_INVALID_NAME(123)——
+// C: 与 D: 两个卷行为完全一致，且 FILE_READ_ATTRIBUTES 打开同一 FRN 成功拿到句柄，
+// 代码自 T-11 后零改动。结论：系统级（安全组件/系统更新）收紧了 by-ID 数据读，
+// 并非单卷状态或代码回归。因此本包按 FRN 打开统一用**最小权限 FILE_READ_ATTRIBUTES**：
+// 项目的全部用途都是"FRN → 属性反查"（路径上溯/改名配对），从不读数据内容；
+// 若未来确需读内容，必须先经 Info 拿到路径再按路径打开（by-ID 数据读不可依赖）。
+const fileReadAttributes = 0x00000080
+
 // fileIDDescriptor 对应 FILE_ID_DESCRIPTOR（C sizeof = 24：DWORD + FILE_ID_TYPE
 // + 16 字节 FILE_ID_128 联合；dwSize 必须填 24，填 16 会报 INVALID_PARAMETER）。
 type fileIDDescriptor struct {
@@ -53,6 +64,9 @@ func OpenByFRN(volumePath string, frn uint64) (*FileHandle, error) {
 }
 
 // OpenByFRN 是 Volume 的实例方法（复用已打开的卷句柄做 hVolumeHint）。
+//
+// 权限口径：FILE_READ_ATTRIBUTES（最小权限，见 const 注释的根因记录）。
+// 句柄只用于 Info() 元数据读取，不支持读写数据。
 func (v *Volume) OpenByFRN(frn uint64) (*FileHandle, error) {
 	desc := fileIDDescriptor{
 		Size:   uint32(unsafe.Sizeof(fileIDDescriptor{})),
@@ -63,7 +77,7 @@ func (v *Volume) OpenByFRN(frn uint64) (*FileHandle, error) {
 	r1, _, e1 := openFileByIdProc.Call(
 		uintptr(v.h),                   // hVolumeHint
 		uintptr(unsafe.Pointer(&desc)), // lpFileId
-		uintptr(windows.GENERIC_READ),  // dwDesiredAccess
+		uintptr(fileReadAttributes),    // dwDesiredAccess（最小权限）
 		uintptr(windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE),
 		0, // lpSecurityAttributes
 		uintptr(windows.FILE_FLAG_BACKUP_SEMANTICS), // dwFlagsAndAttributes
