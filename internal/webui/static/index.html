@@ -57,8 +57,10 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
   <div class="tabs">
     <button id="tab-files" class="on" onclick="showTab('files')">文件</button>
     <button id="tab-accounts" onclick="showTab('accounts')">账号</button>
+    <button id="tab-drivers" onclick="showTab('drivers')">驱动</button>
     <button id="tab-sync" onclick="showTab('sync')">同步盘</button>
     <button id="tab-transfers" onclick="showTab('transfers')">传输</button>
+    <button id="tab-about" onclick="showTab('about')">关于</button>
   </div>
   <div class="sys" id="sysinfo">连接中…</div>
 </header>
@@ -104,6 +106,14 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
       <button type="submit">测试并添加</button>
     </div>
   </form>
+</dialog>
+
+<dialog id="dlg-driver">
+  <div id="dlg-driver-body" style="min-width:460px;max-width:560px;max-height:70vh;overflow:auto"></div>
+</dialog>
+
+<dialog id="dlg-spaces">
+  <div id="dlg-spaces-body" style="min-width:520px;max-width:640px"></div>
 </dialog>
 
 <script>
@@ -159,6 +169,7 @@ function renderAccounts() {
       <td><div class="actions">
         <button class="ghost" onclick="testAccount('${a.id}')">测试</button>
         <button class="ghost" onclick="probeAccount('${a.id}')">探测</button>
+        <button class="ghost" onclick="openSpacesDlg('${a.id}')">空间</button>
         <button class="danger" onclick="delAccount('${a.id}')">删除</button>
       </div></td>
     </tr>`).join("");
@@ -172,9 +183,12 @@ function renderAccounts() {
     </div>`;
 }
 async function openAccountDlg() {
-  const drivers = await api("GET", "/drivers");
+  // T-40：/drivers 已是分页目录视图；账号添加页只列可实例化的驱动
+  // （available=true；元数据桩点不动，不允许落一个必失败的账号）。
+  const page = await api("GET", "/drivers?limit=200");
   const sel = $("#acc-drive");
-  sel.innerHTML = (drivers || []).map(d => `<option value="${esc(d.id)}" ${d.id==="webdav"?"selected":""}>${esc(d.name)}（${esc(d.id)}）</option>`).join("");
+  const usable = (page.drivers || []).filter(d => d.available);
+  sel.innerHTML = usable.map(d => `<option value="${esc(d.id)}" ${d.id==="webdav"?"selected":""}>${esc(d.name)}（${esc(d.id)}）</option>`).join("");
   $("#acc-err").textContent = "";
   $("#dlg-account").showModal();
 }
@@ -517,17 +531,209 @@ async function cancelTransfer(id) {
   try { await api("POST", "/transfers/" + id + "/cancel"); await loadTransfers(); } catch (e) { alert(e.message); }
 }
 
+/* ---------- 驱动目录与能力矩阵（T-40；数据全部来自 API，注册表是唯一事实源） ---------- */
+const CATEGORY_LABELS = {
+  domestic_main: "国内主流", domestic_other: "国内其他", international: "国际",
+  selfhosted: "自建", experimental: "实验性"
+};
+const THROTTLE_LABELS = { unknown: "限速：未知", tiered: "限速：非会员", none: "不限速", member: "会员速率" };
+const THROTTLE_BADGE = { unknown: "b-off", tiered: "b-warn", none: "b-ok", member: "b-ok" };
+const TIER_LABELS = { core: "核心", optional: "可选", experimental: "实验" };
+let drvState = { q: "", category: "", offset: 0, total: 0, hasMore: false, rows: [] };
+
+// loadDrivers 拉取目录（服务端分页首屏 ≤50，"加载更多"追加下一页）。
+async function loadDrivers(reset) {
+  if (reset) { drvState.offset = 0; drvState.rows = []; }
+  drvState.q = $("#drv-q") ? $("#drv-q").value.trim() : "";
+  drvState.category = $("#drv-cat") ? $("#drv-cat").value : "";
+  const q = "/drivers?offset=" + drvState.offset + "&limit=50" +
+    (drvState.q ? "&q=" + encodeURIComponent(drvState.q) : "") +
+    (drvState.category ? "&category=" + encodeURIComponent(drvState.category) : "");
+  const page = await api("GET", q);
+  if (reset) drvState.rows = page.drivers || [];
+  else drvState.rows = drvState.rows.concat(page.drivers || []);
+  drvState.total = page.total; drvState.hasMore = page.hasMore;
+  renderDrivers();
+}
+
+// renderDrivers 渲染目录表（行点击打开详情 = 2 次点击内可达任意驱动详情）。
+function renderDrivers() {
+  const catOpts = Object.keys(CATEGORY_LABELS).map(k =>
+    `<option value="${k}" ${drvState.category===k?"selected":""}>${CATEGORY_LABELS[k]}</option>`).join("");
+  const rows = drvState.rows.map(d => `
+    <tr class="drv-row" data-id="${esc(d.id)}" onclick="openDriverDlg('${esc(d.id)}')" style="cursor:pointer">
+      <td><b>${esc(d.name)}</b><div class="muted">${esc(d.id)}${d.multiSpace ? " · 多空间" : ""}</div></td>
+      <td>${esc(CATEGORY_LABELS[d.category] || d.category)}</td>
+      <td>${d.available ? `<span class="badge b-ok">可用</span>`
+        : `<span class="badge b-off">未接入</span> <span class="muted" title="${esc(d.installHint||"")}">候选</span>`}</td>
+      <td>${d.restrictedBadge ? `<span class="badge b-err">受限接入</span>` : ""}</td>
+      <td><span class="badge ${THROTTLE_BADGE[d.throttleVerdict] || "b-off"}">${esc(THROTTLE_LABELS[d.throttleVerdict] || d.throttleVerdict)}</span></td>
+      <td class="muted">${esc(TIER_LABELS[d.tier] || d.tier)} · ${esc(d.accessMode)}</td>
+    </tr>`).join("");
+  $("#main").innerHTML = `
+    <div class="panel"><h2>驱动目录</h2>
+      <div class="row" style="margin-bottom:12px">
+        <input id="drv-q" placeholder="搜索：名称 / ID / 关键词" style="width:260px" value="${esc(drvState.q)}"
+          onkeydown="if(event.key==='Enter')loadDrivers(true)">
+        <select id="drv-cat" style="width:140px" onchange="loadDrivers(true)">
+          <option value="">全部分类</option>${catOpts}
+        </select>
+        <button class="ghost" onclick="loadDrivers(true)">搜索</button>
+        <span class="muted">共 ${drvState.total} 个驱动${drvState.rows.length < drvState.total ? "（已显示 " + drvState.rows.length + "）" : ""}</span>
+        ${drvState.hasMore ? `<button class="ghost" onclick="loadDrivers(false)">加载更多</button>` : ""}
+      </div>
+      ${drvState.rows.length ? `<table><tr><th>驱动</th><th>分类</th><th>状态</th><th>风险</th><th>限速</th><th>分级 · 接入</th></tr>${rows}</table>`
+        : `<div class="empty">无匹配驱动</div>`}
+    </div>
+    <div id="drv-matrix"></div>`;
+  loadMatrixPanel();
+}
+
+// loadMatrixPanel 拉取能力矩阵渲染对比表（限速三态直接渲染服务端 verdict）。
+async function loadMatrixPanel() {
+  const box = $("#drv-matrix");
+  if (!box) return;
+  try {
+    const m = await api("GET", "/drivers/capability-matrix");
+    const rows = (m.drivers || []).map(d => `
+      <tr>
+        <td>${esc(d.name)}<div class="muted">${esc(d.id)}</div></td>
+        <td>${d.caps.supportsMultipart ? "✅ 分片" : "单流"}</td>
+        <td>${d.caps.supportsRange ? "✅" : "—"}</td>
+        <td>${d.caps.supportsRapidUpload ? "✅" : "—"}</td>
+        <td>${d.caps.supportsTrash ? "✅" : "—"}</td>
+        <td>${d.multiSpace ? "✅" : "—"}</td>
+        <td>${d.caps.speedTieredByMembership ? `<span class="badge ${THROTTLE_BADGE[d.throttleVerdict] || "b-off"}">${esc(THROTTLE_LABELS[d.throttleVerdict] || d.throttleVerdict)}</span>` : "—"}</td>
+        <td class="muted">${esc({public:"公开契约",community_verified:"社区验证",undocumented:"未公开"}[d.protocolContract] || d.protocolContract)}</td>
+      </tr>`).join("");
+    box.innerHTML = `<div class="panel"><h2>能力矩阵对比（${m.count} 个驱动）</h2>
+      <div style="max-height:420px;overflow:auto">
+      <table><tr><th>驱动</th><th>分片</th><th>Range</th><th>秒传</th><th>回收站</th><th>多空间</th><th>会员限速</th><th>契约</th></tr>${rows}</table>
+      </div></div>`;
+  } catch (e) { box.innerHTML = ""; }
+}
+
+// openDriverDlg 驱动详情（候选驱动展示启用指引；真实驱动展示完整能力面）。
+async function openDriverDlg(id) {
+  const page = await api("GET", "/drivers?limit=200&q=" + encodeURIComponent(id));
+  const d = (page.drivers || []).find(x => x.id === id);
+  if (!d) { showToast("驱动不存在：" + id); return; }
+  const capRow = (k, v) => `<tr><td class="muted">${k}</td><td>${v}</td></tr>`;
+  const yn = b => b ? "✅" : "—";
+  document.getElementById("dlg-driver-body").innerHTML = `
+    <h2 style="margin-bottom:4px">${esc(d.name)} <span class="muted">（${esc(d.id)}）</span></h2>
+    <div class="row" style="margin:8px 0">
+      ${d.available ? `<span class="badge b-ok">可用</span>` : `<span class="badge b-off">未接入本构建</span>`}
+      ${d.restrictedBadge ? `<span class="badge b-err">受限接入：私有协议，服务变更风险高</span>` : ""}
+      <span class="badge ${THROTTLE_BADGE[d.throttleVerdict] || "b-off"}">${esc(THROTTLE_LABELS[d.throttleVerdict] || d.throttleVerdict)}</span>
+    </div>
+    ${d.available ? "" : `<div class="muted" style="margin-bottom:8px">${esc(d.installHint || "")}</div>`}
+    <table>
+      ${capRow("分类 / 分级", esc(CATEGORY_LABELS[d.category] || d.category) + " · " + esc(TIER_LABELS[d.tier] || d.tier))}
+      ${capRow("接入方式 / 契约", esc(d.accessMode) + " · " + esc({public:"公开契约",community_verified:"社区验证",undocumented:"未公开"}[d.protocolContract] || d.protocolContract))}
+      ${capRow("许可证 / 来源", esc(d.license) + " · " + esc(d.origin))}
+      ${capRow("授权方式", esc((d.authKinds || []).join("、") || "—"))}
+      ${capRow("分片上传", yn(d.caps.supportsMultipart) + (d.caps.supportsMultipart ? `（${fmtSize(d.caps.minChunkSize)} ~ ${fmtSize(d.caps.maxChunkSize)}）` : ""))}
+      ${capRow("断点续传 / Range", yn(d.caps.supportsRange))}
+      ${capRow("秒传", yn(d.caps.supportsRapidUpload))}
+      ${capRow("回收站", yn(d.caps.supportsTrash))}
+      ${capRow("增量同步", yn(d.caps.supportsDelta))}
+      ${capRow("配额", yn(d.caps.supportsQuota))}
+      ${capRow("多空间", yn(d.multiSpace))}
+      ${capRow("并发（上传/下载）", d.caps.maxConcurrentUpload + " / " + d.caps.maxConcurrentDownload)}
+    </table>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button type="button" class="ghost" onclick="closeDlg('dlg-driver')">关闭</button>
+    </div>`;
+  $("#dlg-driver").showModal();
+}
+
+/* ---------- 账号空间（T-40 多空间账号页；UAT-22 UI 面） ---------- */
+const SPACE_KIND_LABELS = { personal: "个人云", family: "家庭云", shared: "共享空间", bucket: "对象存储桶" };
+const SPACE_STATE_LABELS = { ok: "正常", readonly: "只读", unavailable: "不可用", hidden: "已隐藏" };
+
+// openSpacesDlg 账号空间视图：并列根一目了然；只读空间带「只读」徽标与
+// mount 模式判定（服务端 mountMode，前端不推断）。
+async function openSpacesDlg(accountId) {
+  const acc = state.accounts.find(a => a.id === accountId) || {};
+  const v = await api("GET", "/accounts/" + accountId + "/spaces");
+  const card = sp => `
+    <div class="panel" style="margin:0;flex:1;min-width:220px">
+      <h2>${esc(SPACE_KIND_LABELS[sp.kind] || sp.kind)} · ${esc(sp.displayName)}</h2>
+      <div class="row" style="margin-bottom:8px">
+        ${sp.readonly ? `<span class="badge b-warn">只读（挂载 ro）</span>` : `<span class="badge b-ok">可写</span>`}
+        <span class="badge ${sp.state==="ok" ? "b-ok" : sp.state==="readonly" ? "b-warn" : "b-err"}">${esc(SPACE_STATE_LABELS[sp.state] || sp.state)}</span>
+      </div>
+      <div class="muted">路径段：${esc(sp.pathSegment)}（改名不影响路径）</div>
+      <div class="muted">挂载模式：${esc(sp.mountMode)}${sp.readonly ? " · 禁止上传方向绑定" : ""}</div>
+      ${sp.quotaTotal > 0 ? `<div class="muted">容量：${fmtSize(sp.quotaUsed)} / ${fmtSize(sp.quotaTotal)}</div>` : ""}
+      ${sp.kind === "family" ? `<div class="muted" style="margin-top:6px">家庭云为成员共享空间：本程序对它只做下载与浏览，不上传、不删除、不修改任何内容。</div>` : ""}
+    </div>`;
+  $("#dlg-spaces-body").innerHTML = `
+    <h2 style="margin-bottom:4px">${esc(acc.alias || "")} 的云盘空间</h2>
+    <div class="muted" style="margin-bottom:12px">数据来源：${v.source === "store" ? "缓存" : "实时探测"} · 同步盘绑定方向受空间只读态约束</div>
+    <div class="row" style="align-items:stretch;gap:12px">${(v.spaces || []).map(card).join("")}</div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button type="button" class="ghost" onclick="closeDlg('dlg-spaces')">关闭</button>
+    </div>`;
+  $("#dlg-spaces").showModal();
+}
+
+/* ---------- 关于（T-40 源码入口；数据来自 GET /compliance/source） ---------- */
+// 源码入口的三处呈现共用同一数据端点，避免硬编码驱动清单：
+//   ① 本程序源码仓库入口（compliance 数据兜底地址同源）
+//   ② 各驱动来源与上游代码链接（表格逐行 sourceOffer）
+//   ③ AGPL 许可证义务块（获取对应源码的入口）
+const REPO_URL = "https://github.com/cloudsync/drive";
+
+async function loadAbout() {
+  let view = { sources: [] };
+  try { view = await api("GET", "/compliance/source"); } catch (e) { /* 端点异常时仍渲染框架 */ }
+  const rows = (view.sources || []).map(s => `
+    <tr>
+      <td>${esc(s.name || s.driveId)}<div class="muted">${esc(s.driveId)}</div></td>
+      <td class="muted">${esc(s.license)}</td>
+      <td>${s.derived ? `<span class="badge b-run">派生</span>` : `<span class="badge b-ok">自研</span>`}</td>
+      <td>${s.metadataOnly ? `<span class="muted">候选（未接入）</span>` : `<span class="badge b-ok">内置</span>`}</td>
+      <td><a href="${esc(s.sourceOffer || REPO_URL)}" target="_blank" rel="noopener" style="color:var(--acc)">查看源码</a>
+        ${s.upstreamUrl ? `<div class="muted">上游：${esc(s.upstreamUrl)}${s.upstreamCommit ? " @ " + esc(s.upstreamCommit) : ""}</div>` : ""}</td>
+    </tr>`).join("");
+  $("#main").innerHTML = `
+    <div class="panel"><h2>关于 CloudSync Drive</h2>
+      <div id="about-version" class="muted" style="margin-bottom:8px"></div>
+      <p style="margin-bottom:6px">本程序为开源软件，整体采用 <b>AGPL-3.0-or-later</b> 许可证发布。</p>
+      <p>① 本程序源码仓库：<a href="${esc(REPO_URL)}" target="_blank" rel="noopener" style="color:var(--acc)">${esc(REPO_URL)}</a></p>
+    </div>
+    <div class="panel"><h2>② 驱动来源与上游代码（${view.count || 0} 项，来自 /compliance/source）</h2>
+      <div style="max-height:360px;overflow:auto">
+        <table><tr><th>驱动</th><th>许可证</th><th>来源</th><th>构建状态</th><th>源码</th></tr>${rows}</table>
+      </div>
+    </div>
+    <div class="panel"><h2>③ AGPL 许可证与源码获取</h2>
+      <p style="margin-bottom:6px">根据 GNU Affero 通用公共许可证第 13 条，任何通过网络与本程序交互的用户都有权获取完整的对应源码。</p>
+      <p>获取源码：<a href="${esc(REPO_URL)}" target="_blank" rel="noopener" style="color:var(--acc)">${esc(REPO_URL)}</a></p>
+    </div>`;
+  // 版本信息复用系统信息（与 /compliance/source 无冲突）。
+  try {
+    const info = await api("GET", "/system/info");
+    const el = $("#about-version");
+    if (el) el.textContent = `版本 v${info.version.version} · 数据库版本 ${info.dbVersion}`;
+  } catch (_) { /* 忽略 */ }
+}
+
 /* ---------- 框架 ---------- */
 let pollTimer = null;
 function showTab(tab) {
-  ["files", "accounts", "sync", "transfers"].forEach(t =>
+  ["files", "accounts", "drivers", "sync", "transfers", "about"].forEach(t =>
     document.getElementById("tab-" + t).classList.toggle("on", t === tab));
   clearInterval(pollTimer); pollTimer = null;
   stopSSE();
   if (tab === "files") { loadFiles(curPath || "/"); }
   if (tab === "accounts") { loadAccounts(); }
+  if (tab === "drivers") { loadDrivers(true); }
   if (tab === "sync") { loadSyncRoots(); }
   if (tab === "transfers") { loadTransfers(); startSSE(); if (pollTimer === null) pollTimer = setInterval(loadTransfers, 2000); }
+  if (tab === "about") { loadAbout(); }
 }
 function showToast(msg) {
   const bar = $("#bar"); $("#bar-inner").textContent = msg; bar.style.display = "block";
