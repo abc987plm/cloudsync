@@ -1,0 +1,33 @@
+{
+  "_provenance": {
+    "origin": "synthesized",
+    "note": "本快照为「合成录制」：响应结构来自 alist v3.66.0 189 驱动源码（third_party/alist/drivers/189）+ 公开的 open.e.189.cn API 面，非真实流量抓包。真机抓包后（UAT-21，M1.5 人工清单）用真实响应替换 data 字段值，字段名/值域不变。",
+    "upstream": "https://github.com/AlistGo/alist v3.66.0",
+    "recorded_at": "2026-11-17",
+    "task": "T-37"
+  },
+  "endpoint": "POST https://open.e.189.cn/api/logbox/oauth2/qrcodeGenerated.do",
+  "request": {
+    "content_type": "application/x-www-form-urlencoded",
+    "body": {
+      "appId": "<appConf 返回的 80 位 appKey>",
+      "version": "2.0"
+    },
+    "headers": {
+      "lt": "<loginUrl 重定向携带>",
+      "reqid": "<loginUrl 重定向携带>",
+      "referer": "<loginUrl 重定向地址>",
+      "origin": "https://open.e.189.cn"
+    }
+  },
+  "response": {
+    "result": "0",
+    "data": {
+      "qrCodeToken": "<轮询句柄，getQRCodeStatus 的入参>",
+      "qrCodeContent": "<二维码内容串>"
+    }
+  },
+  "consumer": "internal/driver/alist189dual/auth.go RunQRSession（CreateSession 步骤）",
+  "fixtures": "internal/driver/alist189dual/snapshot.go snapQR* 常量",
+  "replay_test": "internal/driver/alist189dual/auth_test.go TestQRFlowReplayAcceptWithin90s"
+}

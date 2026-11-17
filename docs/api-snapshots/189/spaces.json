@@ -1,0 +1,49 @@
+{
+  "_provenance": {
+    "origin": "synthesized",
+    "note": "双空间资源面快照（合成录制）：个人云 GET https://cloud.189.cn/api/portal/listFiles.action（familyId 缺省 = 个人云）；家庭云 189pc 走 familyId 参数化接口（alist 189pc 的 FamilyList 私有方法，经 PROVENANCE export_wrapper 包装导出）。真机抓包后（UAT-22）替换字段值。",
+    "upstream": "https://github.com/AlistGo/alist v3.66.0",
+    "recorded_at": "2026-11-17",
+    "task": "T-37"
+  },
+  "spaces": [
+    {
+      "space_id": "personal",
+      "kind": "personal",
+      "path_segment": "个人云",
+      "display_name": "个人云",
+      "readonly": false,
+      "quota_scoped": true,
+      "optional": false,
+      "cloud_api": {
+        "host": "cloud.189.cn",
+        "path": "/api/portal/listFiles.action",
+        "params": { "id": "-11", "pageNum": "1", "pageSize": "1" },
+        "note": "parent_cloud_id 落 account_spaces.parent_cloud_id（禁止靠 List 推导，§5.3.4（4））"
+      }
+    },
+    {
+      "space_id": "family",
+      "kind": "family",
+      "path_segment": "家庭云",
+      "display_name": "家庭云（${group}）",
+      "readonly": true,
+      "quota_scoped": true,
+      "rate_scoped": false,
+      "optional": true,
+      "cloud_api": {
+        "host": "family.cloud.189.cn",
+        "path": "/api/pc/file/list.action（189pc，familyId 参数化）",
+        "params": { "familyId": "<家庭组 ID>", "pageNum": "1", "pageSize": "1" },
+        "note": "无家庭组时不展示该根（Optional）；成员只读角色 → AccessMode 折叠 readonly"
+      }
+    }
+  ],
+  "write_blocking": {
+    "scope": "family 空间全部 10 类写操作本地拦截（云端请求数 = 0）",
+    "ops": ["Upload", "CreateUploadSession", "ResumeUploadSession", "PutPart", "CompleteUpload", "AbortUpload", "Mkdir", "Move", "Copy", "Delete"],
+    "error": "PERM_READONLY（子码 space_readonly）",
+    "test": "internal/driver/alist189dual/space_test.go TestFamilyWriteBlockedLocally"
+  },
+  "crosstalk_test": "internal/driver/alist189dual/space_test.go TestDualSpacesNoCrosstalk"
+}

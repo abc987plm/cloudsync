@@ -83,13 +83,17 @@ func stubDescriptor(id, name string, auth model.AuthKind, alistName string) driv
 	}
 }
 
-// RegisterStubs 把全部 alist 派生驱动的元数据桩注册进注册表。
+// RegisterStubs 把 alist 派生驱动的元数据桩注册进注册表。
+//
+// T-37 起 "189" 由真实驱动（alist189dual，含 Factory）注册，本函数不再
+// 注册其桩（重复注册会 panic）；Stub189() 保留为可独立调用的声明
+// （测试与降级展示面使用）。Stub189PC（无 Factory 的展示桩）继续在此注册。
 //
 // 与 webdav 的 init() 自注册不同，本包不使用 init()：派生驱动默认
 // 不参与首屏（是否纳入由 app 装配层显式调用），避免测试与工具链
 // 引入本包时产生注册表副作用。
 func RegisterStubs(r *driver.Registry) error {
-	for _, d := range []driver.Descriptor{Stub189(), Stub189PC()} {
+	for _, d := range []driver.Descriptor{Stub189PC()} {
 		if err := r.RegisterDescriptor(d); err != nil {
 			return err
 		}

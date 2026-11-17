@@ -179,8 +179,13 @@ func TestRegisterStubs(t *testing.T) {
 	if err := RegisterStubs(reg); err != nil {
 		t.Fatalf("RegisterStubs 失败: %v", err)
 	}
-	if !reg.Has(DriverID189) || !reg.Has(DriverID189PC) {
-		t.Errorf("桩未注册齐: %v", reg.List())
+	// T-37 起 "189" 由真实驱动（alist189dual，含 Factory）注册，本包只注册
+	// 189pc 展示桩（Stub189() 保留为可独立调用的声明，见 TestStubDescriptorsValidate）。
+	if !reg.Has(DriverID189PC) {
+		t.Errorf("189pc 桩未注册: %v", reg.List())
+	}
+	if reg.Has(DriverID189) {
+		t.Errorf("189 桩不应再由本包注册（真实驱动在 alist189dual）")
 	}
 	// 重复注册必须报错（注册表防撞语义）。
 	if err := RegisterStubs(reg); err == nil {
@@ -206,8 +211,8 @@ func TestStubFirstScreenBudget(t *testing.T) {
 	if len(raw) > 80*1024 {
 		t.Errorf("矩阵体积 %d 字节超过 80KB 预算", len(raw))
 	}
-	if !strings.Contains(string(raw), `"id": "189"`) {
-		t.Errorf("矩阵应包含 189 桩")
+	if !strings.Contains(string(raw), `"id": "189pc"`) {
+		t.Errorf("矩阵应包含 189pc 桩")
 	}
 }
 

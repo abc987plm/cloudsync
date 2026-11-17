@@ -14,6 +14,8 @@ import (
 	// webdav 是真实网络驱动的注册入口（M1 DoD 的唯一真实驱动）。
 	_ "github.com/cloudsync/drive/internal/driver/webdav"
 
+	"github.com/cloudsync/drive/internal/driver"
+	"github.com/cloudsync/drive/internal/driver/alist189dual"
 	"github.com/cloudsync/drive/internal/driver/alistadapter"
 )
 
@@ -24,5 +26,10 @@ func init() {
 	// 失败即 panic：坏声明上线比启动失败更难查（与 Register 的哲学一致）。
 	if err := alistadapter.DefaultRegistryStubs(); err != nil {
 		panic("driver/all: alist 元数据桩注册失败: " + err.Error())
+	}
+	// T-37：天翼云盘真实驱动（drive_id=189，双协议降级 + 双空间）。
+	// 注意顺序：先注册桩（189pc 展示桩），再注册真实 189（重名会 panic）。
+	if err := alist189dual.Register(driver.Default()); err != nil {
+		panic("driver/all: 天翼云盘驱动注册失败: " + err.Error())
 	}
 }

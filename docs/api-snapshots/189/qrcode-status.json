@@ -1,0 +1,60 @@
+{
+  "_provenance": {
+    "origin": "synthesized",
+    "note": "本快照为「合成录制」：响应结构来自 alist v3.66.0 189 驱动源码 + 公开的 open.e.189.cn API 面，非真实流量抓包。qrCodeStatus 值域：1=已生成未扫码，2=已扫码待确认，3=确认成功（附带 Cookie 集合），-1=二维码过期（需刷新）。真机抓包后（UAT-21）用真实响应替换 data 字段值。",
+    "upstream": "https://github.com/AlistGo/alist v3.66.0",
+    "recorded_at": "2026-11-17",
+    "task": "T-37"
+  },
+  "endpoint": "POST https://open.e.189.cn/api/logbox/oauth2/getQRCodeStatus.do",
+  "request": {
+    "content_type": "application/x-www-form-urlencoded",
+    "body": {
+      "appId": "<同生成接口>",
+      "token": "<qrCodeToken>"
+    }
+  },
+  "response_sequence": [
+    {
+      "stage": "已生成未扫码",
+      "qrCodeStatus": "1",
+      "body": { "result": "0", "data": { "qrCodeStatus": "1" } }
+    },
+    {
+      "stage": "已扫码待确认",
+      "qrCodeStatus": "2",
+      "body": { "result": "0", "data": { "qrCodeStatus": "2" } }
+    },
+    {
+      "stage": "确认成功",
+      "qrCodeStatus": "3",
+      "body": {
+        "result": "0",
+        "nickName": "<云端昵称>",
+        "data": {
+          "qrCodeStatus": "3",
+          "redirectUrl": "https://cloud.189.cn/main.action",
+          "sessionKey": "<REDACTED>",
+          "cookie": {
+            "COOKIE_LOGIN_USER": "<REDACTED 必需字段>",
+            "E_INVITE_TGID": "<REDACTED>"
+          }
+        }
+      }
+    },
+    {
+      "stage": "二维码过期",
+      "qrCodeStatus": "-1",
+      "body": { "result": "0", "data": { "qrCodeStatus": "-1" } }
+    }
+  ],
+  "poll_policy": {
+    "interval": "2s（QRPollInterval，过密触发风控）",
+    "max_duration": "120s（QRSessionTimeout；过期自动刷新一次）",
+    "accept_deadline": "90s（UAT-21 验收口径：用户扫码操作本身）"
+  },
+  "required_cookie_keys": ["COOKIE_LOGIN_USER"],
+  "consumer": "internal/driver/alist189dual/auth.go RunQRSession（Poll 步骤）",
+  "fixtures": "internal/driver/alist189dual/snapshot.go snapQR* 常量",
+  "replay_test": "internal/driver/alist189dual/auth_test.go（4 例：成功/刷新/超时/取消）"
+}
