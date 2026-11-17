@@ -1,0 +1,70 @@
+# alist-prune-manifest.yaml —— vendored 树的文件级裁剪清单（T-36）。
+#
+# 与 PROVENANCE.yaml 配套：sync-alist.ps1 按本清单执行裁剪。
+# 保留集 = 20 包最小闭包（非测试构建闭包实测；三条重依赖链被剪断）：
+#   ① conf 链：core/conf 只留 config/const/var 三文件（DefaultConfig 删除）；
+#   ② gorm 链：core/model 删 role/user/sshkey；core/op 文件级裁剪 + op_minimal；
+#   ③ 存储链：op 的 storage/setting 落库逻辑整体删除（本项目 store 承载）。
+#
+# drivers 保留集：189 / 189pc / base（base 是 189 系列的公共底座）。
+# 后续新增 alist 派生驱动时：把对应 drivers/<name>/ 加入 keep，重跑 sync-alist.ps1。
+
+schema: cloudsync.prune/v1
+source:
+  url: https://github.com/alist-org/alist
+  tag: v3.66.0
+
+# ---- 保留（目录级）----
+keep:
+  - drivers/189
+  - drivers/189pc
+  - drivers/base
+  - core/conf
+  - core/driver
+  - core/errs
+  - core/model
+  - core/net
+  - core/op
+  - core/setting
+  - core/stream
+  - pkg/errgroup
+  - pkg/generic_sync
+  - pkg/http_range
+  - pkg/singleflight
+  - pkg/utils
+  - pkg/utils/hash
+  - pkg/utils/random
+
+# ---- 删除（文件级，目录级 keep 的例外）----
+# 注：delete 清单是本轮 vendoring 的操作记录；上游若在后续版本改名/挪文件，
+# sync-alist.ps1 对不存在的文件按 no-op 处理，最终一致性以
+# 「keep 闭包 + go build ./third_party/alist/... 通过」为准。
+delete:
+  # conf 冻结：DefaultConfig 依赖 flags/filepath/random 引导链。
+  - core/conf/flag.go
+  - core/conf/bootstrap.go
+  # op 落库与全量业务逻辑（本项目 store 承载配置持久化）。
+  - core/op/archive.go
+  - core/op/driver_test.go
+  - core/op/fs.go
+  - core/op/hook.go
+  - core/op/path.go
+  - core/op/label.go
+  - core/op/label_file.go
+  - core/op/meta.go
+  - core/op/role.go
+  - core/op/setting.go
+  - core/op/storage.go
+  - core/op/sshkey.go
+  - core/op/user.go
+  # model 的 gorm 链。
+  - core/model/role.go
+  - core/model/user.go
+  - core/model/sshkey.go
+  # 测试文件（最小闭包只保证非测试构建；驱动单测由 mock 契约测试承担）。
+  - "**/*_test.go"
+
+# ---- 保留说明 ----
+# core/net 仅保留 serve.go 需要 http_range 的部分？不 —— core/net 整目录保留
+# 是因为 pkg/utils/file.go 的 CreateTempFile 与 stream 的部分路径引用了
+# core/net 的限速类型；实测闭包以此为准。

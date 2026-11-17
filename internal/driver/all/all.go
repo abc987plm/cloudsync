@@ -4,7 +4,8 @@
 // 新增驱动就要改 app 的 import 列表（改动文件数 = 2，破坏 FR-11 的"只改 1 个文件"）。
 // 有了本包，"新增驱动"= 新建驱动目录 + 在本文件加一行 `import _`。
 //
-// 当前已接入：webdav（M1 的唯一真实驱动，M1 DoD 端到端靠它）、mock（测试/演示）。
+// 当前已接入：webdav（M1 的唯一真实驱动，M1 DoD 端到端靠它）、mock（测试/演示）、
+// alist 派生驱动的元数据桩（T-36 §5.2：目录里能看到但点不动）。
 package all
 
 import (
@@ -12,4 +13,16 @@ import (
 	_ "github.com/cloudsync/drive/internal/driver/mock"
 	// webdav 是真实网络驱动的注册入口（M1 DoD 的唯一真实驱动）。
 	_ "github.com/cloudsync/drive/internal/driver/webdav"
+
+	"github.com/cloudsync/drive/internal/driver/alistadapter"
 )
+
+func init() {
+	// alist 派生驱动不使用 init() 自注册（其注册需要显式函数以便测试
+	// 使用独立注册表），由本包的 init() 作为装配点调用 —— 与本包的
+	// "唯一注册点"语义一致：import all 即获得全部内置驱动。
+	// 失败即 panic：坏声明上线比启动失败更难查（与 Register 的哲学一致）。
+	if err := alistadapter.DefaultRegistryStubs(); err != nil {
+		panic("driver/all: alist 元数据桩注册失败: " + err.Error())
+	}
+}

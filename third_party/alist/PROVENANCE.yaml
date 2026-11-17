@@ -1,0 +1,53 @@
+# PROVENANCE.yaml —— third_party/alist 的溯源与裁剪声明（T-36）。
+#
+# 本文件是 vendored 树的"出生证明"：上游版本、获取通道、裁剪清单引用、
+# 对上游的改动类别。scripts/sync-alist.ps1 依据本文件复现 vendoring。
+# scripts/check-license-compat.ps1 校验本文件存在且 pinned 版本一致。
+#
+# 法律要点：本树源自 AGPL-3.0-or-later 项目 alist，全部修改均在本文件
+# 声明范围内；对应源码提供义务由 sourceOffer 地址履行（见
+# docs/driver-provenance.yaml）。
+
+schema: cloudsync.provenance/v1
+name: alist
+upstream:
+  url: https://github.com/alist-org/alist
+  tag: v3.66.0
+  license: AGPL-3.0-or-later
+  # 拉取通道：GitHub 直连在本网络环境被代理拦截（CONNECT tunnel 502），
+  # 因此经 goproxy.cn 拉取官方 module zip（内容由 proxy 校验和保证）。
+  fetch: goproxy.cn
+  goModPath: github.com/alist-org/alist/v3
+vendored:
+  modulePath: github.com/cloudsync/drive/third_party/alist
+  goDirective: "1.25.0"
+  pinnedVersion: v3.66.0
+  # prune-manifest 是文件级裁剪与保留清单。
+  pruneManifest: alist-prune-manifest.yaml
+
+# 对上游的改动类别（白名单 §3.7.5；除第⑤类为 T-36 裁决新增外全部预声明）：
+modifications:
+  - kind: module_path_rewrite
+    desc: 全部 import 前缀 github.com/alist-org/alist/v3 → github.com/cloudsync/drive/third_party/alist
+  - kind: prune
+    desc: 按 pruneManifest 删除未使用的包/文件（只保留 20 包最小闭包）
+  - kind: conf_freeze
+    desc: internal(conf)/core/conf/config.go 删除 DefaultConfig（上游从 flags/config.json
+      引导的逻辑不适用本项目；Conf 由 alistadapter/conf.go Freeze 注入）
+    files: [core/conf/config.go]
+  - kind: internal_dir_rename
+    desc: 目录 internal/ 改名 core/ —— Go 的 internal 可见性规则禁止模块外导入，
+      适配层（third_party 外的唯一消费方）必须能 import 这些包。
+      纯目录重命名 + import 前缀重写，无逻辑改动。
+  - kind: minimal_op
+    desc: core/op 新增 op_minimal.go —— 上游 GetSettingItemByKey /
+      MustSaveDriverStorage 位于 gorm 依赖文件中，最小闭包不含 gorm；
+      本文件以内存 map 提供等价签名（见文件头注）。白名单第⑤类裁决偏差。
+    files: [core/op/op_minimal.go]
+  - kind: gorm_model_prune
+    desc: core/model 删除 role.go / user.go / sshkey.go（gorm 链，闭包不需要）
+    files: [core/model/role.go, core/model/user.go, core/model/sshkey.go]
+
+# 语义适配的落点：所有"alist 行为适配本项目契约"的代码都在适配层，
+# 不写入本树（铁律 §3.8.1）。
+adapter: internal/driver/alistadapter
