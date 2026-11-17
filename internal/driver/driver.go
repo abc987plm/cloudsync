@@ -164,6 +164,16 @@ type AuthSession struct {
 	Nickname string `json:"nickname,omitempty"`
 }
 
+// AuthPoller 是会话式授权的单步推进面（HTTP 轮询模型用）。
+//
+// AuthFlow 负责"启动会话"（生成二维码并返回 pending 会话），本接口负责
+// "推进一次"：service 层持有该句柄即可用 GET 轮询模型驱动扫码状态机，
+// 不必在服务端阻塞等待（RunQRSession 那种一次性编排适合 CLI/批处理）。
+// 驱动不支持会话式授权时不用实现；service 会返回 DRIVER_UNSUPPORTED。
+type AuthPoller interface {
+	PollAuth(ctx context.Context, sessionID string) (AuthSession, error)
+}
+
 // UploadSession 是一次上传的上下文（由传输引擎构造，驱动**不得**改 plan）。
 type UploadSession struct {
 	// Path 是目标文件路径（含文件名）。

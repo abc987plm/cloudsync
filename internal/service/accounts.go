@@ -15,6 +15,9 @@ type AccountRequest struct {
 	Alias       string            `json:"alias"`
 	Settings    map[string]string `json:"settings"`
 	Credentials map[string]string `json:"credentials"`
+	// AuthSessionID 非空表示从授权会话取凭证（openapi POST /accounts 已定义
+	// authSessionId；扫码授权完成后前端只传会话 ID，凭证不出浏览器更不出 API）。
+	AuthSessionID string `json:"authSessionId,omitempty"`
 }
 
 // AccountDTO 是账号的对外形态（含能力与配额，绝不含凭证）。
@@ -26,6 +29,20 @@ type AccountDTO struct {
 // CreateAccount 创建账号：驱动先做一次真实 Init（连通性/凭证校验），
 // 通过才落库——宁可创建失败，也不要落一个"看起来加上了其实连不上"的死账号。
 func (s *Service) CreateAccount(ctx context.Context, req AccountRequest) (*AccountDTO, error) {
+	// 授权会话收口（authSessionId）：会话内凭证优先于请求体，别名请求优先。
+	// 会话未授权、已过期或驱动不匹配时 fail fast，绝不落"看起来能用"的死账号。
+	if req.AuthSessionID != "" {
+		st, err := s.authSessionForAccount(req.AuthSessionID, req.DriveID)
+		if err != nil {
+			return nil, err
+		}
+		req.DriveID = st.driveID
+		if req.Alias == "" {
+			req.Alias = st.alias
+		}
+		req.Credentials = mergeMap(st.credentials, req.Credentials)
+		req.Settings = mergeMap(st.settings, req.Settings)
+	}
 	if _, ok := s.reg.Get(req.DriveID); !ok {
 		return nil, model.E(model.CodeDriverUnsupported, "未知驱动：%s（可用驱动见 /drivers）", req.DriveID)
 	}
@@ -84,7 +101,21 @@ func (s *Service) CreateAccount(ctx context.Context, req AccountRequest) (*Accou
 	s.mu.Lock()
 	s.drivers[id] = d
 	s.mu.Unlock()
+	// 授权会话只在账号成功落盘后销毁（失败保留，用户可改别名重试）。
+	s.consumeAuthSession(req.AuthSessionID)
 	return &AccountDTO{Account: *acc, Capability: caps}, nil
+}
+
+// mergeMap 合并两张配置表：base 先写入，override 同键覆盖（返回新 map）。
+func mergeMap(base, override map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(override))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range override {
+		out[k] = v
+	}
+	return out
 }
 
 // ListAccounts 列出全部账号（含能力快照）。

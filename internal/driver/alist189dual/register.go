@@ -33,6 +33,11 @@ import (
 type DualDriver struct {
 	opts Options
 
+	// authMu 保护 authFlows：AuthFlow 启动时登记 transport，PollAuth 单步
+	// 推进时取回。与协议面 mu 分离，避免授权轮询阻塞文件操作。
+	authMu    sync.Mutex
+	authFlows map[string]QRTransport
+
 	mu          sync.RWMutex
 	accountID   string
 	cfg         model.AccountConfig
@@ -225,13 +230,75 @@ func (d *DualDriver) Spaces(ctx context.Context) ([]model.SpaceInfo, error) {
 
 // ---- 账号 ----
 
+// qrTransport 返回注入的扫码传输面；未注入时回退快照回放（真机 transport 遗留项）。
+func (d *DualDriver) qrTransport() QRTransport {
+	if tr := d.opts.QRTransport; tr != nil {
+		return tr
+	}
+	return NewSnapshotQRTransport()
+}
+
+// PollAuth 实现 driver.AuthPoller：单次推进扫码状态机（HTTP 轮询模型）。
+//
+// 与 RunQRSession 的区别：这里每次调用只做一次 Poll，不阻塞、不自动刷新；
+// 二维码过期由上层重建会话（避免 HTTP 请求里塞入 2s ticker）。
+func (d *DualDriver) PollAuth(ctx context.Context, sessionID string) (driver.AuthSession, error) {
+	d.authMu.Lock()
+	tr := d.authFlows[sessionID]
+	d.authMu.Unlock()
+	if tr == nil {
+		return driver.AuthSession{}, model.E(model.CodeCloudNotFound, "扫码会话不存在或已结束: %s", sessionID)
+	}
+	res, err := tr.Poll(ctx, sessionID)
+	if err != nil {
+		return driver.AuthSession{}, WrapBizError("qr_poll", ExtractBizCode([]byte(err.Error())), 0, err)
+	}
+	out := driver.AuthSession{SessionID: sessionID, Status: model.AuthPending}
+	switch res.Status {
+	case QRWaiting:
+		out.Status = model.AuthPending
+	case QRScanned:
+		out.Status = model.AuthScanned
+	case QRConfirmed:
+		if verr := validateQRCookies(res.Cookies); verr != nil {
+			return driver.AuthSession{}, verr
+		}
+		out.Status = model.AuthAuthorized
+		out.Nickname = res.Nickname
+		out.Credentials = map[string]string{"cookie": SerializeCookieString(res.Cookies)}
+		// 凭证已交出，立即销毁会话句柄（Poll 不可重复消费同一确认态）。
+		d.authMu.Lock()
+		delete(d.authFlows, sessionID)
+		d.authMu.Unlock()
+	case QRExpired:
+		out.Status = model.AuthExpired
+		d.authMu.Lock()
+		delete(d.authFlows, sessionID)
+		d.authMu.Unlock()
+	default:
+		out.Status = model.AuthFailed
+	}
+	return out, nil
+}
+
+// 编译期断言：DualDriver 实现会话式授权的单步推进面。
+var _ driver.AuthPoller = (*DualDriver)(nil)
+
 // AuthFlow 实现 driver.Driver（扫码会话编排；凭证经上层 DPAPI 落库）。
 func (d *DualDriver) AuthFlow(ctx context.Context, req driver.AuthRequest) (driver.AuthSession, error) {
-	tr := NewSnapshotQRTransport()
+	// 真机 transport 通过 Options.QRTransport 注入（遗留 UAT：真实扫码）；
+	// 未注入时回退快照回放（waiting→scanned→confirmed，仅链路验证用）。
+	tr := d.qrTransport()
 	sess, err := tr.CreateSession(ctx)
 	if err != nil {
 		return driver.AuthSession{}, err
 	}
+	d.authMu.Lock()
+	if d.authFlows == nil {
+		d.authFlows = make(map[string]QRTransport, 4)
+	}
+	d.authFlows[sess.Token] = tr
+	d.authMu.Unlock()
 	return driver.AuthSession{
 		SessionID:  sess.Token,
 		QRImagePNG: sess.ImagePNG,

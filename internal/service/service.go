@@ -50,10 +50,15 @@ type Service struct {
 	reg    *driver.Registry
 	engine *transport.Engine
 
-	mu        sync.Mutex
-	drivers   map[string]driver.Driver // accountID → 已 Init 的实例
-	fan       *Broadcaster             // 事件扇出器（惰性创建，见 broadcaster.go）
-	probeLoop *authprobe.Loop          // 探测循环（惰性构造，见 probe.go）
+	mu      sync.Mutex
+	drivers map[string]driver.Driver // accountID → 已 Init 的实例
+
+	// authMu/authSessions 是授权会话表的独立锁与容器（T-41 授权链路）：
+	// 与 drivers 锁分离，避免 2s 一次的状态轮询阻塞文件操作。
+	authMu       sync.Mutex
+	authSessions map[string]*authSessionState
+	fan          *Broadcaster    // 事件扇出器（惰性创建，见 broadcaster.go）
+	probeLoop    *authprobe.Loop // 探测循环（惰性构造，见 probe.go）
 
 	spoolAbs string // 暂存目录绝对路径（惰性缓存）
 }

@@ -73,6 +73,10 @@ type Options struct {
 	EmitEvent EventSink
 	// Notify 聚合通知回调；nil = 不通知。
 	Notify NoticeSink
+	// QRTransport 是扫码 HTTP 面的注入点（真机扫码 transport 从此处注入；
+	// nil = 快照回放，仅用于链路验证与契约测试）。同一 driver 实例内的
+	// 多次 AuthFlow 共用同一个 transport，会话按 token 隔离。
+	QRTransport QRTransport
 }
 
 func (o *Options) normalize() {
