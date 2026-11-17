@@ -62,20 +62,21 @@ type DB struct {
 	wr    *writer
 	log   *slog.Logger
 
-	nodes     *nodeStore
-	accounts  *accountStore
-	syncRoot  *syncRootStore
-	settings  *settingStore
-	audit     *auditLogStore
-	usn       *usnStore
-	selfWrite *selfWriteStore
-	syncState *syncStateStore
-	conflicts *conflictStore
-	transfers *transferStore
-	chunks    *chunkStore
-	spaces    *accountSpaceStore
-	probes    *authProbeStore
-	sources   *driverSourceStore
+	nodes          *nodeStore
+	accounts       *accountStore
+	syncRoot       *syncRootStore
+	settings       *settingStore
+	audit          *auditLogStore
+	usn            *usnStore
+	selfWrite      *selfWriteStore
+	syncState      *syncStateStore
+	conflicts      *conflictStore
+	transfers      *transferStore
+	chunks         *chunkStore
+	spaces         *accountSpaceStore
+	probes         *authProbeStore
+	protocolEvents *protocolEventStore
+	sources        *driverSourceStore
 }
 
 // Open 打开（必要时创建）索引库，执行自检与迁移，并启动写者 goroutine。
@@ -135,6 +136,7 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.chunks = &chunkStore{db: db}
 	db.spaces = &accountSpaceStore{db: db}
 	db.probes = &authProbeStore{db: db}
+	db.protocolEvents = &protocolEventStore{db: db}
 	db.sources = &driverSourceStore{db: db}
 	return db, nil
 }
@@ -247,6 +249,9 @@ func (d *DB) Spaces() store.AccountSpaceStore { return d.spaces }
 
 // AuthProbes 实现 store.Store。
 func (d *DB) AuthProbes() store.AuthProbeStore { return d.probes }
+
+// ProtocolEvents 实现 store.Store。
+func (d *DB) ProtocolEvents() store.ProtocolEventStore { return d.protocolEvents }
 
 // DriverSources 实现 store.Store。
 func (d *DB) DriverSources() store.DriverSourceStore { return d.sources }

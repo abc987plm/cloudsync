@@ -123,6 +123,8 @@ type AccountStore interface {
 	List(ctx context.Context) ([]model.Account, error)
 	// UpdateStatus 只更新状态与说明（由 AccountService.applyAccountStatus 统一调用）。
 	UpdateStatus(ctx context.Context, id string, status model.AccountStatus, detail string) error
+	// UpdateProtocol 更新当前生效协议与用户锁定位（T-37 双协议降级，selector 迁移后调用）。
+	UpdateProtocol(ctx context.Context, id string, protocol model.ProtocolID, locked bool) error
 	// UpdateCaps 写入探测后的能力快照与探测时刻。
 	UpdateCaps(ctx context.Context, id string, caps *model.Capability, probedAt int64) error
 	// UpdateProbeState 更新探测记账列（T-39：probe_* / captcha_* / cred_kind 等）。
@@ -358,6 +360,19 @@ type AuthProbeStore interface {
 	Count(ctx context.Context) (int64, error)
 }
 
+// ProtocolEventStore 是 protocol_events 表的追加/查询接口（T-37，FR-1B 切换审计）。
+//
+// 追加型审计表：只有 Append 与查询，没有 Update/Delete（审计语义）；
+// 行随账号删除级联清理。行只含协议标识与原因码，绝不含凭证（FR-17）。
+type ProtocolEventStore interface {
+	// Append 追加一行迁移审计（ID 回填自增主键）。
+	Append(ctx context.Context, ev *model.ProtocolEvent) error
+	// ListRecent 返回某账号在 [sinceMs, +∞) 的审计行，按 at DESC；limit<=0 用 100，上限 1000。
+	ListRecent(ctx context.Context, accountID string, sinceMs, limit int64) ([]model.ProtocolEvent, error)
+	// Count 返回总行数（自检用）。
+	Count(ctx context.Context) (int64, error)
+}
+
 // DriverSourceStore 是 driver_sources 表的读写接口（驱动来源与许可证，CI/UI 双读）。
 //
 // 不加外键：TierOptional 驱动在安装前可能不在 drives 表中。
@@ -391,6 +406,7 @@ type Store interface {
 	Chunks() TransferChunkStore
 	Spaces() AccountSpaceStore
 	AuthProbes() AuthProbeStore
+	ProtocolEvents() ProtocolEventStore
 	DriverSources() DriverSourceStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。
 	SchemaVersion(ctx context.Context) (int, error)

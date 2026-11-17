@@ -281,6 +281,13 @@ type Account struct {
 	CaptchaChallenges1h  int    `json:"captchaChallenges1h,omitempty"`
 	CaptchaWindowStartAt int64  `json:"-"`
 	MembershipTier       string `json:"membershipTier,omitempty"`
+
+	// ---- [T-37] 双协议面 ----
+	// Protocol 是当前生效协议（189pc|189；单协议驱动为空串）。
+	// 降级只改本列，账号 ID 与同步盘绑定不变（FR-1B 验收核心）。
+	Protocol ProtocolID `json:"protocol,omitempty"`
+	// ProtocolLocked 为 true 表示用户手动锁定协议，选择器不再自动切换。
+	ProtocolLocked bool `json:"protocolLocked,omitempty"`
 }
 
 // ProbeInterval 是账号级的实际探测周期（ProbeIntervalSec 覆盖默认值）。

@@ -25,7 +25,9 @@ import (
 //
 //	加 space_id 冗余列、account_spaces/auth_probes/driver_sources 三新表、
 //	空间索引 + root 回填；全部 ADD/CREATE/UPDATE，无表重建）。
-const supportedUserVersion = 5
+//
+// v6：protocol_events 切换审计表（T-37：双协议降级/恢复的时间线证据，FR-1B）。
+const supportedUserVersion = 6
 
 // migrationFS 内嵌全部迁移脚本（规则 1：脚本内嵌，文件名单调递增）。
 //

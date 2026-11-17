@@ -17,7 +17,8 @@ const accountColumns = `id, drive_id, alias, alias_lower, nickname, avatar_url, 
 	proxy_url, quota_total, quota_used, quota_fetched_at, concurrency, readonly, sort_order,
 	created_at, updated_at,
 	cred_kind, probe_interval_sec, probe_fail_streak, net_fail_streak,
-	last_probe_at, last_probe_ok_at, captcha_challenges_1h, captcha_window_start_at, membership_tier`
+	last_probe_at, last_probe_ok_at, captcha_challenges_1h, captcha_window_start_at, membership_tier,
+	protocol, protocol_locked`
 
 // accountProbeColumns 是探测记账列（UpdateProbeState 动态拼 SET 用，不含 updated_at）。
 const (
@@ -30,10 +31,12 @@ const (
 	accountColCaptchaCount   = "captcha_challenges_1h"
 	accountColCaptchaWindow  = "captcha_window_start_at"
 	accountColMembershipTier = "membership_tier"
+	accountColProtocol       = "protocol"
+	accountColProtocolLocked = "protocol_locked"
 )
 
 // accountInsertSQL 用占位符生成器拼装，避免手写 "?" 时数错（列数与占位符数必须严格相等）。
-var accountInsertSQL = `INSERT INTO accounts (` + accountColumns + `) VALUES (` + placeholders(32) + `)`
+var accountInsertSQL = `INSERT INTO accounts (` + accountColumns + `) VALUES (` + placeholders(34) + `)`
 
 // accountStore 实现 store.AccountStore。
 type accountStore struct{ db *DB }
@@ -113,7 +116,8 @@ func (s *accountStore) Create(ctx context.Context, a *model.Account) error {
 			a.QuotaFetchedAt, a.Concurrency, boolToInt(a.Readonly), a.SortOrder, a.CreatedAt, a.UpdatedAt,
 			string(a.CredKind), a.ProbeIntervalSec, a.ProbeFailStreak, a.NetFailStreak,
 			a.LastProbeAt, a.LastProbeOKAt, a.CaptchaChallenges1h, a.CaptchaWindowStartAt,
-			a.MembershipTier)
+			a.MembershipTier,
+			string(a.Protocol), boolInt(a.ProtocolLocked))
 		if err != nil {
 			return model.Wrap(model.CodeStoreIO, err, "创建账号失败: %s", a.Alias)
 		}
@@ -231,14 +235,16 @@ func (s *accountStore) Delete(ctx context.Context, id string) error {
 // scanAccount 按 accountColumns 的顺序读出一行。
 func scanAccount(sc rowScanner) (*model.Account, error) {
 	var (
-		a         model.Account
-		capsRaw   sql.NullString
-		certFP    sql.NullString
-		status    string
-		proxyMode string
-		readonly  int
-		credKind  string
-		member    sql.NullString
+		a              model.Account
+		capsRaw        sql.NullString
+		certFP         sql.NullString
+		status         string
+		proxyMode      string
+		readonly       int
+		credKind       string
+		member         sql.NullString
+		protocol       string
+		protocolLocked int
 	)
 	err := sc.Scan(
 		&a.ID, &a.DriveID, &a.Alias, &a.AliasLower, &a.Nickname, &a.AvatarURL, &status, &a.StatusDetail,
@@ -247,6 +253,7 @@ func scanAccount(sc rowScanner) (*model.Account, error) {
 		&a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
 		&credKind, &a.ProbeIntervalSec, &a.ProbeFailStreak, &a.NetFailStreak,
 		&a.LastProbeAt, &a.LastProbeOKAt, &a.CaptchaChallenges1h, &a.CaptchaWindowStartAt, &member,
+		&protocol, &protocolLocked,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -260,6 +267,8 @@ func scanAccount(sc rowScanner) (*model.Account, error) {
 	a.Readonly = readonly != 0
 	a.CredKind = model.CredentialKind(credKind)
 	a.MembershipTier = member.String
+	a.Protocol = model.ProtocolID(protocol)
+	a.ProtocolLocked = protocolLocked != 0
 	if capsRaw.Valid && capsRaw.String != "" {
 		var caps model.Capability
 		if jsonErr := json.Unmarshal([]byte(capsRaw.String), &caps); jsonErr == nil {
@@ -354,3 +363,16 @@ func nullableStr(s string) any {
 
 // 编译期断言。
 var _ store.AccountStore = (*accountStore)(nil)
+
+// UpdateProtocol 实现 store.AccountStore（T-37 双协议降级：只改 protocol 与锁定位）。
+func (s *accountStore) UpdateProtocol(ctx context.Context, id string, protocol model.ProtocolID, locked bool) error {
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE accounts SET `+accountColProtocol+` = ?, `+accountColProtocolLocked+` = ?, updated_at = ? WHERE id = ?`,
+			string(protocol), boolInt(locked), time.Now().UnixMilli(), id)
+		if err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "更新账号协议失败: %s", id)
+		}
+		return nil
+	})
+}
