@@ -59,6 +59,65 @@ func TestAccountsRenderNoReferenceError(t *testing.T) {
 	}
 }
 
+// TestAuthAreaRenderByAuthKinds 用 Node 真执行 renderAuthArea()，
+// 断言四种授权方式渲染出正确控件且无 ReferenceError（零构建 UI 的运行时回归）。
+func TestAuthAreaRenderByAuthKinds(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	raw, err := os.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(raw)
+	start := strings.Index(html, "function renderAuthArea()")
+	end := strings.Index(html[start:], "\nasync function startQRAuth")
+	if start < 0 || end < 0 {
+		t.Fatal("renderAuthArea 函数边界未找到")
+	}
+	fn := html[start : start+end]
+
+	harness := `	const nodes = {
+		"#acc-drive": { value: "189" },
+		"#acc-auth-area": { innerHTML: "" }
+	};
+	const state = { authDrivers: {
+		"189": { authKinds: ["QRCode", "CookieString"] },
+		"cookie": { authKinds: ["CookieString"] },
+		"webdav": { authKinds: ["BasicAuth"] },
+		"bearer": { authKinds: ["BearerToken"] }
+	} };
+	const $ = s => nodes[s];
+	const esc = s => String(s);
+	` + fn + `
+	function check(id, expected) {
+		nodes["#acc-drive"].value = id;
+		renderAuthArea();
+		const out = nodes["#acc-auth-area"].innerHTML;
+		for (const e of expected) {
+			if (!out.includes(e)) throw new Error(id + " 渲染缺 " + e + "： " + out);
+		}
+	}
+	check("189", ["acc-qr-img", "发起扫码授权"]);
+	check("cookie", ["acc-cookie", "粘贴 Cookie"]);
+	check("webdav", ["acc-user", "acc-pass"]);
+	check("bearer", ["acc-token", "服务地址"]);
+	console.log("OK");
+	`
+	dir := t.TempDir()
+	js := filepath.Join(dir, "auth_area.js")
+	if err := os.WriteFile(js, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command("node", js).CombinedOutput()
+	if err != nil {
+		t.Fatalf("renderAuthArea 运行时错误: %v\n输出: %s", err, out)
+	}
+	if !strings.Contains(string(out), "OK") {
+		t.Fatalf("renderAuthArea 未正常完成: %s", out)
+	}
+}
+
 // TestNoBareAccInAccountsRenderer 静态兜底：账号渲染函数里不允许出现
 // 未声明的 acc. 引用（正确变量名是循环变量 a）。
 func TestNoBareAccInAccountsRenderer(t *testing.T) {

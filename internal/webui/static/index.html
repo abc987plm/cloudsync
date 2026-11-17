@@ -94,16 +94,13 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 <dialog id="dlg-account">
   <form id="form-account" style="display:flex;flex-direction:column">
     <h2 style="margin-bottom:12px">添加云盘账号</h2>
-    <label>驱动</label><select id="acc-drive" required></select>
+    <label>驱动</label><select id="acc-drive" required onchange="renderAuthArea()"></select>
     <label>别名（用于路径，字母数字与 - _）</label><input id="acc-alias" placeholder="my-nas" required>
-    <label>服务地址</label><input id="acc-url" placeholder="http://192.168.1.10:5005/dav" required>
-    <label>根目录（可空）</label><input id="acc-root" placeholder="/">
-    <label>用户名</label><input id="acc-user" autocomplete="off">
-    <label>密码</label><input id="acc-pass" type="password" autocomplete="new-password">
+    <div id="acc-auth-area"></div>
     <div class="err-tip" id="acc-err"></div>
     <div class="row" style="margin-top:14px;justify-content:flex-end">
       <button type="button" class="ghost" onclick="closeDlg('dlg-account')">取消</button>
-      <button type="submit">测试并添加</button>
+      <button type="submit" id="acc-submit">测试并添加</button>
     </div>
   </form>
 </dialog>
@@ -120,7 +117,9 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 "use strict";
 const API = "/api/v1";
 const $ = s => document.querySelector(s);
-let curPath = "", state = { accounts: [], transfers: [], roots: [], syncStates: { rows: [], cursor: "", filter: "" } };
+let curPath = "", state = { accounts: [], transfers: [], roots: [],
+  syncStates: { rows: [], cursor: "", filter: "" },
+  authDrivers: {}, authSessionId: "", authTimer: null };
 
 async function api(method, path, body, raw) {
   const opt = { method, headers: { "X-CSD-Request": "1" } };
@@ -188,19 +187,130 @@ async function openAccountDlg() {
   const page = await api("GET", "/drivers?limit=200");
   const sel = $("#acc-drive");
   const usable = (page.drivers || []).filter(d => d.available);
+  state.authDrivers = {};
+  usable.forEach(d => { state.authDrivers[d.id] = d; });
   sel.innerHTML = usable.map(d => `<option value="${esc(d.id)}" ${d.id==="webdav"?"selected":""}>${esc(d.name)}（${esc(d.id)}）</option>`).join("");
   $("#acc-err").textContent = "";
+  renderAuthArea();
   $("#dlg-account").showModal();
 }
-function closeDlg(id) { document.getElementById(id).close(); }
+function closeDlg(id) {
+  if (id === "dlg-account" && state.authTimer) { clearInterval(state.authTimer); state.authTimer = null; }
+  document.getElementById(id).close();
+}
+
+/* ---------- 授权登录（两步：选驱动 → 按 authKinds 授权/凭据） ---------- */
+const AUTH_STATE_LABELS = {
+  pending: "等待扫码", scanned: "已扫码，等待手机确认", authorized: "授权成功",
+  denied: "已拒绝授权", expired: "二维码已过期，请重新发起", failed: "授权失败，请重新发起"
+};
+
+// renderAuthArea 按所选驱动的 authKinds 动态渲染控件（零构建 vanilla）。
+function renderAuthArea() {
+  const d = state.authDrivers[$("#acc-drive").value] || { authKinds: ["BasicAuth"] };
+  const kinds = d.authKinds || [];
+  const box = $("#acc-auth-area");
+  if (kinds.indexOf("QRCode") >= 0) {
+    box.innerHTML = `
+      <div class="muted" style="margin:8px 0">该驱动支持扫码授权：点击按钮后每 2 秒自动查询进度。</div>
+      <button type="button" class="ghost" onclick="startQRAuth()">发起扫码授权</button>
+      <div id="acc-qr-box" class="muted" style="margin-top:10px">
+        <img id="acc-qr-img" alt="授权二维码" style="width:160px;height:160px;display:none">
+        <div id="acc-qr-content" style="word-break:break-all"></div>
+        <div id="acc-qr-status" style="margin-top:4px">尚未发起授权</div>
+      </div>`;
+    return;
+  }
+  if (kinds.indexOf("CookieString") >= 0) {
+    box.innerHTML = `<label>粘贴 Cookie 串（含 COOKIE_LOGIN_USER）</label>
+      <textarea id="acc-cookie" rows="4" placeholder="COOKIE_LOGIN_USER=xxx; 其他键=值"></textarea>`;
+    return;
+  }
+  if (kinds.indexOf("BearerToken") >= 0) {
+    box.innerHTML = `<label>服务地址</label><input id="acc-url" placeholder="https://...">
+      <label>访问令牌</label><input id="acc-token" autocomplete="off">
+      <label>根目录（可空）</label><input id="acc-root" placeholder="/">`;
+    return;
+  }
+  box.innerHTML = `<label>服务地址</label><input id="acc-url" placeholder="http://192.168.1.10:5005/dav">
+    <label>根目录（可空）</label><input id="acc-root" placeholder="/">
+    <label>用户名</label><input id="acc-user" autocomplete="off">
+    <label>密码</label><input id="acc-pass" type="password" autocomplete="new-password">`;
+}
+
+async function startQRAuth() {
+  const driveId = $("#acc-drive").value;
+  const alias = $("#acc-alias").value.trim();
+  $("#acc-err").textContent = "";
+  try {
+    const sess = await api("POST", "/auth/sessions", { driveId, alias, extra: {} });
+    state.authSessionId = sess.sessionId;
+    const img = $("#acc-qr-img");
+    if (img) {
+      img.style.display = sess.qrPngBase64 ? "block" : "none";
+      if (sess.qrPngBase64) img.src = "data:image/png;base64," + sess.qrPngBase64;
+    }
+    const content = $("#acc-qr-content");
+    if (content) content.textContent = sess.qrContent || "";
+    const status = $("#acc-qr-status");
+    if (status) status.textContent = AUTH_STATE_LABELS[sess.status] || "等待扫码";
+    if (state.authTimer) clearInterval(state.authTimer);
+    state.authTimer = setInterval(pollQRAuth, 2000);
+  } catch (e) { $("#acc-err").textContent = "启动授权失败：" + e.message; }
+}
+
+async function pollQRAuth() {
+  if (!state.authSessionId) return;
+  try {
+    const s = await api("GET", "/auth/sessions/" + encodeURIComponent(state.authSessionId));
+    const status = $("#acc-qr-status");
+    if (status) status.textContent = AUTH_STATE_LABELS[s.status] || s.status;
+    if (s.status === "authorized") {
+      if (state.authTimer) { clearInterval(state.authTimer); state.authTimer = null; }
+      await finishQRAuth();
+    } else if (s.status === "denied" || s.status === "expired" || s.status === "failed") {
+      if (state.authTimer) { clearInterval(state.authTimer); state.authTimer = null; }
+    }
+  } catch (e) {
+    if (state.authTimer) { clearInterval(state.authTimer); state.authTimer = null; }
+    $("#acc-err").textContent = "轮询授权状态失败：" + e.message;
+  }
+}
+
+async function finishQRAuth() {
+  const status = $("#acc-qr-status");
+  if (status) status.textContent = "授权成功，正在创建账号…";
+  try {
+    await api("POST", "/accounts", {
+      driveId: $("#acc-drive").value,
+      alias: $("#acc-alias").value.trim(),
+      authSessionId: state.authSessionId
+    });
+    state.authSessionId = "";
+    closeDlg("dlg-account");
+    await loadAccounts();
+  } catch (e) {
+    $("#acc-err").textContent = "创建账号失败：" + e.message;
+  }
+}
 $("#form-account").addEventListener("submit", async ev => {
   ev.preventDefault();
   $("#acc-err").textContent = "";
-  const req = {
-    driveId: $("#acc-drive").value, alias: $("#acc-alias").value.trim(),
-    settings: { url: $("#acc-url").value.trim(), root: $("#acc-root").value.trim(), authMode: "basic" },
-    credentials: { user: $("#acc-user").value, pass: $("#acc-pass").value },
-  };
+  const driveId = $("#acc-drive").value;
+  const alias = $("#acc-alias").value.trim();
+  const d = state.authDrivers[driveId] || { authKinds: ["BasicAuth"] };
+  const kinds = d.authKinds || [];
+  if (kinds.indexOf("QRCode") >= 0) { await startQRAuth(); return; }
+  const req = { driveId, alias, settings: {}, credentials: {} };
+  if (kinds.indexOf("CookieString") >= 0) {
+    req.credentials.cookie = ($("#acc-cookie") && $("#acc-cookie").value || "").trim();
+  } else if (kinds.indexOf("BearerToken") >= 0) {
+    req.settings = { url: $("#acc-url").value.trim(), root: ($("#acc-root") && $("#acc-root").value || "").trim(), authMode: "bearer" };
+    req.credentials.token = $("#acc-token").value.trim();
+  } else {
+    req.settings = { url: $("#acc-url").value.trim(), root: ($("#acc-root") && $("#acc-root").value || "").trim(), authMode: "basic" };
+    req.credentials = { user: $("#acc-user").value, pass: $("#acc-pass").value };
+  }
   try {
     await api("POST", "/accounts", req);
     closeDlg("dlg-account");

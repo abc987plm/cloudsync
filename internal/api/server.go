@@ -107,6 +107,9 @@ func (s *Server) routes() {
 	if s.svc == nil {
 		return // 服务层未装配（系统自检模式）
 	}
+	// T-41 授权登录全链路（openapi 既有契约；收口复用 POST /accounts.authSessionId）。
+	mux.HandleFunc("POST "+prefix+"/auth/sessions", s.handleCreateAuthSession)
+	mux.HandleFunc("GET "+prefix+"/auth/sessions/{sessionId}", s.handleGetAuthSession)
 	// 驱动与账号
 	mux.HandleFunc("GET "+prefix+"/drivers", s.handleListDrivers)
 	// T-40：能力矩阵与合规来源（目录/矩阵/关于页三处源码入口的数据面）。

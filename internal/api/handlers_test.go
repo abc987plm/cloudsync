@@ -49,6 +49,8 @@ type harnessOptions struct {
 	// fullCatalog 为 true 时在测试注册表上追加驱动目录候选池（T-40：
 	// 76 元数据桩 + mock = 77 行目录；隔离注册表，不污染全局）。
 	fullCatalog bool
+	// authFlow 为 true 时注册带扫码会话的 fake 驱动（授权端点测试用）。
+	authFlow bool
 }
 
 // newHarness 构造环境并预置一个别名 acc1 的 mock 账号（经真实 CreateAccount 流程）。
@@ -74,6 +76,10 @@ func newHarness(t *testing.T, opt harnessOptions) *apiHarness {
 		desc.Factory = func() driver.Driver {
 			return mock.New(mock.Options{Faults: []mock.Fault{{Method: "Download", Sleep: 3 * time.Second}}})
 		}
+	}
+	if opt.authFlow {
+		// 授权会话测试替换 mock 工厂为带扫码会话的 fake（api 包内定义）。
+		desc = authFlowDescriptor()
 	}
 	if err := reg.RegisterDescriptor(desc); err != nil {
 		t.Fatalf("注册 mock 驱动失败: %v", err)

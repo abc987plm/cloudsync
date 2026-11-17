@@ -44,6 +44,24 @@
   3. 24h 后（或手动点「重试增强模式」）恢复通知出现。
 - **前置条件**：无特殊前置（hosts 注入即可）；与 UAT-21 同账号。
 
+## UAT-21 授权登录全链路（真机 transport 注入遗留项）
+
+- **自动化证据**（已过）：
+  - `internal/service/authsession_test.go`：Start → Poll（快照回放 waiting→scanned→confirmed）
+    → Finish（凭证经 DPAPI 落库 + 会话销毁）全回路；过期/未知/未授权收口三类错误；
+    20 并发 Poll 只消费一次确认态；TTL 清理。
+  - `internal/api/handlers_auth_test.go`：`POST /auth/sessions` / `GET /auth/sessions/{id}`
+    的 Envelope/traceId、敏感字段零回显、未授权收口 401、未知会话 404、CSRF 拒绝。
+  - `internal/webui/ui_runtime_test.go`：Node 真执行 `renderAuthArea()`，四种授权方式控件断言。
+- **遗留人工判据（真机 transport 注入）**：
+  1. 实现注入真实 HTTP transport：构造 `alist189dual.Options{QRTransport: 实现 QRTransport 的真实实现}`
+     并替换 `DefaultOptions()` 中的装配点（当前 `AuthFlow` 未注入时回退
+     `NewSnapshotQRTransport()`，仅回放脱敏占位 Cookie，不能用于真实登录）；
+  2. 真机扫码生成**可渲染的真实二维码 PNG**（快照层只有 4 字节 PNG 魔数占位）；
+  3. 真实 Cookie 经 `POST /accounts{authSessionId}` 收口后，天翼 Web 面 `List(root)` 成功；
+  4. 扫码 ≤90s（UAT-21 原判据）、重启后账号仍「已连接」。
+- **前置条件**：真实天翼账号（非会员）+ 手机 App；可访问 open.e.189.cn 的网络。
+
 ## 其余 M1.5 真机项（占位，由对应任务补充）
 
 | UAT | 内容 | 任务 |
