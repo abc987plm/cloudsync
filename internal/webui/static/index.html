@@ -212,10 +212,10 @@ function renderAuthArea() {
   const box = $("#acc-auth-area");
   if (kinds.indexOf("QRCode") >= 0) {
     box.innerHTML = `
-      <div class="muted" style="margin:8px 0">该驱动支持扫码授权：点击按钮后每 2 秒自动查询进度。</div>
+      <div class="muted" style="margin:8px 0">请用天翼云盘 APP 扫码授权；发起后每 2 秒自动查询进度。</div>
       <button type="button" class="ghost" onclick="startQRAuth()">发起扫码授权</button>
       <div id="acc-qr-box" class="muted" style="margin-top:10px">
-        <img id="acc-qr-img" alt="授权二维码" style="width:160px;height:160px;display:none">
+        <img id="acc-qr-img" alt="授权二维码（天翼云盘 APP 扫此码）" style="width:160px;height:160px;display:none">
         <div id="acc-qr-content" style="word-break:break-all"></div>
         <div id="acc-qr-status" style="margin-top:4px">尚未发起授权</div>
       </div>`;
@@ -251,7 +251,17 @@ async function startQRAuth() {
       if (sess.qrPngBase64) img.src = "data:image/png;base64," + sess.qrPngBase64;
     }
     const content = $("#acc-qr-content");
-    if (content) content.textContent = sess.qrContent || "";
+    if (content) {
+      content.textContent = "";
+      if (sess.qrContent) {
+        const link = document.createElement("a");
+        link.href = sess.qrContent;
+        link.textContent = "图片打不开？点此手动打开二维码";
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        content.appendChild(link);
+      }
+    }
     const status = $("#acc-qr-status");
     if (status) status.textContent = AUTH_STATE_LABELS[sess.status] || "等待扫码";
     if (state.authTimer) clearInterval(state.authTimer);

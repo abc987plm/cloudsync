@@ -1,0 +1,94 @@
+{
+  "_provenance": {
+    "origin": "public_api_research",
+    "note": "本文件是真实天翼扫码 API 的端点契约清单（端点名/参数/状态码由 team-lead 从公开实现核实，非本机真机抓包）。生产实现见 internal/driver/alist189dual/qrhttp.go HTTPQRTransport；httptest 回路见 qrhttp_test.go。与 qrcode-generate.json / qrcode-status.json 不同——那两个是 T-37 的合成回放 fixtures（origin=synthesized，端点名为旧合成名），保留原样以维持快照测试。真机抓包验证列入 UAT-21（账号未提供，留待后续）。",
+    "source": "team-lead API 调研（公开天翼 Web 登录实现）",
+    "recorded_at": "2026-11-17",
+    "task": "真实扫码 transport 实现",
+    "supersedes_synthetic_endpoints": [
+      "POST /api/logbox/oauth2/qrcodeGenerated.do（合成；真实为 getUUID.do + image.do）",
+      "POST /api/logbox/oauth2/getQRCodeStatus.do（合成；真实为 qrcodeLoginState.do）"
+    ]
+  },
+  "constants": {
+    "WEB": "https://cloud.189.cn",
+    "AUTH": "https://open.e.189.cn",
+    "API": "https://api.cloud.189.cn",
+    "APP_ID": "8025431004",
+    "CLIENT_TYPE": "10020",
+    "RETURN_URL": "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html",
+    "UA": "真实浏览器 UA（天翼风控可能拦 Go 默认 UA）"
+  },
+  "endpoints": [
+    {
+      "step": 1,
+      "method": "GET",
+      "url": "WEB/api/portal/unifyLoginForPC.action",
+      "query": ["appId=8025431004", "clientType=10020", "returnURL=<RETURN_URL>", "timeStamp=<毫秒>"],
+      "extract": {
+        "lt": "正则 lt\\s*=\\s*\"([a-zA-Z0-9_\\-]+)\"",
+        "paramId": "正则 paramId\\s*=\\s*\"([A-F0-9]+)\"",
+        "reqId": "正则 reqId\\s*=\\s*\"([a-f0-9]+)\""
+      },
+      "side_effect": "Set-Cookie（后续步骤必须复用同一 cookiejar）",
+      "implemented_in": "qrhttp.go HTTPQRTransport.CreateSession"
+    },
+    {
+      "step": 2,
+      "method": "POST",
+      "url": "AUTH/api/logbox/oauth2/getUUID.do",
+      "content_type": "application/x-www-form-urlencoded",
+      "form": ["appId=8025431004"],
+      "response": "{uuid, encodeuuid, encryuuid}",
+      "implemented_in": "qrhttp.go HTTPQRTransport.CreateSession"
+    },
+    {
+      "step": 3,
+      "method": "GET",
+      "url": "AUTH/api/logbox/oauth2/image.do?uuid={encodeuuid}",
+      "response": "二维码 PNG 字节（填充 ImagePNG；URL 同时作 Content 文本兜底）",
+      "implemented_in": "qrhttp.go HTTPQRTransport.CreateSession"
+    },
+    {
+      "step": 4,
+      "method": "POST",
+      "url": "AUTH/api/logbox/oauth2/qrcodeLoginState.do",
+      "headers": ["Referer: https://open.e.189.cn", "Reqid: <reqId>", "lt: <lt>", "User-Agent: <浏览器 UA>"],
+      "form": [
+        "appId=8025431004", "clientType=10020", "returnUrl=<RETURN_URL>",
+        "paramId=<paramId>", "uuid=<uuid>", "encryuuid=<encryuuid>",
+        "date=<YYYY-MM-DD HH:MM:SS 本地时间>", "timeStamp=<毫秒>"
+      ],
+      "status_codes": {
+        "0": "成功（带 redirectUrl）→ QRConfirmed",
+        "-106": "等待扫描 → QRWaiting",
+        "-11002": "已扫描待确认 → QRScanned",
+        "-11001": "已过期 → QRExpired",
+        "-1或缺失": "默认失败（可诊断错误）"
+      },
+      "implemented_in": "qrhttp.go HTTPQRTransport.Poll"
+    },
+    {
+      "step": 5,
+      "method": "GET",
+      "url": "{redirectUrl from step 4}",
+      "side_effect": "Set-Cookie（COOKIE_LOGIN_USER 等）→ 从 cookiejar 导出 Cookie map",
+      "critical": "alist 189 的 Addition={username,password,cookie}，用 Cookie 自己换 sessionKey；这是 Init 唯一消费的凭证形态",
+      "implemented_in": "qrhttp.go HTTPQRTransport.exchangeCookies"
+    },
+    {
+      "step": 5,
+      "method": "POST",
+      "url": "API/getSessionForPC.action",
+      "query": [
+        "redirectURL=<step4 redirectUrl>", "clientType=TELEPC", "version=6.2",
+        "channelId=web_cloud.189.cn", "rand=<毫秒>"
+      ],
+      "response": "{sessionKey, sessionSecret, accessToken, refreshToken, loginName, familySessionKey, familySessionSecret}（兼容下划线命名）",
+      "critical": "当前 alist 189/189pc Addition 不直接消费这些 token（189 用 cookie、189pc 用 user/pass），故作为 QRPollResult.Tokens 附加保留，不覆盖 Cookie",
+      "implemented_in": "qrhttp.go HTTPQRTransport.fetchTokens"
+    }
+  ],
+  "consumer_of_cookies": "internal/driver/alist189dual/register.go PollAuth → Credentials[cookie] → alistadapter credKeyAliases → alist 189 Addition.cookie",
+  "manual_uat": "docs/uat-m15-manual.md UAT-21（账号未提供，留待后续）"
+}

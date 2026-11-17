@@ -44,7 +44,12 @@
   3. 24h 后（或手动点「重试增强模式」）恢复通知出现。
 - **前置条件**：无特殊前置（hosts 注入即可）；与 UAT-21 同账号。
 
-## UAT-21 授权登录全链路（真机 transport 注入遗留项）
+## UAT-21 授权登录全链路（真实 transport 已实现，待真实账号验证）
+
+> **状态更新（用户真机实测反馈驱动）**：用户实测发现旧默认注入是
+> `SnapshotQRTransport`（合成假链接 `token=snap-token` + 4 字节 PNG 魔数），
+> 扫码授权无法打开。**已完成真实 HTTP transport 实现并设为生产默认**，
+> 仅剩「真实账号真机验证」。
 
 - **自动化证据**（已过）：
   - `internal/service/authsession_test.go`：Start → Poll（快照回放 waiting→scanned→confirmed）
@@ -53,14 +58,27 @@
   - `internal/api/handlers_auth_test.go`：`POST /auth/sessions` / `GET /auth/sessions/{id}`
     的 Envelope/traceId、敏感字段零回显、未授权收口 401、未知会话 404、CSRF 拒绝。
   - `internal/webui/ui_runtime_test.go`：Node 真执行 `renderAuthArea()`，四种授权方式控件断言。
-- **遗留人工判据（真机 transport 注入）**：
-  1. 实现注入真实 HTTP transport：构造 `alist189dual.Options{QRTransport: 实现 QRTransport 的真实实现}`
-     并替换 `DefaultOptions()` 中的装配点（当前 `AuthFlow` 未注入时回退
-     `NewSnapshotQRTransport()`，仅回放脱敏占位 Cookie，不能用于真实登录）；
-  2. 真机扫码生成**可渲染的真实二维码 PNG**（快照层只有 4 字节 PNG 魔数占位）；
-  3. 真实 Cookie 经 `POST /accounts{authSessionId}` 收口后，天翼 Web 面 `List(root)` 成功；
-  4. 扫码 ≤90s（UAT-21 原判据）、重启后账号仍「已连接」。
-- **前置条件**：真实天翼账号（非会员）+ 手机 App；可访问 open.e.189.cn 的网络。
+  - **`internal/driver/alist189dual/qrhttp_test.go`（新增，已过 6 例）**：httptest 模拟真实
+    5 端点（unifyLoginForPC.action / getUUID.do / image.do / qrcodeLoginState.do /
+    getSessionForPC.action + redirectUrl Set-Cookie），验证 waiting→scanned→confirmed
+    状态映射、header/参数（reqId/lt/paramId/uuid/encryuuid/date/timeStamp）、cookiejar 复用、
+    必需 Cookie 提取、token 附加保留、过期/非 2xx/缺字段错误路径、PollAuth 集成。
+- **已实现（本次）**：
+  1. `internal/driver/alist189dual/qrhttp.go` 的 `HTTPQRTransport`（真实 5 端点，注入
+     `*http.Client`/baseURL，零真实网络可测）；`DefaultOptions()` 默认注入它，
+     快照传输改为显式注入（现有快照测试全绿、行为未改）。
+  2. 二维码 PNG 由 `image.do` 真实字节填充 `ImagePNG` → UI 走 `qrPngBase64` data URI；
+     `qrContent` 保留 image.do URL 作「打不开时手动打开」兜底；文案标注「请用天翼云盘 APP 扫码」。
+  3. 凭证形态按 alist 实际消费面裁决：**Cookie（COOKIE_LOGIN_USER）为主凭证**
+     （GET redirectUrl 让服务端 Set-Cookie 后从 jar 导出），getSessionForPC 的 token
+     作 `Tokens` 附加保留——详见 `docs/api-snapshots/189/qr-real-endpoints.json`。
+- **遗留人工判据（待真实账号，账号未提供，留待后续）**：
+  1. 真机扫码（云盘 APP）→ 真实 PNG 可扫、≤90s、昵称回填；
+  2. 真实 Cookie 经 `POST /accounts{authSessionId}` 收口后，天翼 Web 面 `List(root)` 成功；
+  3. 重启后账号仍「已连接」；
+  4. **风险提示**：若天翼风控要求签名/验证码（httptest 无法覆盖），需真机确认；
+     当前 `HTTPQRTransport` 对未知状态码/非 2xx 均返回可诊断错误，不假装成功。
+- **前置条件**：真实天翼账号（非会员）+ 手机 App；可访问 open.e.189.cn / cloud.189.cn 的网络。
 
 ## UAT-24 限速徽标口径（T-37/Spike-9）
 
