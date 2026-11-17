@@ -125,10 +125,38 @@ type AccountStore interface {
 	UpdateStatus(ctx context.Context, id string, status model.AccountStatus, detail string) error
 	// UpdateCaps 写入探测后的能力快照与探测时刻。
 	UpdateCaps(ctx context.Context, id string, caps *model.Capability, probedAt int64) error
+	// UpdateProbeState 更新探测记账列（T-39：probe_* / captcha_* / cred_kind 等）。
+	// 零值字段不覆盖（部分更新语义：只写调用方显式赋值的列）。
+	UpdateProbeState(ctx context.Context, id string, p ProbeStateUpdate) error
 	UpdateQuota(ctx context.Context, id string, q model.Quota) error
 	// UpdateAlias 更新账号别名（改名的持久化落点；唯一性由调用方先查 GetByAlias 保证）。
 	UpdateAlias(ctx context.Context, id, alias string) error
 	Delete(ctx context.Context, id string) error
+}
+
+// ProbeStateUpdate 是探测记账的增量更新（T-39，authprobe.Loop 的落库面）。
+//
+// 用指针字段表达"该列是否要写"：nil = 保持原值。这使得探测循环可以
+// 只更新发生变化的部分（如 OK 时只清计数 + 写 last_probe_ok_at），
+// 避免并发探测与手动触发之间互相覆盖。
+type ProbeStateUpdate struct {
+	// Status 与 Detail 可选（nil = 不改状态）。
+	Status *model.AccountStatus `json:"-"`
+	Detail *string              `json:"-"`
+	// CredKind 可选（创建后一般不变，重新授权时可能变化）。
+	CredKind *model.CredentialKind `json:"-"`
+	// ProbeIntervalSec 覆盖探测周期（nil = 不改；0 = 恢复默认周期）。
+	ProbeIntervalSec *int `json:"-"`
+	ProbeFailStreak  *int `json:"-"`
+	NetFailStreak    *int `json:"-"`
+	// LastProbeAt / LastProbeOKAt（Unix ms；nil = 不写）。
+	LastProbeAt   *int64 `json:"-"`
+	LastProbeOKAt *int64 `json:"-"`
+	// CaptchaChallenges1h / CaptchaWindowStartAt（验证码窗口计数）。
+	CaptchaChallenges1h  *int   `json:"-"`
+	CaptchaWindowStartAt *int64 `json:"-"`
+	// MembershipTier（unknown|normal|vip；nil = 不改）。
+	MembershipTier *string `json:"-"`
 }
 
 // SyncRootStore 是 sync_roots 表的读写接口。

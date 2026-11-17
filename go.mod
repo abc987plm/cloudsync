@@ -26,7 +26,6 @@ require (
 	golang.org/x/exp v0.0.0-20240904232852-e7e105dedf7e // indirect
 	golang.org/x/mod v0.20.0 // indirect
 	golang.org/x/oauth2 v0.34.0 // indirect
-	golang.org/x/sync v0.19.0 // indirect
 	golang.org/x/time v0.12.0 // indirect
 	golang.org/x/tools v0.24.0 // indirect
 	lukechampine.com/uint128 v1.2.0 // indirect
@@ -44,6 +43,7 @@ require (
 	github.com/cloudsync/drive/third_party/alist v0.0.0-00010101000000-000000000000
 	github.com/google/uuid v1.6.0
 	github.com/sirupsen/logrus v1.10.2
+	golang.org/x/sync v0.19.0
 )
 
 replace github.com/cloudsync/drive/third_party/alist => ./third_party/alist

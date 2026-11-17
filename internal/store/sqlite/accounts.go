@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/cloudsync/drive/internal/model"
@@ -14,10 +15,25 @@ import (
 const accountColumns = `id, drive_id, alias, alias_lower, nickname, avatar_url, status, status_detail,
 	secret_ref, token_expires_at, caps_override, caps_probed_at, cert_fingerprint, proxy_mode,
 	proxy_url, quota_total, quota_used, quota_fetched_at, concurrency, readonly, sort_order,
-	created_at, updated_at`
+	created_at, updated_at,
+	cred_kind, probe_interval_sec, probe_fail_streak, net_fail_streak,
+	last_probe_at, last_probe_ok_at, captcha_challenges_1h, captcha_window_start_at, membership_tier`
 
-// accountInsertSQL 用占位符生成器拼装，避免手写 23 个 "?" 时数错（列数与占位符数必须严格相等）。
-var accountInsertSQL = `INSERT INTO accounts (` + accountColumns + `) VALUES (` + placeholders(23) + `)`
+// accountProbeColumns 是探测记账列（UpdateProbeState 动态拼 SET 用，不含 updated_at）。
+const (
+	accountColCredKind       = "cred_kind"
+	accountColProbeInterval  = "probe_interval_sec"
+	accountColProbeFail      = "probe_fail_streak"
+	accountColNetFail        = "net_fail_streak"
+	accountColLastProbe      = "last_probe_at"
+	accountColLastProbeOK    = "last_probe_ok_at"
+	accountColCaptchaCount   = "captcha_challenges_1h"
+	accountColCaptchaWindow  = "captcha_window_start_at"
+	accountColMembershipTier = "membership_tier"
+)
+
+// accountInsertSQL 用占位符生成器拼装，避免手写 "?" 时数错（列数与占位符数必须严格相等）。
+var accountInsertSQL = `INSERT INTO accounts (` + accountColumns + `) VALUES (` + placeholders(32) + `)`
 
 // accountStore 实现 store.AccountStore。
 type accountStore struct{ db *DB }
@@ -83,12 +99,21 @@ func (s *accountStore) Create(ctx context.Context, a *model.Account) error {
 	if a.SecretRef == "" {
 		a.SecretRef = "account:" + a.ID
 	}
+	if a.CredKind == "" {
+		a.CredKind = model.CredRefreshToken
+	}
+	if a.MembershipTier == "" {
+		a.MembershipTier = "unknown" // 列 NOT NULL DEFAULT 'unknown'
+	}
 	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, accountInsertSQL,
 			a.ID, a.DriveID, a.Alias, a.AliasLower, a.Nickname, a.AvatarURL, string(a.Status),
 			a.StatusDetail, a.SecretRef, a.TokenExpiresAt, capsJSON(a.CapsOverride), a.CapsProbedAt,
 			nullableStr(a.CertFingerprint), string(a.ProxyMode), a.ProxyURL, a.QuotaTotal, a.QuotaUsed,
-			a.QuotaFetchedAt, a.Concurrency, boolToInt(a.Readonly), a.SortOrder, a.CreatedAt, a.UpdatedAt)
+			a.QuotaFetchedAt, a.Concurrency, boolToInt(a.Readonly), a.SortOrder, a.CreatedAt, a.UpdatedAt,
+			string(a.CredKind), a.ProbeIntervalSec, a.ProbeFailStreak, a.NetFailStreak,
+			a.LastProbeAt, a.LastProbeOKAt, a.CaptchaChallenges1h, a.CaptchaWindowStartAt,
+			a.MembershipTier)
 		if err != nil {
 			return model.Wrap(model.CodeStoreIO, err, "创建账号失败: %s", a.Alias)
 		}
@@ -212,12 +237,16 @@ func scanAccount(sc rowScanner) (*model.Account, error) {
 		status    string
 		proxyMode string
 		readonly  int
+		credKind  string
+		member    sql.NullString
 	)
 	err := sc.Scan(
 		&a.ID, &a.DriveID, &a.Alias, &a.AliasLower, &a.Nickname, &a.AvatarURL, &status, &a.StatusDetail,
 		&a.SecretRef, &a.TokenExpiresAt, &capsRaw, &a.CapsProbedAt, &certFP, &proxyMode,
 		&a.ProxyURL, &a.QuotaTotal, &a.QuotaUsed, &a.QuotaFetchedAt, &a.Concurrency, &readonly,
 		&a.SortOrder, &a.CreatedAt, &a.UpdatedAt,
+		&credKind, &a.ProbeIntervalSec, &a.ProbeFailStreak, &a.NetFailStreak,
+		&a.LastProbeAt, &a.LastProbeOKAt, &a.CaptchaChallenges1h, &a.CaptchaWindowStartAt, &member,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -229,6 +258,8 @@ func scanAccount(sc rowScanner) (*model.Account, error) {
 	a.ProxyMode = model.ProxyMode(proxyMode)
 	a.CertFingerprint = certFP.String
 	a.Readonly = readonly != 0
+	a.CredKind = model.CredentialKind(credKind)
+	a.MembershipTier = member.String
 	if capsRaw.Valid && capsRaw.String != "" {
 		var caps model.Capability
 		if jsonErr := json.Unmarshal([]byte(capsRaw.String), &caps); jsonErr == nil {
@@ -237,6 +268,68 @@ func scanAccount(sc rowScanner) (*model.Account, error) {
 		// 解析失败时降级为 nil（用驱动默认能力），不让一条脏数据把账号页打挂。
 	}
 	return &a, nil
+}
+
+// UpdateProbeState 实现 store.AccountStore（探测记账列的部分更新）。
+//
+// SET 子句按调用方显式赋值的列动态拼装：nil 指针 = 不写该列。
+// 动态拼装的值全部走占位符（无字符串注入面）；列名来自本文件常量白名单。
+func (s *accountStore) UpdateProbeState(ctx context.Context, id string, p store.ProbeStateUpdate) error {
+	sets := []string{}
+	args := []any{}
+	add := func(col string, v any) {
+		sets = append(sets, col+" = ?")
+		args = append(args, v)
+	}
+	if p.Status != nil {
+		add("status", string(*p.Status))
+	}
+	if p.Detail != nil {
+		add("status_detail", *p.Detail)
+	}
+	if p.CredKind != nil {
+		add(accountColCredKind, string(*p.CredKind))
+	}
+	if p.ProbeIntervalSec != nil {
+		add(accountColProbeInterval, *p.ProbeIntervalSec)
+	}
+	if p.ProbeFailStreak != nil {
+		add(accountColProbeFail, *p.ProbeFailStreak)
+	}
+	if p.NetFailStreak != nil {
+		add(accountColNetFail, *p.NetFailStreak)
+	}
+	if p.LastProbeAt != nil {
+		add(accountColLastProbe, *p.LastProbeAt)
+	}
+	if p.LastProbeOKAt != nil {
+		add(accountColLastProbeOK, *p.LastProbeOKAt)
+	}
+	if p.CaptchaChallenges1h != nil {
+		add(accountColCaptchaCount, *p.CaptchaChallenges1h)
+	}
+	if p.CaptchaWindowStartAt != nil {
+		add(accountColCaptchaWindow, *p.CaptchaWindowStartAt)
+	}
+	if p.MembershipTier != nil {
+		tier := *p.MembershipTier // 列 NOT NULL：空串收敛为 'unknown'，不落 NULL
+		if tier == "" {
+			tier = "unknown"
+		}
+		add(accountColMembershipTier, tier)
+	}
+	if len(sets) == 0 {
+		return nil // 空更新：语义成功，不做无谓写放大
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, time.Now().UnixMilli(), id)
+	q := "UPDATE accounts SET " + strings.Join(sets, ", ") + " WHERE id = ?"
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "更新探测记账失败: %s", id)
+		}
+		return nil
+	})
 }
 
 // capsJSON 把能力快照序列化为 TEXT 列；nil → NULL。

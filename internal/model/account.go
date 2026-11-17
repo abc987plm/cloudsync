@@ -151,6 +151,39 @@ func (s AccountStatus) BlocksSync() bool {
 	return s == AccountDisabled || s == AccountProtocolChanged
 }
 
+// StatusForCode 是"九族错误码 → 账号 8 态"的唯一映射事实源（增量设计 §9.2，P2-04）。
+//
+// 闭合性约定（authprobe 的表驱动测试会双向断言）：
+//   - 每个 AUTH_/LIMIT_/DRIVER_/NET_ 错误码都有唯一目标态；
+//   - restricted（限流退避，产生路径=引擎按 Retry-After 暂时降速）与
+//     disabled（用户停用，产生路径=账号页操作）没有错误码入口，
+//     由本函数返回空串表达"非错误驱动态"。
+//   - PERM_* / PARAM_* / LOCAL_* 等不影响账号级状态 → 空串（保持原态）。
+func StatusForCode(code Code) AccountStatus {
+	switch code {
+	case CodeAuthExpired, CodeAuthInvalidGrant, CodeAuthFailed:
+		return AccountNeedReauth
+	case CodeAuthCaptchaRequired:
+		return AccountCaptchaRequired
+	case CodeLimitTempBlocked, CodeLimitQuotaDay:
+		return AccountTempBlocked
+	case CodeLimitRate429:
+		// 429 且带 Retry-After → restricted（退避后自动恢复）；
+		// 短时封禁语义（无 Retry-After 或明确封禁）→ temp_blocked 由驱动侧
+		// 通过 LIMIT_TEMP_BLOCKED 表达，两码分工（§9.1）。
+		return AccountRestricted
+	case CodeDriverProtocolChange:
+		return AccountProtocolChanged
+	case CodeDriverPanic, CodeDriverPanicDisabled:
+		// 驱动内部异常是"短暂子类"，账号态归 network_error（§9.2 表）。
+		return AccountNetworkError
+	case CodeNetTimeout, CodeNetDNS, CodeNetTLS, CodeNetReset:
+		return AccountNetworkError
+	default:
+		return "" // 不影响账号级状态（保持原态）
+	}
+}
+
 // CredentialKind 是"账号实例"的凭据类型（openapi Account.credKind）。
 type CredentialKind string
 
@@ -230,6 +263,32 @@ type Account struct {
 	SortOrder       int           `json:"-"`
 	CreatedAt       int64         `json:"createdAt"`
 	UpdatedAt       int64         `json:"updatedAt"`
+
+	// ---- [T-39] 凭证模型 v2 与主动探测记账 ----
+	// CredKind 是凭证类型（migration 0005 cred_kind 列；决定失效发现方式）。
+	CredKind CredentialKind `json:"credKind,omitempty"`
+	// ProbeIntervalSec 是探测周期覆盖值（0 = 用 authprobe.Policy 默认）。
+	ProbeIntervalSec int `json:"probeIntervalSec,omitempty"`
+	// ProbeFailStreak 是探测连续失败计数（与网络抖动分开记，§8.2）。
+	ProbeFailStreak int `json:"-"`
+	// NetFailStreak 是网络抖动连续计数（net_error 不改状态，连续 3 次才转）。
+	NetFailStreak int `json:"-"`
+	// LastProbeAt / LastProbeOKAt 是最近一次探测 / 最近一次成功（Unix ms）。
+	LastProbeAt   int64 `json:"lastAuthProbeAt"`
+	LastProbeOKAt int64 `json:"lastAuthProbeOkAt"`
+	// CaptchaChallenges1h / CaptchaWindowStartAt 是 1h 验证码窗口计数
+	//（窗口起点滑动：计数达到 CaptchaLimit 即暂停调度）。
+	CaptchaChallenges1h  int    `json:"captchaChallenges1h,omitempty"`
+	CaptchaWindowStartAt int64  `json:"-"`
+	MembershipTier       string `json:"membershipTier,omitempty"`
+}
+
+// ProbeInterval 是账号级的实际探测周期（ProbeIntervalSec 覆盖默认值）。
+func (a Account) ProbeInterval(def time.Duration) time.Duration {
+	if a.ProbeIntervalSec > 0 {
+		return time.Duration(a.ProbeIntervalSec) * time.Second
+	}
+	return def
 }
 
 // Quota 是配额快照（openapi Quota）。未知配额用 -1 表示。
