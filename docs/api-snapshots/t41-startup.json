@@ -1,0 +1,22 @@
+﻿{
+    "generatedAt":  "2026-11-17T10:32:21Z",
+    "exe":  "dist/cloudsync.exe",
+    "rounds":  5,
+    "versionMs":  [
+                      66.84,
+                      55.81,
+                      57.74,
+                      55.79,
+                      58
+                  ],
+    "versionP50Ms":  57.74,
+    "versionP95Ms":  58,
+    "selfTestMs":  446.3,
+    "selfTestExit":  0,
+    "alreadyRunningDetected":  false,
+    "budgetTrayMs":  5000,
+    "budgetFirstUiMs":  3000,
+    "s1TrayMs":  1820,
+    "pass":  true,
+    "note":  "自检正常退出；--version 含 80 驱动注册 init()。"
+}

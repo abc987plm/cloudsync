@@ -1,0 +1,17 @@
+﻿{
+    "generatedAt":  "2026-11-17T10:31:35Z",
+    "goVersion":  "go version go1.26.6 windows/amd64",
+    "variant":  "std (CGO_ENABLED=0)",
+    "currentExe":  "dist/cloudsync-t41-bench.exe",
+    "currentBytes":  14189056,
+    "currentMB":  13.53,
+    "baselineExe":  "dist/cloudsync-261116.exe",
+    "baselineBytes":  17571840,
+    "baselineMB":  16.76,
+    "deltaMB":  -3.23,
+    "budgetExeMB":  33.8,
+    "redlineExeMB":  40,
+    "catalogSourceKB":  21.9,
+    "catalogProbe":  "catalog_count=76 registry_total=80",
+    "withinBudget":  true
+}

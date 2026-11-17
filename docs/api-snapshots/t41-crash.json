@@ -1,0 +1,18 @@
+﻿{
+    "generatedAt":  "2026-11-17T10:30:58Z",
+    "testPattern":  "TestT41PanicBreakerIsPerInstance|TestT41ProtocolChangeIsolation|TestT41PanicIsolated",
+    "rounds":  1,
+    "completedRounds":  1,
+    "elapsedMs":  [
+                      17657.15
+                  ],
+    "elapsedP50Ms":  17657.15,
+    "pass":  true,
+    "assertions":  [
+                       "panic -\u003e DRIVER_PANIC（SafeCall 隔离，进程不崩）",
+                       "连续 3 次 panic -\u003e DRIVER_PANIC_DISABLED（30min 熔断）",
+                       "熔断按实例独立，其余 3 驱动可用性 100%",
+                       "协议变更变更后其余 3 账号任务 100% done、队列不堵塞"
+                   ],
+    "note":  "真机 mitm 注入与真实 panic 观测见 docs/uat-m15-manual.md UAT-27（账号未提供，留待后续）。"
+}

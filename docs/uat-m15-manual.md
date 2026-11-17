@@ -62,9 +62,53 @@
   4. 扫码 ≤90s（UAT-21 原判据）、重启后账号仍「已连接」。
 - **前置条件**：真实天翼账号（非会员）+ 手机 App；可访问 open.e.189.cn 的网络。
 
-## 其余 M1.5 真机项（占位，由对应任务补充）
+## UAT-24 限速徽标口径（T-37/Spike-9）
 
-| UAT | 内容 | 任务 |
-| --- | --- | --- |
-| UAT-24 | 限速徽标口径（天翼非会员 ≈200–256KB/s） | T-37/Spike-9 |
-| UAT-25~30 | 4 驱动交叉挂载 / 协议变更隔离 / panic 熔断 / 体积·启动·崩溃基线 | T-41 |
+- **自动化证据**（已过）：`internal/model/capability_test.go` `TestThrottleVerdict*` 钉死三态
+  （`MembershipProbeable=false` 恒 `unknown`、零推断词）；`internal/api/handlers_catalog_test.go`
+  `TestThrottleVerdictUnknownForUnprobeable` 验证 UI 拿到的徽标由服务端唯一判定。
+- **遗留人工判据**：
+  1. 天翼非会员真实上传观察速率 ≈200–256KB/s，账号卡徽标与人工核对的会员状态一致（判据①）；
+  2. 对照账号（`MembershipProbeable=false`）全程只显示「未知」，任务卡/日志/导出物零推断词（判据②）；
+  3. 首次建同步盘的一次性限速说明与「不再提示」生效；全程无「失败/网络异常」字样。
+- **前置条件**：真实非会员天翼账号 + 1 个不可探测会员状态的对照账号；≥1GB 文件 + 100Mbps 链路。
+- **状态**：账号未提供，留待后续。
+
+## UAT-21~UAT-30 自动化覆盖矩阵（T-41 逐条核对）
+
+> 口径：每条 UAT 标出「自动化可证部分（已落测试）」与「真机遗留部分」。
+> 用户已选方案：**真机项统一标注「账号未提供，留待后续」**，不阻塞 M1.5 工程收官。
+> 自动化门禁：`go test ./... -count=1`（环境敏感的单实例锁用例单独说明）。
+
+| UAT | 判据摘要 | 自动化证据（测试锚点） | 真机遗留 | 状态 |
+| --- | --- | --- | --- | --- |
+| **UAT-21** | 天翼扫码接入 ≤90s、排第一、重启仍连接 | `alist189dual/auth_test.go`（快照回放 2s/120s/取消）；`internal/service/authsession_test.go`（全回路 + 20 并发幂等）；`internal/api/handlers_auth_test.go`（三端点 Envelope/CSRF/零回显）；`internal/webui/ui_runtime_test.go`（Node 真执行渲染） | 真扫码 PNG 可渲染、真实 Cookie List、≤90s 计时、昵称回填 | 账号未提供，留待后续 |
+| **UAT-22** | 双空间并列、家庭云只读、同名文件互不干扰、关开关零删本地 | `alist189dual/space_test.go TestDualSpacesNoCrosstalk`；`internal/service/t41_cross_test.go TestT41MockMultiSpaceScenario`（双根/只读态/路径段稳定/同名文件隔离）；`handlers_catalog_test.go`（只读方向强制点 400） | 真实家庭组双根可见、10 类写操作本地拦截日志、改名后段不变、配额独立 | 账号未提供，留待后续 |
+| **UAT-23** | Cookie 失效 ≤1 周期转需重新授权 + 缓存可读写 + 续跑 | `alist189dual/selector_test.go TestDegradeWithinOneMinute`；`authprobe/loop_test.go` + `policy.go`（探测周期/停调度）；`transport/engine_test.go`（积压续跑、重传 ≤5% 的引擎面） | 真机失效注入 + 托盘黄告警文案 + 重传字节实测 | 账号未提供，留待后续 |
+| **UAT-24** | 徽标三态一致率 100% / 不可判定恒未知零推断词 | `model/capability_test.go TestThrottleVerdict*`；`handlers_catalog_test.go TestThrottleVerdictUnknownForUnprobeable` | 1GB 上传速率实测、3 账号一致率人工核对 | 账号未提供，留待后续 |
+| **UAT-25** | 4 驱动两两组合同时挂载互不干扰、文件落对账号 | **`internal/service/t41_cross_test.go TestT41FourDriverPairwiseIsolation`**（C(4,2)=6 组双账号并发 List/Download/Upload + 4 同步盘归属断言，零串号） | 真实 4 家云同时挂载 + WinFsp 盘符可见 + 真机盘符映射 | 账号未提供，留待后续 |
+| **UAT-26** | 能力矩阵标注降级、无静默降级 | `model/capability_test.go`（能力声明 4 组合 13 项）；`alistadapter/errmap_test.go`（错误映射）；`internal/api/handlers_catalog_test.go`（矩阵端点逐项可查） | 自建不支持 Range/MOVE 的 WebDAV 真机降级演示、占位大文件提示 | 账号未提供，留待后续 |
+| **UAT-27** | 注入天翼协议变更 → 其余 3 驱动可用性 100%、队列不堵塞 | **`internal/service/t41_isolation_test.go TestT41ProtocolChangeIsolation`**（真实 transport.Engine 4 账号任务，被注入账号终态失败且 Attempt=1，其余 3 账号 100% done + List 全绿）；**`internal/driver/t41_isolation_test.go`**（DRIVER_PROTOCOL_CHANGED 错误分类 + 不触发 panic 熔断） | 真机 mitm 篡改响应、错误页 3 条自救路径点击、CSV 导出、恢复后补齐 | 账号未提供，留待后续 |
+| **UAT-28** | 40+ 驱动搜索命中、首屏 ≤50、高风险角标、键盘可达 | `internal/driver/all/catalog_test.go`（76 桩/口径漏斗/检索）；`handlers_catalog_test.go`（分页钳制 + 角标双向蕴含 + 无硬编码清单结构断言 + P95 口径） | 真机 P95 <300ms 与纯键盘 Tab/Enter/Esc 走查 | 账号未提供，留待后续 |
+| **UAT-29** | 许可证覆盖 100%、来源可查、AGPL 源码入口可达 | `scripts/check-license-compat.ps1`（五条门禁）+ `gen-notices.ps1`；`handlers_catalog_test.go`（`/compliance/source` 与 UI 一致） | 安装包与配置目录全文检索许可证声明（人工） | 账号未提供，留待后续 |
+| **UAT-30** | 体积 ≤33.8MB、冷启动 ≤5s/首屏 ≤3s、元数据不阻塞首屏 | **`scripts/bench-install-size.ps1`**（实测 13.53MB strip 构建，76 桩源码 21.9KB，远低于 80KB 增量上限）；**`scripts/bench-startup.ps1`**（--version P50≈58ms，--self-test=200ms 总 446ms ≪5s）；基线 JSON 落 `docs/api-snapshots/t41-*.json` | 干净 Win11 虚机冷启动到托盘/首屏真机计时 | 账号未提供，留待后续 |
+
+### UAT-27 / UAT-25 的 panic 熔断补充（T-41 验收③）
+
+- **自动化证据**：`internal/driver/t41_isolation_test.go`
+  - `TestT41PanicBreakerIsPerInstance`：4 独立 Guard 实例，1 个连续 3 次 panic 转 DRIVER_PANIC 后熔断
+    （DRIVER_PANIC_DISABLED / 30min），其余 3 个并发 20 轮成功率 100%，其 breaker 零污染；
+  - `TestT41BreakerResetRestoresVictim`：`POST /drivers/{id}/reset-breaker` 的等价 Reset 路径恢复，
+    且不影响其余驱动；熔断时长常量对齐 SDD §4.4 的 30 分钟；
+  - `safecall_test.go` 既有的 `TestGuardConvertsPanic` / `TestGuardBreakerDisables` 为单层基线。
+- **真机遗留**：真驱动 panic 注入（强制越界/空指针）与托盘告警观测 —— 账号未提供，留待后续。
+
+### 体积归因（回应「76 桩是否异常膨胀」）
+
+- 76 候选桩是**编译期常量表**（`internal/driver/all/catalog.go` 21.9KB 源码），仅在
+  `init()` 里做 map 写入，无 IO、无 `Validate()` 全量规则；注册表实测 80 条（4 真实 + 76 桩）。
+- strip 构建（`CGO_ENABLED=0` + `-ldflags "-s -w"`）实测 exe **13.53MB**，对比 S1 预算
+  33.8MB / 红线 40MB 有充足余量；M2.0.0 基线 exe 16.76MB（未 strip），两次构建 flags 不同，
+  **不可直接相减归因**。体积的主要贡献者是 alist 依赖闭包 + 天翼双协议 + Web UI 内联，
+  桩的二进制增量远小于 SDD §5.2 的 80KB 上限。
+- 复测：`powershell -File scripts/bench-install-size.ps1`（产出 `t41-install-size.json`）。
