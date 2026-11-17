@@ -1,0 +1,90 @@
+# driver-provenance.yaml —— 驱动与第三方依赖的许可证事实源（T-36 / P1-07）。
+#
+# 本文件是 scripts/license-audit（go run ./scripts/license-audit -check）的输入，
+# CI 门禁 scripts/check-license-compat.ps1 只是对它的一层薄封装。
+#
+# 受控格式说明（解析器是极简行式解析，格式必须遵守）：
+#   - 顶层键 `drivers:` 与 `dependencies:`（无缩进）；
+#   - 条目以 `  - id:` / `  - name:` 开始（两空格缩进）；
+#   - 字段行两空格以上缩进：license / origin / host / upstream / pinned /
+#     sourceOffer（驱动）与 version / license（依赖）；
+#   - `#` 开头为注释，空行跳过。
+#
+# origin 取值：self（自研）/ third_party（派生自第三方）。
+# host 取值：main（主进程内置）/ alist_host（经 alist 适配层内置）/ community。
+# 第三方派生驱动强制：license=AGPL-3.0-or-later + sourceOffer 非空 + upstream/pinned 非空。
+drivers:
+  - id: mock
+    license: MIT
+    origin: self
+    host: main
+  - id: webdav
+    license: MIT
+    origin: self
+    host: main
+  - id: 189
+    license: AGPL-3.0-or-later
+    origin: third_party
+    host: alist_host
+    upstream: https://github.com/alist-org/alist
+    pinned: v3.66.0
+    sourceOffer: https://github.com/cloudsync/drive
+  - id: 189pc
+    license: AGPL-3.0-or-later
+    origin: third_party
+    host: alist_host
+    upstream: https://github.com/alist-org/alist
+    pinned: v3.66.0
+    sourceOffer: https://github.com/cloudsync/drive
+
+# third_party/alist 的直接依赖闭包（G2 最小依赖闭包，≤18 断言）。
+# 许可证以各上游仓库声明为准；版本与 third_party/alist/go.mod 的 pin 一致。
+dependencies:
+  - name: github.com/Xhofe/go-cache
+    version: v0.0.0-20240804043513-b1a71927bc21
+    license: MIT
+  - name: github.com/avast/retry-go
+    version: v3.0.0+incompatible
+    license: MIT
+  - name: github.com/aws/aws-sdk-go
+    version: v1.55.5
+    license: Apache-2.0
+  - name: github.com/deckarep/golang-set/v2
+    version: v2.6.0
+    license: MIT
+  - name: github.com/dlclark/regexp2
+    version: v1.11.4
+    license: MIT
+  - name: github.com/go-resty/resty/v2
+    version: v2.14.0
+    license: MIT
+  - name: github.com/google/uuid
+    version: v1.6.0
+    license: BSD-3-Clause
+  - name: github.com/json-iterator/go
+    version: v1.1.12
+    license: MIT
+  - name: github.com/maruel/natural
+    version: v1.1.1
+    license: MIT
+  - name: github.com/pkg/errors
+    version: v0.9.1
+    license: BSD-2-Clause
+  - name: github.com/sirupsen/logrus
+    version: v1.9.3
+    license: MIT
+  - name: go4.org
+    version: v0.0.0-20230225012048-214862532bf5
+    license: Apache-2.0
+  - name: golang.org/x/exp
+    version: v0.0.0-20240904232852-e7e105dedf7e
+    license: BSD-3-Clause
+  - name: golang.org/x/oauth2
+    version: v0.34.0
+    license: BSD-3-Clause
+  - name: golang.org/x/sync
+    version: v0.19.0
+    license: BSD-3-Clause
+  - name: golang.org/x/time
+    version: v0.12.0
+    license: BSD-3-Clause
