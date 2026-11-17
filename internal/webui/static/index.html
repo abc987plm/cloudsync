@@ -163,7 +163,7 @@ function renderAccounts() {
   const rows = state.accounts.map(a => `
     <tr>
       <td>${esc(a.alias)}</td><td>${esc(a.driveId)}</td>
-      <td><span class="badge ${a.status==="normal"?"b-ok":"b-warn"}">${esc(accStatusLabel(a.status))}${acc.paused ? " · 已暂停探测" : ""}</span></td>
+      <td><span class="badge ${a.status==="normal"?"b-ok":"b-warn"}">${esc(accStatusLabel(a.status))}${a.paused ? " · 已暂停探测" : ""}</span></td>
       <td>${a.quotaTotal > 0 ? fmtSize(a.quotaUsed) + " / " + fmtSize(a.quotaTotal) : "-"}</td>
       <td class="muted">${a.lastAuthProbeAt ? fmtTime(a.lastAuthProbeAt) : "未探测"}</td>
       <td><div class="actions">
