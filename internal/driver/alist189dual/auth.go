@@ -64,7 +64,13 @@ type QRSession struct {
 type QRPollResult struct {
 	Status QRStatus
 	// Cookies 是 confirmed 时的 Cookie 集合（键 = Cookie 名）。
+	// 这是 Init 唯一消费的凭证形态：alist 189 用 Cookie 自己换 sessionKey。
 	Cookies map[string]string
+	// Tokens 是 confirmed 时 getSessionForPC 返回的附加凭证（sessionKey/
+	// accessToken/refreshToken 等，驼峰归一）。当前 alist 189/189pc 的 Addition
+	// 不直接消费这些字段（189 用 cookie、189pc 用 user/pass），故只保留不覆盖
+	// Cookie；供未来 token 面与诊断使用。快照/回放传输可留空（向后兼容）。
+	Tokens map[string]string
 	// Nickname 是云端昵称（授权成功后回填账号昵称）。
 	Nickname string
 }

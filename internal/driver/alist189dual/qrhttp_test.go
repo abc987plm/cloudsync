@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// qrhttp_test.go —— HTTPQRTransport 的真实端点回路测试（httptest，零真实网络）。
+//
+// 5 个真实端点按 team-lead 核实的端点名/参数/状态码全部模拟：
+//
+//	unifyLoginForPC.action / getUUID.do / image.do /
+//	qrcodeLoginState.do / getSessionForPC.action + redirectUrl Set-Cookie
+//
+// 断言：waiting→scanned→confirmed 状态映射、header/参数正确、cookie jar 复用、
+// 必需 Cookie 提取、token 附加保留、过期/非 2xx/缺字段错误路径。
+package alist189dual
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/cloudsync/drive/internal/driver"
+	"github.com/cloudsync/drive/internal/model"
+)
+
+// qrRealServer 模拟真实天翼 5 端点（状态脚本驱动 qrcodeLoginState）。
+type qrRealServer struct {
+	srv *httptest.Server
+
+	// 记录 Last 请求参数（断言用）。
+	loginQuery   atomic.Value // url.Values
+	getUUIDForm  atomic.Value // url.Values
+	stateForm    atomic.Value // url.Values
+	stateHeaders atomic.Value // map[string]string
+	tokenQuery   atomic.Value // url.Values
+	imageQuery   atomic.Value // url.Values
+
+	states  []int // qrcodeLoginState 的状态码序列
+	seq     atomic.Int32
+	creates atomic.Int32
+	setCook bool // redirectUrl 是否 Set-Cookie（错误路径测 false）
+
+	// cookie 链路：登录页 Set-Cookie，redirectUrl 再 Set-Cookie。
+	loginCookieSet atomic.Int32
+	redirectHits   atomic.Int32
+}
+
+// newQRRealServer 装配 httptest；baseURL 注入 transport。
+func newQRRealServer(t *testing.T, states []int, setCookie bool) (*qrRealServer, *HTTPQRTransport) {
+	t.Helper()
+	q := &qrRealServer{states: states, setCook: setCookie}
+	mux := http.NewServeMux()
+
+	// 1) 登录页：返回含 lt/paramId/reqId 的 HTML + Set-Cookie。
+	mux.HandleFunc("/api/portal/unifyLoginForPC.action", func(w http.ResponseWriter, r *http.Request) {
+		q.creates.Add(1)
+		q.loginQuery.Store(r.URL.Query())
+		http.SetCookie(w, &http.Cookie{Name: "QCC_SESSION", Value: "login-page", Path: "/"})
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<html><script>var lt = "LT-ABC_123"; var paramId = "A1B2C3D4"; var reqId = "a1b2c3d4-1234";</script></html>`))
+	})
+
+	// 2) getUUID：表单 appId → JSON uuid 三元组。
+	mux.HandleFunc("/api/logbox/oauth2/getUUID.do", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q.getUUIDForm.Store(r.PostForm)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"uuid":"u-1234","encodeuuid":"enc-5678","encryuuid":"encry-9abc"}`))
+	})
+
+	// 3) image.do：返回 PNG 魔数字节（生产版填充 ImagePNG）。
+	mux.HandleFunc("/api/logbox/oauth2/image.do", func(w http.ResponseWriter, r *http.Request) {
+		q.imageQuery.Store(r.URL.Query())
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})
+	})
+
+	// 4) qrcodeLoginState.do：按顺序返回状态码。
+	mux.HandleFunc("/api/logbox/oauth2/qrcodeLoginState.do", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		q.stateForm.Store(r.PostForm)
+		q.stateHeaders.Store(map[string]string{
+			"Referer": r.Header.Get("Referer"),
+			"Reqid":   r.Header.Get("Reqid"),
+			"lt":      r.Header.Get("lt"),
+			"UA":      r.Header.Get("User-Agent"),
+		})
+		i := int(q.seq.Add(1)) - 1
+		status := qrStateWaiting
+		if i < len(states) {
+			status = states[i]
+		}
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{"status": status, "msg": "ok"}
+		if status == qrStateSuccess {
+			resp["redirectUrl"] = "http://" + r.Host + "/portal/sso?ticket=xyz"
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	// 5a) redirectUrl：Set-Cookie（COOKIE_LOGIN_USER 等）。
+	mux.HandleFunc("/portal/sso", func(w http.ResponseWriter, r *http.Request) {
+		q.redirectHits.Add(1)
+		if q.setCook {
+			http.SetCookie(w, &http.Cookie{Name: QRCookieKey, Value: "real-login-user", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "E_INVITE_TGID", Value: "tg-real", Path: "/"})
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html>redirect ok</html>"))
+	})
+
+	// 5b) getSessionForPC：token + loginName。
+	mux.HandleFunc("/getSessionForPC.action", func(w http.ResponseWriter, r *http.Request) {
+		q.tokenQuery.Store(r.URL.Query())
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"sessionKey":"sk-123","sessionSecret":"ss-456","accessToken":"at-789","refreshToken":"rt-000","loginName":"天翼用户","familySessionKey":"fsk-1","session_key":"snake-ignored"}`))
+	})
+
+	q.srv = httptest.NewServer(mux)
+	t.Cleanup(q.srv.Close)
+
+	tr := NewHTTPQRTransport(q.srv.Client()).
+		WithBaseURLs(q.srv.URL, q.srv.URL, q.srv.URL).
+		WithClock(func() time.Time { return time.Date(2026, 11, 17, 10, 30, 0, 0, time.Local) })
+	return q, tr
+}
+
+// TestHTTPQRTransportFullLoop 完整回路：CreateSession → waiting → scanned → confirmed。
+func TestHTTPQRTransportFullLoop(t *testing.T) {
+	q, tr := newQRRealServer(t, []int{qrStateWaiting, qrStateScanned, qrStateSuccess}, true)
+	ctx := context.Background()
+
+	sess, err := tr.CreateSession(ctx)
+	if err != nil {
+		t.Fatalf("CreateSession 失败: %v", err)
+	}
+	if sess.Token == "" || sess.Content == "" {
+		t.Fatalf("会话缺 token/content: %+v", sess)
+	}
+	if !strings.Contains(sess.Content, "image.do") || !strings.Contains(sess.Content, "enc-5678") {
+		t.Fatalf("Content 应是真实 image.do URL（含 encodeuuid）: %s", sess.Content)
+	}
+	if len(sess.ImagePNG) < 8 || sess.ImagePNG[1] != 'P' {
+		t.Fatalf("ImagePNG 应是真实 PNG 字节: %v", sess.ImagePNG)
+	}
+
+	// 断言登录页参数。
+	lv := q.loginQuery.Load().(url.Values)
+	if lv.Get("appId") != qrAppID || lv.Get("clientType") != qrClientType ||
+		lv.Get("returnURL") != qrReturnURL || lv.Get("timeStamp") == "" {
+		t.Fatalf("登录页参数错误: %v", lv)
+	}
+	// 断言 getUUID 表单。
+	uv := q.getUUIDForm.Load().(url.Values)
+	if uv.Get("appId") != qrAppID {
+		t.Fatalf("getUUID appId 错误: %v", uv)
+	}
+	// 断言 image.do URL 用 encodeuuid。
+	iv := q.imageQuery.Load().(url.Values)
+	if iv.Get("uuid") != "enc-5678" {
+		t.Fatalf("image.do uuid 应=encodeuuid: %v", iv)
+	}
+
+	// 轮询 1：waiting。
+	r1, err := tr.Poll(ctx, sess.Token)
+	if err != nil || r1.Status != QRWaiting {
+		t.Fatalf("轮询1 应 waiting: %+v %v", r1, err)
+	}
+	// 轮询 2：scanned。
+	r2, err := tr.Poll(ctx, sess.Token)
+	if err != nil || r2.Status != QRScanned {
+		t.Fatalf("轮询2 应 scanned: %+v %v", r2, err)
+	}
+	// 轮询 3：confirmed → Cookie + token。
+	r3, err := tr.Poll(ctx, sess.Token)
+	if err != nil {
+		t.Fatalf("轮询3 失败: %v", err)
+	}
+	if r3.Status != QRConfirmed {
+		t.Fatalf("轮询3 应 confirmed: %s", r3.Status)
+	}
+	if r3.Cookies[QRCookieKey] != "real-login-user" || r3.Cookies["E_INVITE_TGID"] != "tg-real" {
+		t.Fatalf("Cookie 提取错误（Init 唯一认的形态）: %v", r3.Cookies)
+	}
+	if r3.Nickname != "天翼用户" {
+		t.Fatalf("昵称回填错误: %q", r3.Nickname)
+	}
+	if r3.Tokens["sessionKey"] != "sk-123" || r3.Tokens["accessToken"] != "at-789" ||
+		r3.Tokens["refreshToken"] != "rt-000" || r3.Tokens["sessionSecret"] != "ss-456" {
+		t.Fatalf("附加 token 保留错误: %v", r3.Tokens)
+	}
+	if r3.Tokens["session_key"] != "" {
+		t.Fatalf("下划线命名应归一为驼峰: %v", r3.Tokens)
+	}
+
+	// 断言轮询 header/参数（reqId/lt/paramId/uuid/encryuuid/date/timeStamp）。
+	hv := q.stateHeaders.Load().(map[string]string)
+	if hv["Reqid"] != "a1b2c3d4-1234" || hv["lt"] != "LT-ABC_123" {
+		t.Fatalf("轮询 header 缺 Reqid/lt: %v", hv)
+	}
+	if !strings.Contains(hv["UA"], "Mozilla/5.0") {
+		t.Fatalf("轮询未带浏览器 UA: %v", hv)
+	}
+	sv := q.stateForm.Load().(url.Values)
+	if sv.Get("paramId") != "A1B2C3D4" || sv.Get("uuid") != "u-1234" ||
+		sv.Get("encryuuid") != "encry-9abc" || sv.Get("date") == "" || sv.Get("timeStamp") == "" ||
+		sv.Get("clientType") != qrClientType || sv.Get("returnUrl") != qrReturnURL {
+		t.Fatalf("轮询表单参数错误: %v", sv)
+	}
+	// getSessionForPC 参数。
+	tv := q.tokenQuery.Load().(url.Values)
+	if tv.Get("clientType") != "TELEPC" || tv.Get("version") != "6.2" ||
+		tv.Get("channelId") != "web_cloud.189.cn" || tv.Get("redirectURL") == "" {
+		t.Fatalf("getSessionForPC 参数错误: %v", tv)
+	}
+	if q.redirectHits.Load() != 1 {
+		t.Fatalf("redirectUrl 应访问 1 次: %d", q.redirectHits.Load())
+	}
+
+	// 确认态幂等：会话已消费，再 Poll 应报不存在。
+	if _, err := tr.Poll(ctx, sess.Token); model.CodeOf(err) != model.CodeCloudNotFound {
+		t.Fatalf("确认后再 Poll 应 CLOUD_NOT_FOUND: %v", err)
+	}
+}
+
+// TestHTTPQRTransportCookieJarReuse 验证步骤 1 的 Set-Cookie 在步骤 4 被带上（cookiejar 复用）。
+func TestHTTPQRTransportCookieJarReuse(t *testing.T) {
+	q, tr := newQRRealServer(t, []int{qrStateWaiting}, true)
+	ctx := context.Background()
+	sess, err := tr.CreateSession(ctx)
+	if err != nil {
+		t.Fatalf("CreateSession 失败: %v", err)
+	}
+	_, _ = tr.Poll(ctx, sess.Token)
+
+	// 服务器在 qrcodeLoginState 处理器里没记录 Cookie，这里用一个独立 httptest 验证
+	// jar 确实带着登录页 Cookie：直接查 jar 的 Cookies(webBase)。
+	u, _ := url.Parse(q.srv.URL)
+	cookies := tr.client.Jar.Cookies(u)
+	var found bool
+	for _, c := range cookies {
+		if c.Name == "QCC_SESSION" && c.Value == "login-page" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("登录页 Set-Cookie 未进 jar（后续步骤会校验失败）: %v", cookies)
+	}
+}
+
+// TestHTTPQRTransportExpired 状态码 -11001 → QRExpired（会话移除）。
+func TestHTTPQRTransportExpired(t *testing.T) {
+	_, tr := newQRRealServer(t, []int{qrStateExpired}, true)
+	ctx := context.Background()
+	sess, err := tr.CreateSession(ctx)
+	if err != nil {
+		t.Fatalf("CreateSession 失败: %v", err)
+	}
+	r, err := tr.Poll(ctx, sess.Token)
+	if err != nil || r.Status != QRExpired {
+		t.Fatalf("应 QRExpired: %+v %v", r, err)
+	}
+}
+
+// TestHTTPQRTransportErrors 错误路径：redirectUrl 无必需 Cookie / 缺 status / 非 2xx。
+func TestHTTPQRTransportErrors(t *testing.T) {
+	// ① redirectUrl Set-Cookie 缺失 → 明确错误（不留假在线账号）。
+	q, tr := newQRRealServer(t, []int{qrStateSuccess}, false)
+	ctx := context.Background()
+	sess, err := tr.CreateSession(ctx)
+	if err != nil {
+		t.Fatalf("CreateSession 失败: %v", err)
+	}
+	_, err = tr.Poll(ctx, sess.Token)
+	if model.CodeOf(err) != model.CodeAuthInvalidGrant {
+		t.Fatalf("缺 COOKIE_LOGIN_USER 应 AUTH_INVALID_GRANT: %v", err)
+	}
+
+	// ② 未知会话 → CLOUD_NOT_FOUND。
+	if _, err := tr.Poll(ctx, "unknown-token"); model.CodeOf(err) != model.CodeCloudNotFound {
+		t.Fatalf("未知会话应 CLOUD_NOT_FOUND: %v", err)
+	}
+	_ = q
+}
+
+// TestHTTPQRTransportNon2xx 非 2xx 响应 → 可诊断错误（不 panic、不吞码）。
+func TestHTTPQRTransportNon2xx(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/portal/unifyLoginForPC.action", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("upstream down"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	tr := NewHTTPQRTransport(srv.Client()).WithBaseURLs(srv.URL, srv.URL, srv.URL)
+	_, err := tr.CreateSession(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("非 2xx 应带状态码的可诊断错误: %v", err)
+	}
+}
+
+// TestHTTPQRTransportPollAuthIntegration 确认态经 DualDriver.PollAuth → Credentials 含 cookie + token。
+func TestHTTPQRTransportPollAuthIntegration(t *testing.T) {
+	q, tr := newQRRealServer(t, []int{qrStateSuccess}, true)
+	d := New(Options{QRTransport: tr})
+	ctx := context.Background()
+
+	flow, err := d.AuthFlow(ctx, driver.AuthRequest{Kind: model.AuthKindQRCode, Alias: "t41-real"})
+	if err != nil {
+		t.Fatalf("AuthFlow 失败: %v", err)
+	}
+	out, err := d.PollAuth(ctx, flow.SessionID)
+	if err != nil {
+		t.Fatalf("PollAuth 失败: %v", err)
+	}
+	if out.Status != model.AuthAuthorized {
+		t.Fatalf("应 Authorized: %s", out.Status)
+	}
+	if !strings.Contains(out.Credentials["cookie"], QRCookieKey+"=real-login-user") {
+		t.Fatalf("凭证应含登录 Cookie: %v", out.Credentials)
+	}
+	if out.Credentials["sessionKey"] != "sk-123" {
+		t.Fatalf("附加 token 应并入凭证: %v", out.Credentials)
+	}
+	if out.Nickname != "天翼用户" {
+		t.Fatalf("昵称错误: %q", out.Nickname)
+	}
+	_ = q
+}

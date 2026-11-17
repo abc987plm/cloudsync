@@ -111,6 +111,9 @@ func DefaultOptions() Options {
 	return Options{
 		PCFactory:  alistFaceFactory(func() alistdriver.Driver { return &cloud189pc.Cloud189PC{} }, capsPC()),
 		WebFactory: alistFaceFactory(func() alistdriver.Driver { return &cloud189.Cloud189{} }, capsWeb()),
+		// 生产默认走真实 HTTP 扫码（open.e.189.cn 5 端点）；测试/回放由
+		// Options.QRTransport 显式注入 SnapshotQRTransport 覆盖。
+		QRTransport: NewHTTPQRTransport(nil),
 	}
 }
 
@@ -265,7 +268,14 @@ func (d *DualDriver) PollAuth(ctx context.Context, sessionID string) (driver.Aut
 		}
 		out.Status = model.AuthAuthorized
 		out.Nickname = res.Nickname
+		// 主凭证是 Cookie（Init 唯一消费的形态）；getSessionForPC 的 token
+		// 作为附加凭证并入（不改 cookie 值），供未来 189pc token 面与诊断。
 		out.Credentials = map[string]string{"cookie": SerializeCookieString(res.Cookies)}
+		for k, v := range res.Tokens {
+			if k != "" && v != "" && k != "cookie" {
+				out.Credentials[k] = v
+			}
+		}
 		// 凭证已交出，立即销毁会话句柄（Poll 不可重复消费同一确认态）。
 		d.authMu.Lock()
 		delete(d.authFlows, sessionID)
