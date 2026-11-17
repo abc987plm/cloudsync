@@ -5,8 +5,9 @@
 //	GET  /auth/sessions/{sessionId} 单步推进 + 查询状态
 //
 // 账号创建复用既有 POST /accounts（body.authSessionId 契约已存在），
-// 不新增端点。凭证与二维码 PNG 原文均不出现在响应里：PNG 编成契约字段
-// qrPngBase64（前端 data URI），Credentials map 由 service 内部交给
+// 不新增端点。凭证与二维码 PNG 原文均不出现在响应里：PNG 按 openapi 语义
+// 编成裸 base64 的 qrPngBase64 字段（UI 侧自行拼 "data:image/png;base64,"
+// 前缀，schema 零改动），Credentials map 由 service 内部交给
 // CreateAccount 经 DPAPI 落库。
 package api
 
