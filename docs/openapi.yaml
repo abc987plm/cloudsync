@@ -47,6 +47,13 @@ info:
       （吃 ConfirmToken，STALE → `SYS_CONFIRM_STALE`）已在前版预置，本次按 T-16 实测口径
       核对无 Schema 改动；⑤路由主命名 `sync-roots`，`syncroots` 为派发别名
       （handler 内 dispatch，不单独占用路径、不在本文档另列）。
+      **T-40 驱动目录回写（主理人批准，2026-11-14）**：①`GET /drivers` 响应改 `CatalogPage`
+      （服务端 q/category/offset/limit 分页；元素 `CatalogDriver`，restrictedBadge/throttleVerdict
+      服务端预计算）；②能力矩阵路径改 `/drivers/capability-matrix`，响应 `{drivers:[MatrixRow],count}`；
+      ③`GET /compliance/source` 响应改 `ComplianceSourceView{sources,count}`（表为准 + Installed=false
+      补漏行），GET 免 CSRF；④`GET /accounts/{id}/spaces` 响应改 `AccountSpacesView`
+      （`AccountSpaceView` 补 mountMode/uploadAllowed）；⑤`POST /sync-roots` 400 面已含
+      `PARAM_FAMILY_RO`（P0-02 既有，本次核对无缺口）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
       `Capability` 增可选 `supportedDeltaKinds`。
@@ -313,10 +320,13 @@ paths:
   /drivers:
     get:
       tags: [accounts]
-      summary: 驱动清单与默认能力（含分级、可用性、风险与来源）
+      summary: 驱动目录（服务端分页，含分级、可用性、风险与来源）
       description: |
-        v1.1.0 起响应项为 `DriverDescriptor`（`DriverInfo` 的超集，旧字段全部保留）。
-        未安装的 `tier=optional` 驱动也会返回，`available=false` + `unavailableReason` 说明原因。
+        【T-40 实测口径回写 2026-11-14，主理人批准】响应由数组改为 `CatalogPage`
+        （服务端分页，首屏 50 条、单页上限 200；零构建 UI 不做虚拟滚动）。元素为
+        `CatalogDriver`，`restrictedBadge` / `throttleVerdict` 由**服务端预计算**，
+        UI 直接渲染，禁止前端二次判定（三态详见 model.ThrottleVerdict）。
+        未安装的 `tier=optional` 驱动也会返回，`available=false` + `unavailableReason` / `installHint` 说明原因。
       parameters:
         - name: tier
           in: query
@@ -333,6 +343,14 @@ paths:
         - name: availableOnly
           in: query
           schema: { type: integer, enum: [0, 1], default: 0 }
+        - name: offset
+          in: query
+          description: 起始偏移（默认 0，负数为 0）
+          schema: { type: integer, default: 0, minimum: 0 }
+        - name: limit
+          in: query
+          description: 单页条数（默认 50，上限 200；超限钳制）
+          schema: { type: integer, default: 50, maximum: 200 }
       responses:
         "200":
           description: OK
@@ -343,9 +361,7 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data:
-                        type: array
-                        items: { $ref: "#/components/schemas/DriverDescriptor" }
+                      data: { $ref: "#/components/schemas/CatalogPage" }
 
   /drivers/{driveId}/capabilities:
     get:
@@ -2549,10 +2565,14 @@ paths:
   /compliance/source:
     get:
       tags: [system]
-      summary: 开源合规信息（AGPL-3.0 义务 O-3 的机器可读入口）
+      summary: 开源合规来源台账（AGPL-3.0 义务 O-3 的机器可读入口）
       description: |
-        返回本构建的许可证、版本、Corresponding Source 获取方式与校验值。
+        返回 `ComplianceSourceView{sources[], count}`：注册表 Provenance（Matrix）与
+        `driver_sources` 表的**双读合并**——以驱动 ID 为键、表行覆盖来源字段，
+        仅在注册表出现的驱动始终输出（元数据桩也有源码入口，AGPL 义务不因未接入而豁免），
+        `Installed=false` 的表行补漏行（T-40 合并规则）。
         「设置→关于」「关于页」「Web UI 常驻角标」三处入口都读这个端点（增量设计 §3.10 O-3）。
+        **GET 安全方法，CSRF 中间件豁免**（§12.1 全局约定）。
       responses:
         "200":
           description: OK
@@ -2563,12 +2583,17 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { $ref: "#/components/schemas/ComplianceSource" }
+                      data: { $ref: "#/components/schemas/ComplianceSourceView" }
 
   /accounts/{id}/spaces:
     get:
       tags: [accounts]
-      summary: 账号下的并列空间（个人云/家庭云等），含各空间配额与能力
+      summary: 账号下的并列空间（个人云/家庭云等），含只读态与挂载模式
+      description: |
+        【T-40 实测口径回写】响应由数组改为 `AccountSpacesView{accountId, source, spaces[]}`。
+        `source=store` 表示缓存命中（Spaces 持久化的唯一读路径），`source=driver` 表示实时探测
+        并尽力回填；元素 `AccountSpaceView` 在 `AccountSpace` 之上补 `mountMode`（readonly → `ro`）
+        与 `uploadAllowed`（bidir/up_only 可用），供多空间账号页与家庭云只读强制点使用。
       parameters:
         - $ref: "#/components/parameters/AccountId"
         - name: refresh
@@ -2585,9 +2610,7 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data:
-                        type: array
-                        items: { $ref: "#/components/schemas/AccountSpace" }
+                      data: { $ref: "#/components/schemas/AccountSpacesView" }
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
@@ -2631,23 +2654,16 @@ paths:
         "429": { $ref: "#/components/responses/RateLimited" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
-  /capability-matrix:
+  /drivers/capability-matrix:
     get:
       tags: [accounts]
-      summary: 跨驱动／跨账号能力矩阵（含每项「不支持」的替代方案文案）
+      summary: 跨驱动能力矩阵（注册表稳定直出，含每项「不支持」的替代方案文案）
+      description: |
+        【T-40 实测口径回写 2026-11-14】路径由 `/capability-matrix` 调整为
+        `/drivers/capability-matrix`（与 `GET /drivers` 同族），旧路径已移除。
+        响应为 `{drivers: [MatrixRow], count}`：按 tier → id 稳定序，无账号上下文即可渲染；
+        `MatrixRow.throttleVerdict` 由服务端预计算（与目录页同一判定，杜绝双实现）。
       parameters:
-        - name: accountIds
-          in: query
-          description: 逗号分隔的账号 ID，最多 5 个；空 = 全部账号
-          schema: { type: string }
-        - name: driveIds
-          in: query
-          description: 逗号分隔的驱动 ID；空 = 全部驱动
-          schema: { type: string }
-        - name: includeUnavailable
-          in: query
-          description: 1 = 包含未安装/不可用的驱动（UI 用于展示「可安装」）
-          schema: { type: integer, enum: [0, 1], default: 0 }
       responses:
         "200":
           description: OK
@@ -2661,9 +2677,8 @@ paths:
                       data:
                         type: object
                         properties:
-                          rows: { type: array, items: { $ref: "#/components/schemas/CapabilityRow" } }
-                          generatedAt: { type: integer, format: int64 }
-        "503": { $ref: "#/components/responses/DriverPanic" }
+                          drivers: { type: array, items: { $ref: "#/components/schemas/MatrixRow" } }
+                          count: { type: integer }
 
 components:
   securitySchemes:
@@ -3533,6 +3548,48 @@ components:
 
     # ==================== v1.1.0 追加的 schema ====================
 
+    CatalogDriver:
+      type: object
+      description: T-40 驱动目录行（CatalogPage 的元素；字段以 service.CatalogDriver 为准）
+      properties:
+        id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        tier: { type: string, enum: [core, optional, experimental] }
+        category:
+          type: string
+          enum: [domestic_main, domestic_other, international, selfhosted, experimental]
+        authKinds:
+          type: array
+          items: { type: string, enum: [QRCode, OAuthCode, BasicAuth, BearerToken, CookieString] }
+        searchKeys: { type: array, items: { type: string }, description: 搜索键（中文名/英文名/ID/拼音首字母） }
+        homepage: { type: string }
+        riskLevel: { type: string, enum: [low, medium, high] }
+        accessMode: { type: string, enum: [official_api, qr_oauth, private_client, cookie_web, standard_protocol] }
+        protocolContract: { type: string, enum: [public, community_verified, undocumented] }
+        license: { type: string }
+        origin: { type: string }
+        multiSpace: { type: boolean }
+        available: { type: boolean, description: false = 仅元数据桩（目录可见但点不动） }
+        unavailableReason:
+          type: string
+          nullable: true
+          enum: [not_in_this_build, breaker_open, needs_update, plugin_not_installed]
+        installHint: { type: string, nullable: true }
+        restrictedBadge: { type: boolean, description: 服务端预计算（riskLevel=high → true） }
+        throttleVerdict: { $ref: "#/components/schemas/ThrottleVerdict" }
+        caps: { $ref: "#/components/schemas/Capability" }
+
+    CatalogPage:
+      type: object
+      description: T-40 驱动目录的服务端分页响应（零构建 UI 不做虚拟滚动）
+      properties:
+        drivers: { type: array, items: { $ref: "#/components/schemas/CatalogDriver" } }
+        total: { type: integer }
+        offset: { type: integer }
+        limit: { type: integer }
+        hasMore: { type: boolean }
+
     DriverDescriptor:
       type: object
       description: |
@@ -3710,6 +3767,57 @@ components:
 
     # DriverHost schema 已于 1.2.0 删除：驱动宿主不再存在，
     # 其可观测面并入 DriverDescriptor.health 与 DriverDetail.breakerState。
+
+    ThrottleVerdict:
+      type: string
+      enum: [unknown, unrestricted, throttled]
+      description: |
+        限速徽标三态（T-40 服务端预计算，UI 直渲染、零推断词）。
+        MembershipProbeable=false → 恒 unknown（连 ExpectedSpeedBps 都不读）。
+
+    MatrixRow:
+      type: object
+      description: GET /drivers/capability-matrix 的一行（注册表 Matrix 直出）
+      properties:
+        id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        tier: { type: string, enum: [core, optional, experimental] }
+        category:
+          type: string
+          enum: [domestic_main, domestic_other, international, selfhosted, experimental]
+        riskLevel: { type: string, enum: [low, medium, high] }
+        accessMode: { type: string }
+        protocolContract: { type: string, enum: [public, community_verified, undocumented] }
+        license: { type: string }
+        origin: { type: string }
+        multiSpace: { type: boolean }
+        metadataOnly: { type: boolean }
+        throttleVerdict: { $ref: "#/components/schemas/ThrottleVerdict" }
+        caps: { $ref: "#/components/schemas/Capability" }
+
+    ComplianceSourceView:
+      type: object
+      description: GET /compliance/source 响应体（T-40 双读合并结果）
+      properties:
+        sources: { type: array, items: { $ref: "#/components/schemas/ComplianceSource" } }
+        count: { type: integer }
+
+    AccountSpaceView:
+      allOf:
+        - $ref: "#/components/schemas/AccountSpace"
+        - type: object
+          properties:
+            mountMode: { type: string, enum: [rw, ro], description: readonly 空间恒 ro（强制点③） }
+            uploadAllowed: { type: boolean, description: bidir/up_only 为 true }
+
+    AccountSpacesView:
+      type: object
+      description: GET /accounts/{id}/spaces 响应体（T-40 多空间账号页）
+      properties:
+        accountId: { type: string }
+        source: { type: string, enum: [store, driver], description: store=缓存命中；driver=实时探测回填 }
+        spaces: { type: array, items: { $ref: "#/components/schemas/AccountSpaceView" } }
 
     CapabilityRow:
       type: object
