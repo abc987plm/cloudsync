@@ -28,11 +28,9 @@ import (
 	"github.com/cloudsync/drive/internal/driver"
 
 	// 驱动注册副作用：与生产二进制完全一致 —— all 是唯一注册点
-	//（mock/webdav 经 init() 自注册），alist 派生驱动由装配层显式注册桩
-	//（与生产 app 装配一致，见 RegisterStubs 的说明）。
+	//（mock/webdav 经 init() 自注册，alist 派生驱动的元数据桩由 all 的
+	// init() 显式注册，见 all.go）。
 	_ "github.com/cloudsync/drive/internal/driver/all"
-
-	"github.com/cloudsync/drive/internal/driver/alistadapter"
 )
 
 // provenanceDoc 是 driver-provenance.yaml 的解析结果。
@@ -86,10 +84,9 @@ func main() {
 
 	failures := []string{}
 	warnings := []string{}
-	// 与生产装配一致：先注册 alist 派生驱动的元数据桩。
-	if err := alistadapter.DefaultRegistryStubs(); err != nil {
-		failures = append(failures, "元数据桩注册失败: "+err.Error())
-	}
+	// 元数据桩已由 driver/all 的 init() 注册（import 副作用即生产装配语义），
+	// 此处不再重复调用 DefaultRegistryStubs —— 全局注册表是进程单例，
+	// 二次注册会触发防撞 panic 语义。
 	doc := readProvenanceDoc("docs/driver-provenance.yaml")
 
 	// ---- ① 注册表 ↔ YAML 交叉校验 ----
