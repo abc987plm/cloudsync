@@ -186,19 +186,22 @@ func (r *Registry) NewRaw(id string) (Driver, error) {
 
 // MatrixRow 是能力矩阵的一行（GET /drivers/capability-matrix 的数据单元）。
 type MatrixRow struct {
-	ID           string           `json:"id"`
-	Name         string           `json:"name"`
-	Version      string           `json:"version"`
-	Tier         Tier             `json:"tier"`
-	Category     Category         `json:"category"`
-	RiskLevel    string           `json:"riskLevel"`
-	AccessMode   string           `json:"accessMode"`
-	Contract     string           `json:"protocolContract"`
-	License      string           `json:"license"`
-	Origin       string           `json:"origin"`
-	MultiSpace   bool             `json:"multiSpace"`
-	MetadataOnly bool             `json:"metadataOnly"`
-	Caps         model.Capability `json:"caps"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Version      string   `json:"version"`
+	Tier         Tier     `json:"tier"`
+	Category     Category `json:"category"`
+	RiskLevel    string   `json:"riskLevel"`
+	AccessMode   string   `json:"accessMode"`
+	Contract     string   `json:"protocolContract"`
+	License      string   `json:"license"`
+	Origin       string   `json:"origin"`
+	MultiSpace   bool     `json:"multiSpace"`
+	MetadataOnly bool     `json:"metadataOnly"`
+	// ThrottleVerdict 是限速徽标三态（服务端预计算：Capability.ThrottleVerdict(false)，
+	// 矩阵 UI 直接渲染，杜绝前端再造判定逻辑；目录页无账号上下文 isMember 恒 false）。
+	ThrottleVerdict model.ThrottleVerdict `json:"throttleVerdict"`
+	Caps            model.Capability      `json:"caps"`
 }
 
 // Matrix 导出能力矩阵（按 tier → id 排序，输出稳定）。
@@ -221,7 +224,10 @@ func (r *Registry) Matrix() []MatrixRow {
 			Origin:       string(d.Meta.Provenance.Origin),
 			MultiSpace:   d.Caps.SupportsMultiSpace,
 			MetadataOnly: d.MetadataOnly,
-			Caps:         d.Caps,
+			// ThrottleVerdict(false)：矩阵是账号无关的目录面，
+			// isMember 恒 false（不可探测驱动短路返回 unknown）。
+			ThrottleVerdict: d.Caps.ThrottleVerdict(false),
+			Caps:            d.Caps,
 		})
 	}
 	tierRank := map[Tier]int{TierCore: 0, TierOptional: 1, TierExperimental: 2}

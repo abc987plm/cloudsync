@@ -32,4 +32,9 @@ func init() {
 	if err := alist189dual.Register(driver.Default()); err != nil {
 		panic("driver/all: 天翼云盘驱动注册失败: " + err.Error())
 	}
+	// T-40：驱动目录候选池（76 个元数据桩，§5.2 口径漏斗的「候选」层）。
+	// 目录里能看到但点不动；重复 ID 会被跳过（真实驱动优先）。
+	if err := RegisterCatalog(driver.Default()); err != nil {
+		panic("driver/all: 驱动目录候选池注册失败: " + err.Error())
+	}
 }
