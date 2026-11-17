@@ -20,17 +20,29 @@ import (
 
 // Event 是一条待推送的通知事件（M2 事件面）。
 type Event struct {
-	// Kind 是事件类型（如 "conflict_burst"）；调用方约定，包内不约束枚举。
+	// Kind 是事件类型；包内约束本文件登记的枚举（T-39 起收敛，防 typo）。
 	Kind string
 	// Title 是通知标题（单行摘要）。
 	Title string
 	// Body 是通知正文（可含聚合明细）。
 	Body string
-	// Data 是结构化附加数据（如 rootID、冲突文件数）。
+	// Data 是结构化附加数据（如 rootID、冲突文件数、accountId）。
 	Data map[string]any
 	// At 是事件时刻（Unix ms）；0 表示 Emit 时补齐。
 	At int64
 }
+
+// 事件类型（T-15 冲突面 + T-39 凭证面；UI/推送渠道按 Kind 分支）。
+const (
+	// KindConflictBurst 是冲突副本爆炸的聚合通知（T-15）。
+	KindConflictBurst = "conflict_burst"
+	// KindCredentialCaptcha 是云端要求人工验证（单次）。
+	KindCredentialCaptcha = "credential_captcha"
+	// KindCredentialProbePaused 是探测暂停（验证码窗口超限/连续失败/协议变更）。
+	KindCredentialProbePaused = "credential_probe_paused"
+	// KindCredentialNeedReauth 是凭证失效需重新授权。
+	KindCredentialNeedReauth = "credential_need_reauth"
+)
 
 // Sink 是通知的出口（系统通知 / WebSocket / 内存环……）。
 type Sink interface {

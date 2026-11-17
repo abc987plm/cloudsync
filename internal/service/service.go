@@ -19,8 +19,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/cloudsync/drive/internal/authprobe"
 	"github.com/cloudsync/drive/internal/driver"
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/notify"
 	"github.com/cloudsync/drive/internal/secret"
 	"github.com/cloudsync/drive/internal/store"
 	"github.com/cloudsync/drive/internal/transport"
@@ -36,6 +38,10 @@ type Options struct {
 	Registry *driver.Registry
 	// SpoolDir 是上传暂存目录（必填，调用方保证已创建）。
 	SpoolDir string
+	// Notifier 是通知器（nil = 仅日志）。
+	Notifier *notify.Notifier
+	// ProbePolicy 覆盖探测策略（nil = authprobe.DefaultPolicy）。
+	ProbePolicy *authprobe.Policy
 }
 
 // Service 是业务层聚合。
@@ -44,9 +50,10 @@ type Service struct {
 	reg    *driver.Registry
 	engine *transport.Engine
 
-	mu      sync.Mutex
-	drivers map[string]driver.Driver // accountID → 已 Init 的实例
-	fan     *Broadcaster             // 事件扇出器（惰性创建，见 broadcaster.go）
+	mu        sync.Mutex
+	drivers   map[string]driver.Driver // accountID → 已 Init 的实例
+	fan       *Broadcaster             // 事件扇出器（惰性创建，见 broadcaster.go）
+	probeLoop *authprobe.Loop          // 探测循环（惰性构造，见 probe.go）
 
 	spoolAbs string // 暂存目录绝对路径（惰性缓存）
 }

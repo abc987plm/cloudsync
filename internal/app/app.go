@@ -22,6 +22,7 @@ import (
 	_ "github.com/cloudsync/drive/internal/driver/all"
 	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/notify"
 	"github.com/cloudsync/drive/internal/secret"
 	"github.com/cloudsync/drive/internal/service"
 	"github.com/cloudsync/drive/internal/store"
@@ -223,6 +224,7 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 		Store:    st,
 		Secrets:  sec,
 		SpoolDir: spoolDir,
+		Notifier: notify.New(notify.NewMemorySink(256)),
 	})
 	if err != nil {
 		_ = a.closeAll(context.Background())
@@ -306,6 +308,8 @@ func (a *App) Start(ctx context.Context) error {
 		a.svc.EventLoop(ctx)
 		// 启动清扫：上次进程残留的孤儿暂存文件（活任务的除外）。
 		a.svc.SweepSpool(ctx)
+		// 探测循环（T-39）：SessionCookie 型账号的凭证存活周期探测。
+		a.svc.StartProbeLoop(ctx)
 	}
 	port, err := a.server.Start(ctx)
 	if err != nil {

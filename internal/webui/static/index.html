@@ -153,11 +153,12 @@ function renderAccounts() {
   const rows = state.accounts.map(a => `
     <tr>
       <td>${esc(a.alias)}</td><td>${esc(a.driveId)}</td>
-      <td><span class="badge ${a.status==="normal"?"b-ok":"b-warn"}">${esc(a.status)}</span></td>
+      <td><span class="badge ${a.status==="normal"?"b-ok":"b-warn"}">${esc(accStatusLabel(a.status))}${acc.paused ? " · 已暂停探测" : ""}</span></td>
       <td>${a.quotaTotal > 0 ? fmtSize(a.quotaUsed) + " / " + fmtSize(a.quotaTotal) : "-"}</td>
-      <td class="muted">${a.quotaFetchedAt ? fmtTime(a.quotaFetchedAt) : "未探测"}</td>
+      <td class="muted">${a.lastAuthProbeAt ? fmtTime(a.lastAuthProbeAt) : "未探测"}</td>
       <td><div class="actions">
         <button class="ghost" onclick="testAccount('${a.id}')">测试</button>
+        <button class="ghost" onclick="probeAccount('${a.id}')">探测</button>
         <button class="danger" onclick="delAccount('${a.id}')">删除</button>
       </div></td>
     </tr>`).join("");
@@ -195,6 +196,38 @@ $("#form-account").addEventListener("submit", async ev => {
 async function testAccount(id) {
   try { await api("POST", "/accounts/" + id + "/test"); await loadAccounts(); }
   catch (e) { alert("测试失败：" + e.message); await loadAccounts(); }
+}
+/* ---------- 凭证探测文案（T-39；webui 零构建，文案进本文件） ---------- */
+const ACC_STATUS = {
+  normal: "正常", restricted: "受限（退避中）", need_reauth: "需重新登录",
+  disabled: "已停用", network_error: "网络错误", captcha_required: "需人工验证",
+  temp_blocked: "临时限制", protocol_changed: "服务变更"
+};
+const ACC_CRED = {
+  refresh_token: "自动刷新", static_secret: "静态凭据", session_cookie: "会话 Cookie（主动探测）"
+};
+const PROBE_VERDICT = {
+  ok: "存活", expired: "已过期", invalid_grant: "授权已失效",
+  captcha_required: "需人工验证", temp_blocked: "临时封禁",
+  protocol_changed: "协议已变更", net_error: "网络异常"
+};
+const CREDENTIAL_ERR_COPY = {
+  AUTH_CAPTCHA_REQUIRED: "云端要求人工验证：请在浏览器完成验证后点「探测」",
+  LIMIT_TEMP_BLOCKED: "触发临时限制：请按提示等待后重试",
+  AUTH_EXPIRED: "登录状态已过期：请重新登录",
+  AUTH_INVALID_GRANT: "账号在其他设备登录或密码已变更：请重新登录"
+};
+function accStatusLabel(s) { return ACC_STATUS[s] || s || "未知"; }
+function probeVerdictLabel(v) { return PROBE_VERDICT[v] || v || "未分类"; }
+async function probeAccount(id) {
+  try {
+    const v = await api("POST", "/accounts/" + id + "/probe");
+    const r = v.result || {};
+    const copy = r.errorCode && CREDENTIAL_ERR_COPY[r.errorCode]
+      ? CREDENTIAL_ERR_COPY[r.errorCode] : ("探测结论：" + probeVerdictLabel(r.verdict));
+    alert(copy + (v.paused ? "\n（自动探测已暂停：" + (v.pauseReason || "") + "）" : ""));
+    await loadAccounts();
+  } catch (e) { alert("探测失败：" + e.message); await loadAccounts(); }
 }
 async function delAccount(id) {
   if (!confirm("删除账号会一并删除其配置与凭证（云端文件不受影响）。确定？")) return;

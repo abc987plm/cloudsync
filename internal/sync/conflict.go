@@ -615,7 +615,7 @@ func (s *ConflictService) Detect(ctx context.Context, root *model.SyncRoot,
 		// 聚合通知恰好一条：只有计数首次跨过阈值的这一次触发（第 4 次起 cnt>3 不再发）。
 		if cnt == ConflictBurstThreshold && s.opts.Notifier != nil {
 			s.opts.Notifier.Emit(ctx, notify.Event{
-				Kind:  "conflict_burst",
+				Kind:  notify.KindConflictBurst,
 				Title: "冲突过多，已切换为手动处理",
 				Body: fmt.Sprintf("%s 在 24 小时内发生 %d 次冲突，暂停自动生成冲突副本，等待人工裁决。",
 					rel, cnt),

@@ -115,6 +115,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("PATCH "+prefix+"/accounts/{id}", s.handleUpdateAccount)
 	mux.HandleFunc("DELETE "+prefix+"/accounts/{id}", s.handleDeleteAccount)
 	mux.HandleFunc("POST "+prefix+"/accounts/{id}/test", s.handleTestAccount)
+	mux.HandleFunc("GET "+prefix+"/accounts/{id}/probe", s.handleGetProbeStatus)
+	mux.HandleFunc("POST "+prefix+"/accounts/{id}/probe", s.handleTriggerProbe)
 	// 文件
 	mux.HandleFunc("GET "+prefix+"/files", s.handleListFiles)
 	mux.HandleFunc("GET "+prefix+"/files/stat", s.handleStatFile)
