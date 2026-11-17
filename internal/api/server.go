@@ -109,6 +109,9 @@ func (s *Server) routes() {
 	}
 	// 驱动与账号
 	mux.HandleFunc("GET "+prefix+"/drivers", s.handleListDrivers)
+	// T-40：能力矩阵与合规来源（目录/矩阵/关于页三处源码入口的数据面）。
+	mux.HandleFunc("GET "+prefix+"/drivers/capability-matrix", s.handleCapabilityMatrix)
+	mux.HandleFunc("GET "+prefix+"/compliance/source", s.handleComplianceSource)
 	mux.HandleFunc("GET "+prefix+"/accounts", s.handleListAccounts)
 	mux.HandleFunc("POST "+prefix+"/accounts", s.handleCreateAccount)
 	mux.HandleFunc("GET "+prefix+"/accounts/{id}", s.handleGetAccount)
@@ -117,6 +120,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+prefix+"/accounts/{id}/test", s.handleTestAccount)
 	mux.HandleFunc("GET "+prefix+"/accounts/{id}/probe", s.handleGetProbeStatus)
 	mux.HandleFunc("POST "+prefix+"/accounts/{id}/probe", s.handleTriggerProbe)
+	// T-40：账号并列根（多空间账号页 + mount 只读判定）。
+	mux.HandleFunc("GET "+prefix+"/accounts/{id}/spaces", s.handleAccountSpaces)
 	// 文件
 	mux.HandleFunc("GET "+prefix+"/files", s.handleListFiles)
 	mux.HandleFunc("GET "+prefix+"/files/stat", s.handleStatFile)

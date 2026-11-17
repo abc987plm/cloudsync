@@ -5,18 +5,11 @@ package api
 import (
 	"net/http"
 
-	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/service"
 )
 
-// handleListDrivers GET /drivers（账号添加页的驱动目录）。
-func (s *Server) handleListDrivers(w http.ResponseWriter, r *http.Request) {
-	if s.svc == nil {
-		WriteError(w, r, model.E(model.CodeSysInternal, "服务层未装配"))
-		return
-	}
-	WriteOK(w, r, s.svc.ListDrivers())
-}
+// handleListDrivers GET /drivers 已迁至 handlers_catalog.go（T-40：
+// 目录检索 + 服务端分页 + 服务端预计算角标）。
 
 // handleListAccounts GET /accounts。
 func (s *Server) handleListAccounts(w http.ResponseWriter, r *http.Request) {

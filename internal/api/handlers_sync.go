@@ -368,6 +368,16 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 强制点④（T-40）：只读空间拒绝 bidir/up_only 方向（PARAM_FAMILY_RO）。
+	// down_only 放行（家庭云下载合法）；空间解析失败时透传错误，
+	// 空间面未知则放行（写路径 GuardWrite 兜底，保证不误伤可用驱动）。
+	if derr := s.svc.ValidateDirectionForCloudPath(r.Context(), body.AccountID, cloudRel, body.Direction); derr != nil {
+		if model.CodeOf(derr) != model.CodeCloudNotFound {
+			WriteError(w, r, derr)
+			return
+		}
+	}
+
 	// 草稿 root（M2 约束：engine 固定 hydrate_on_open）。
 	draft := &model.SyncRoot{
 		ID:             uuid.NewString(),
@@ -449,6 +459,15 @@ func (s *Server) handleDirectionPreview(w http.ResponseWriter, r *http.Request, 
 	}
 	if body.DeletePolicy != "" && body.DeletePolicy.IsValid() {
 		root.DeletePolicy = body.DeletePolicy
+	}
+	// 强制点④（T-40）：切换预览同样校验只读空间的方向相容性。
+	if body.Direction != "" {
+		if perr := s.svc.ValidateDirectionForCloudPath(r.Context(), root.AccountID, root.CloudRelPath, root.Direction); perr != nil {
+			if model.CodeOf(perr) != model.CodeCloudNotFound {
+				WriteError(w, r, perr)
+				return
+			}
+		}
 	}
 	rc, err := s.syncReconciler()
 	if err != nil {

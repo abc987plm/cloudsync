@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/cloudsync/drive/internal/driver"
+	driverall "github.com/cloudsync/drive/internal/driver/all"
 	"github.com/cloudsync/drive/internal/driver/mock"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/secret"
@@ -45,6 +46,9 @@ type apiHarness struct {
 type harnessOptions struct {
 	// slowDownload 为 true 时，mock 驱动的 Download 每次先睡 3s（取消测试用）。
 	slowDownload bool
+	// fullCatalog 为 true 时在测试注册表上追加驱动目录候选池（T-40：
+	// 76 元数据桩 + mock = 77 行目录；隔离注册表，不污染全局）。
+	fullCatalog bool
 }
 
 // newHarness 构造环境并预置一个别名 acc1 的 mock 账号（经真实 CreateAccount 流程）。
@@ -73,6 +77,11 @@ func newHarness(t *testing.T, opt harnessOptions) *apiHarness {
 	}
 	if err := reg.RegisterDescriptor(desc); err != nil {
 		t.Fatalf("注册 mock 驱动失败: %v", err)
+	}
+	if opt.fullCatalog {
+		if err := driverall.RegisterCatalog(reg); err != nil {
+			t.Fatalf("注册驱动目录候选池失败: %v", err)
+		}
 	}
 
 	spool := filepath.Join(dir, "spool")
