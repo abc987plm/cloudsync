@@ -152,6 +152,16 @@ func (d *DualDriver) Init(ctx context.Context, cfg model.AccountConfig) error {
 	// protocol 锁定与上次协议由上层随账号行带进来（Settings 或 CapsOverride 之外的通道）；
 	// 接入时统一重新握手（凭证刚落库，面是新鲜的）。
 
+	// Cookie 串预校验（粘贴路径，AuthKindCookieString）：凭证明缺必需字段时
+	// 直接给出可操作错误（AUTH_INVALID_GRANT + 缺哪个字段），而不是两个协议
+	// 握手都失败后只剩一句笼统的「请重新授权」（P0 修复：用户"任何一个云盘都
+	// 不通"的排查诉求——报错必须能指出 Cookie 不完整）。
+	if cookieStr := cfg.Credentials["cookie"]; cookieStr != "" {
+		if _, err := ValidateCookieString(cookieStr); err != nil {
+			return err
+		}
+	}
+
 	var ready ProtocolState
 	// ① 189pc 握手。
 	if d.opts.PCFactory != nil {

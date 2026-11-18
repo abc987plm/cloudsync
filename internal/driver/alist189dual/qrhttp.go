@@ -194,7 +194,13 @@ func (t *HTTPQRTransport) CreateSession(ctx context.Context) (*QRSession, error)
 
 	// 3) image.do：图片字节填充 ImagePNG（UI 走 data URI，避免外链被拦）；
 	//    Content 保留图片 URL 作为「打不开时手动打开」兜底。
-	imageURL := t.authBase + "/api/logbox/oauth2/image.do?uuid=" + url.QueryEscape(uuidResp.EncodeUUID)
+	//
+	// 关键（P0 修复，2026-11-18）：getUUID.do 返回的 encodeuuid **本身已是
+	// URL 编码过的字符串**（形如 https%3A%2F%2Fopen.e.189.cn%2Fapi%2F...），
+	// 它就是 image.do 的合法 query 值，必须原样拼接。二次 QueryEscape 会让
+	// 服务端解出的内容残缺，二维码被渲染成截断的 "https://open.e.189.cn/api"，
+	// 用户扫码后跳错页面（gozxing 解码实证）。禁止对 encodeuuid 再做任何编码。
+	imageURL := t.authBase + "/api/logbox/oauth2/image.do?uuid=" + uuidResp.EncodeUUID
 	png, pngErr := t.doRead(ctx, http.MethodGet, imageURL, nil, nil, "image")
 	if pngErr != nil || len(png) == 0 {
 		// 图片 GET 失败不致命：Content 仍是图片 URL，UI 可回退外链。

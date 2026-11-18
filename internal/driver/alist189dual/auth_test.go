@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -209,4 +210,30 @@ func (s *stubConfirm) CreateSession(context.Context) (*QRSession, error) {
 
 func (s *stubConfirm) Poll(context.Context, string) (*QRPollResult, error) {
 	return &QRPollResult{Status: QRConfirmed, Cookies: s.cookies, Nickname: "n"}, nil
+}
+
+// TestInitCookiePreValidation 粘贴 Cookie 路径的 Init 预校验（P0）：
+// 缺 COOKIE_LOGIN_USER 时必须给出 AUTH_INVALID_GRANT + 明确字段名，
+// 而不是两个协议握手都失败后的笼统「请重新授权」。
+func TestInitCookiePreValidation(t *testing.T) {
+	d := New(Options{}) // 无工厂：预校验必须先于握手
+	err := d.Init(context.Background(), model.AccountConfig{
+		AccountID:   "acc-cookie-bad",
+		Credentials: map[string]string{"cookie": "SESSION_TOKEN=abc; OTHER=x"},
+	})
+	if model.CodeOf(err) != model.CodeAuthInvalidGrant {
+		t.Fatalf("应返回 AUTH_INVALID_GRANT: code=%v err=%v", model.CodeOf(err), err)
+	}
+	if !strings.Contains(err.Error(), QRCookieKey) {
+		t.Fatalf("报错必须点名缺失字段 %s: %v", QRCookieKey, err)
+	}
+
+	// 合法 Cookie 串通过预校验（随后因无工厂落入握手失败，证明预校验放行）。
+	err = d.Init(context.Background(), model.AccountConfig{
+		AccountID:   "acc-cookie-ok",
+		Credentials: map[string]string{"cookie": "COOKIE_LOGIN_USER=u1"},
+	})
+	if model.CodeOf(err) == model.CodeAuthInvalidGrant {
+		t.Fatalf("合法 Cookie 不应被预校验拒绝: %v", err)
+	}
 }

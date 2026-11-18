@@ -45,7 +45,17 @@ type qrRealServer struct {
 	// cookie 链路：登录页 Set-Cookie，redirectUrl 再 Set-Cookie。
 	loginCookieSet atomic.Int32
 	redirectHits   atomic.Int32
+	imageRawQuery  atomic.Value // string：image.do 请求行原始 RawQuery（双编码回归断言）
 }
+
+// P0 双编码回归基准（2026-11-18，gozxing 实证）：
+// 天翼真实 encodeuuid 本身已是 URL 编码串，直接作为 image.do 的 query 值。
+// 若被二次 QueryEscape，RawQuery 会变成 uuid=https%253A%252F...，
+// 二维码内容被渲染成截断的 "https://open.e.189.cn/api"（用户扫码跳错页）。
+const (
+	qrRealEncodeUUID = "https%3A%2F%2Fopen.e.189.cn%2Fapi%2Faccount%2FqrClinentLogin.do%3Fparas%3Dnew_uuid%7C8025431004"
+	qrRealDecodedURL = "https://open.e.189.cn/api/account/qrClinentLogin.do?paras=new_uuid|8025431004"
+)
 
 // newQRRealServer 装配 httptest；baseURL 注入 transport。
 func newQRRealServer(t *testing.T, states []int, setCookie bool) (*qrRealServer, *HTTPQRTransport) {
@@ -67,12 +77,13 @@ func newQRRealServer(t *testing.T, states []int, setCookie bool) (*qrRealServer,
 		_ = r.ParseForm()
 		q.getUUIDForm.Store(r.PostForm)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"uuid":"u-1234","encodeuuid":"enc-5678","encryuuid":"encry-9abc"}`))
+		_, _ = w.Write([]byte(`{"uuid":"u-1234","encodeuuid":"` + qrRealEncodeUUID + `","encryuuid":"encry-9abc"}`))
 	})
 
 	// 3) image.do：返回 PNG 魔数字节（生产版填充 ImagePNG）。
 	mux.HandleFunc("/api/logbox/oauth2/image.do", func(w http.ResponseWriter, r *http.Request) {
 		q.imageQuery.Store(r.URL.Query())
+		q.imageRawQuery.Store(r.URL.RawQuery)
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write([]byte{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A})
 	})
@@ -139,8 +150,9 @@ func TestHTTPQRTransportFullLoop(t *testing.T) {
 	if sess.Token == "" || sess.Content == "" {
 		t.Fatalf("会话缺 token/content: %+v", sess)
 	}
-	if !strings.Contains(sess.Content, "image.do") || !strings.Contains(sess.Content, "enc-5678") {
-		t.Fatalf("Content 应是真实 image.do URL（含 encodeuuid）: %s", sess.Content)
+	// P0 双编码防线①：Content 必须以 encodeuuid **原值**结尾（不做任何再编码）。
+	if !strings.HasSuffix(sess.Content, "image.do?uuid="+qrRealEncodeUUID) {
+		t.Fatalf("Content 必须原样携带 encodeuuid（禁止二次编码）: %s", sess.Content)
 	}
 	if len(sess.ImagePNG) < 8 || sess.ImagePNG[1] != 'P' {
 		t.Fatalf("ImagePNG 应是真实 PNG 字节: %v", sess.ImagePNG)
@@ -157,10 +169,20 @@ func TestHTTPQRTransportFullLoop(t *testing.T) {
 	if uv.Get("appId") != qrAppID {
 		t.Fatalf("getUUID appId 错误: %v", uv)
 	}
-	// 断言 image.do URL 用 encodeuuid。
+	// P0 双编码防线②（字符串级）：线上 RawQuery 必须字面等于 "uuid="+encodeuuid。
+	// 二次 QueryEscape 会得到 uuid=https%253A%252F... → 此断言直接失败。
+	raw := q.imageRawQuery.Load().(string)
+	if raw != "uuid="+qrRealEncodeUUID {
+		t.Fatalf("image.do RawQuery 被二次编码: got=%q want=%q", raw, "uuid="+qrRealEncodeUUID)
+	}
+	// P0 双编码防线③（内容级）：服务端解码一次后必须是完整授权页 URL，
+	// 而非截断的 "https://open.e.189.cn/api"（用户实测跳错的地址）。
 	iv := q.imageQuery.Load().(url.Values)
-	if iv.Get("uuid") != "enc-5678" {
-		t.Fatalf("image.do uuid 应=encodeuuid: %v", iv)
+	if got := iv.Get("uuid"); got != qrRealDecodedURL {
+		t.Fatalf("image.do uuid 解码一次应为完整授权页 URL: got=%q want=%q", got, qrRealDecodedURL)
+	}
+	if got := iv.Get("uuid"); !strings.Contains(got, "qrClinentLogin.do") || got == "https://open.e.189.cn/api" {
+		t.Fatalf("二维码内容形态错误（截断/非授权页）: %q", got)
 	}
 
 	// 轮询 1：waiting。
