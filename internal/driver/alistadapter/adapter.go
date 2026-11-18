@@ -61,6 +61,11 @@ type Adapter struct {
 	now func() time.Time
 	// closed 标记是否已关闭。
 	closed bool
+	// idByPath 是「相对路径 → 驱动侧真实 ID」缓存（P0 九轮；ID 型驱动必需，
+	// 路径型驱动（rootID 为空）不参与）。重新 Init 时整体清空。
+	idByPath map[string]string
+	// rootID 是驱动声明的根目录 ID（alist Config().DefaultRoot；路径型驱动为空）。
+	rootID string
 }
 
 // New 创建未初始化的适配器。
@@ -124,6 +129,13 @@ func (a *Adapter) Init(ctx context.Context, cfg model.AccountConfig) error {
 	if err := d.Init(ctx); err != nil {
 		return mapError("Init", err)
 	}
+	// [P0 九轮] 初始化路径→ID 缓存：根 ID 取自驱动声明的 DefaultRoot
+	// （189pc = "-11"）。路径型驱动为空 → resolveObjID 直接回退"ID=路径"。
+	rootID := strings.TrimSpace(d.Config().DefaultRoot)
+	idByPath := map[string]string{}
+	if rootID != "" {
+		idByPath["/"] = rootID
+	}
 	hc, err := httpclient.New(httpclient.Config{
 		Mode:            cfg.ProxyMode,
 		ProxyURL:        cfg.ProxyURL,
@@ -140,6 +152,9 @@ func (a *Adapter) Init(ctx context.Context, cfg model.AccountConfig) error {
 	a.hc = hc
 	a.caps = caps
 	a.closed = false
+	// 重新 Init = 新会话：旧 ID 一律作废（绝不跨会话复用）。
+	a.idByPath = idByPath
+	a.rootID = rootID
 	a.mu.Unlock()
 	// 旧实例不在此处 Drop：上层 Close 负责释放，避免重入竞态。
 	return nil
@@ -195,7 +210,11 @@ func (a *Adapter) Probe(ctx context.Context, spaceID string) (model.Capability, 
 		return cached, nil
 	}
 	// 探活：List 根目录（任何可列驱动的最便宜请求）。
-	if _, err := d.List(ctx, dirObj(""), alistmodel.ListArgs{}); err != nil {
+	rootObj, rerr := a.makeDirObj(ctx, "")
+	if rerr != nil {
+		return model.Capability{}, rerr
+	}
+	if _, err := d.List(ctx, rootObj, alistmodel.ListArgs{}); err != nil {
 		return model.Capability{}, mapError("Probe", err)
 	}
 	caps := probeCapability(cached, d)
@@ -251,7 +270,11 @@ func (a *Adapter) AuthProbe(ctx context.Context) (*model.AuthProbeResult, error)
 		return nil, err
 	}
 	start := a.now()
-	_, lerr := d.List(ctx, dirObj(""), alistmodel.ListArgs{})
+	rootObj, rerr := a.makeDirObj(ctx, "")
+	if rerr != nil {
+		return nil, rerr
+	}
+	_, lerr := d.List(ctx, rootObj, alistmodel.ListArgs{})
 	latency := int(a.now().Sub(start).Milliseconds())
 	res := &model.AuthProbeResult{HTTPStatus: 200, LatencyMs: latency}
 	if lerr == nil {
@@ -294,10 +317,17 @@ func (a *Adapter) List(ctx context.Context, dir model.CloudPath, page model.Page
 	if page.Cursor != "" {
 		return &model.ListResult{Entries: []model.CloudEntry{}, Total: 0, HasMore: false}, nil
 	}
-	objs, lerr := d.List(ctx, dirObj(dir.CloudString()), alistmodel.ListArgs{})
+	rel := dir.CloudString()
+	dirObject, rerr := a.makeDirObj(ctx, rel)
+	if rerr != nil {
+		return nil, rerr
+	}
+	objs, lerr := d.List(ctx, dirObject, alistmodel.ListArgs{})
 	if lerr != nil {
 		return nil, mapError("List", lerr)
 	}
+	// 缓存子项 (路径 → 驱动 ID)：后续 List/Stat/Move/Delete 直接命中。
+	a.cacheChildren(rel, objs)
 	entries := make([]model.CloudEntry, 0, len(objs))
 	for _, o := range objs {
 		if o == nil {
@@ -364,7 +394,10 @@ func (a *Adapter) Mkdir(ctx context.Context, dir model.CloudPath, name string) (
 	if a.cfg.Readonly {
 		return nil, model.E(model.CodePermReadonly, "账号为只读")
 	}
-	parent := dirObj(dir.CloudString())
+	parent, rerr := a.makeDirObj(ctx, dir.CloudString())
+	if rerr != nil {
+		return nil, rerr
+	}
 	switch impl := d.(type) {
 	case alistdriver.MkdirResult:
 		o, merr := impl.MakeDir(ctx, parent, name)
@@ -401,41 +434,51 @@ func (a *Adapter) Move(ctx context.Context, from, to model.CloudPath) error {
 	if srcRel == dstRel {
 		return nil // 自移动视为成功（幂等）
 	}
+	srcObj, rerr := a.makeObj(ctx, srcRel)
+	if rerr != nil {
+		return rerr
+	}
 	sameDir := from.Parent().CloudString() == to.Parent().CloudString()
 	if sameDir {
 		switch impl := d.(type) {
 		case alistdriver.RenameResult:
-			o, rerr := impl.Rename(ctx, dirObj(srcRel), to.Base())
+			o, rerr := impl.Rename(ctx, srcObj, to.Base())
 			if rerr != nil {
 				return mapError("Rename", rerr)
 			}
 			_ = o
+			a.renameCacheEntry(srcRel, to)
 			return nil
 		case alistdriver.Rename:
-			if rerr := impl.Rename(ctx, dirObj(srcRel), to.Base()); rerr != nil {
+			if rerr := impl.Rename(ctx, srcObj, to.Base()); rerr != nil {
 				return mapError("Rename", rerr)
 			}
+			a.renameCacheEntry(srcRel, to)
 			return nil
 		default:
 			return model.ErrUnsupported
 		}
 	}
 	// 跨目录：alist Move 保留原名，目标名不同需先 Move 再 Rename。
-	dstDir := dirObj(to.Parent().CloudString())
+	dstDir, derr := a.makeDirObj(ctx, to.Parent().CloudString())
+	if derr != nil {
+		return derr
+	}
 	switch impl := d.(type) {
 	case alistdriver.MoveResult:
-		o, merr := impl.Move(ctx, dirObj(srcRel), dstDir)
+		o, merr := impl.Move(ctx, srcObj, dstDir)
 		if merr != nil {
 			return mapError("Move", merr)
 		}
 		_ = o
 	case alistdriver.Move:
-		if merr := impl.Move(ctx, dirObj(srcRel), dstDir); merr != nil {
+		if merr := impl.Move(ctx, srcObj, dstDir); merr != nil {
 			return mapError("Move", merr)
 		}
 	default:
 		return model.ErrUnsupported
 	}
+	a.renameCacheEntry(srcRel, to)
 	if from.Base() != to.Base() {
 		return a.Move(ctx, to.Parent().Join(from.Base()), to)
 	}
@@ -451,16 +494,23 @@ func (a *Adapter) Copy(ctx context.Context, from, to model.CloudPath) error {
 	if a.cfg.Readonly {
 		return model.E(model.CodePermReadonly, "账号为只读")
 	}
-	dstDir := dirObj(to.Parent().CloudString())
+	dstDir, derr := a.makeDirObj(ctx, to.Parent().CloudString())
+	if derr != nil {
+		return derr
+	}
+	srcObj, rerr := a.makeObj(ctx, from.CloudString())
+	if rerr != nil {
+		return rerr
+	}
 	switch impl := d.(type) {
 	case alistdriver.CopyResult:
-		_, cerr := impl.Copy(ctx, dirObj(from.CloudString()), dstDir)
+		_, cerr := impl.Copy(ctx, srcObj, dstDir)
 		if cerr != nil {
 			return mapError("Copy", cerr)
 		}
 		return nil
 	case alistdriver.Copy:
-		if cerr := impl.Copy(ctx, dirObj(from.CloudString()), dstDir); cerr != nil {
+		if cerr := impl.Copy(ctx, srcObj, dstDir); cerr != nil {
 			return mapError("Copy", cerr)
 		}
 		return nil
@@ -486,9 +536,14 @@ func (a *Adapter) Delete(ctx context.Context, p model.CloudPath, opts driver.Del
 	if !ok {
 		return model.ErrUnsupported
 	}
-	if rerr := r.Remove(ctx, dirObj(rel)); rerr != nil {
+	obj, derr := a.makeObj(ctx, rel)
+	if derr != nil {
+		return derr
+	}
+	if rerr := r.Remove(ctx, obj); rerr != nil {
 		return mapError("Delete", rerr)
 	}
+	a.forgetCacheEntry(rel)
 	return nil
 }
 
@@ -511,7 +566,10 @@ func (a *Adapter) Upload(ctx context.Context, sess driver.UploadSession, r io.Re
 		pfn := progressFn(sess.Size, sess.Progress)
 		progress = alistdriver.UpdateProgress(pfn)
 	}
-	dstDir := dirObj(sess.Path.Parent().CloudString())
+	dstDir, derr := a.makeDirObj(ctx, sess.Path.Parent().CloudString())
+	if derr != nil {
+		return nil, derr
+	}
 	switch impl := d.(type) {
 	case alistdriver.PutResult:
 		o, perr := impl.Put(ctx, dstDir, fs, progress)
@@ -616,10 +674,17 @@ func (a *Adapter) resolveLink(ctx context.Context, d alistdriver.Driver, p model
 	if rel == "" || strings.HasSuffix(rel, "/") {
 		return nil, model.E(model.CodeParamInvalid, "下载目标不得为目录: %s", p.String())
 	}
-	// 先 Stat 拿身份（CloudID），失败退化为路径合成对象。
-	var fileObj alistmodel.Obj = dirObj(rel)
+	// 先 Stat 拿身份（CloudID）；失败退化为按路径解析的驱动 ID 对象
+	// （P0 九轮：ID 型驱动不能再拿路径冒充 ID）。
+	var fileObj alistmodel.Obj
 	if st, serr := a.Stat(ctx, p); serr == nil {
 		fileObj = entryToObj(*st, rel)
+	} else {
+		o, oerr := a.makeObj(ctx, rel)
+		if oerr != nil {
+			return nil, oerr
+		}
+		fileObj = o
 	}
 	lk, lerr := d.Link(ctx, fileObj, alistmodel.LinkArgs{})
 	if lerr != nil {

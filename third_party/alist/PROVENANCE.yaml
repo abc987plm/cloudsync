@@ -76,7 +76,9 @@ modifications:
       request() 请求级诊断日志（DEBUG 成功/WARN 失败：URL/状态/耗时/params 长度/
       头名列表/响应体前 500 字；敏感值仅前 8 位+长度）与 sessionSecret 长度守卫
       （<16 字节时 EncryptParams 的 sessionSecret[:16] 会 panic，前置报可诊断错误）；
-      Init 预置 token 时记录 sessionKey/sessionSecret 长度。
+      Init 预置 token 时记录 sessionKey/sessionSecret 长度。P0 九轮追加：Init 对
+      order_by/order_direction 空值补驱动默认（filename/asc）——适配层无 UI 表单
+      默认值，空 orderBy 会触发天翼 listFiles "InternalError"。
       白名单第⑤类（T-36 裁决的最小上游补丁，附 init_token_test.go 回归）。
     files: [drivers/189pc/meta.go, drivers/189pc/driver.go, drivers/189pc/utils.go]
 

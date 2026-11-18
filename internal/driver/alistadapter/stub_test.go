@@ -53,20 +53,27 @@ func TestObjToEntryHashPriority(t *testing.T) {
 }
 
 func TestDirObjNormalization(t *testing.T) {
-	root := dirObj("")
-	if root.Path != "/" || root.Name != "/" || !root.IsFolder {
-		t.Errorf("根目录对象: %+v", root)
+	// P0 九轮：dirObj 的 ID 由解析层提供（ID 型驱动 != 路径）；空 ID 回落路径。
+	root := dirObj("", "")
+	if root.Path != "/" || root.Name != "/" || !root.IsFolder || root.ID != "/" {
+		t.Errorf("根目录对象（空 ID 回落路径）: %+v", root)
 	}
-	sub := dirObj("docs/sub")
-	if sub.Path != "docs/sub" || sub.Name != "sub" {
+	if got := dirObj("", "-11"); got.ID != "-11" {
+		t.Errorf("根目录对象（驱动 ID）: %+v", got)
+	}
+	sub := dirObj("docs/sub", "888")
+	if sub.Path != "docs/sub" || sub.Name != "sub" || sub.ID != "888" {
 		t.Errorf("子目录对象: %+v", sub)
 	}
-	if joinRel(dirObj("docs"), "a.txt") != "docs/a.txt" {
-		t.Errorf("joinRel 子目录: %q", joinRel(dirObj("docs"), "a.txt"))
+	if joinRel(dirObj("docs", "7"), "a.txt") != "docs/a.txt" {
+		t.Errorf("joinRel 子目录: %q", joinRel(dirObj("docs", "7"), "a.txt"))
 	}
 	// 根目录（"/"） denormalize 后为空，拼接结果即子名本身（adapter 风格）。
-	if joinRel(dirObj(""), "a.txt") != "a.txt" {
-		t.Errorf("joinRel 根目录: %q", joinRel(dirObj(""), "a.txt"))
+	if joinRel(dirObj("", "-11"), "a.txt") != "a.txt" {
+		t.Errorf("joinRel 根目录: %q", joinRel(dirObj("", "-11"), "a.txt"))
+	}
+	if joinRelStr("/", "a.txt") != "a.txt" || joinRelStr("docs", "b") != "docs/b" {
+		t.Error("joinRelStr 拼接错误")
 	}
 }
 

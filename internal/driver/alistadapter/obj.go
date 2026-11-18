@@ -68,20 +68,34 @@ func entryToObj(e model.CloudEntry, rel string) *alistmodel.Object {
 
 // dirObj 合成"目录"对象供 List/Mkdir/Move 的父目录参数使用。
 //
-// 账号根约定为 "/"：多数 alist 驱动把根当作路径处理（DefaultRoot 是
-// 云盘侧的根 ID，由驱动内部解析），这里的 "/" 是"账号内相对路径"的根。
-func dirObj(rel string) *alistmodel.Object {
+// id 是**驱动侧真实 ID**（P0 九轮根因修复）：alist 驱动分两族——路径型
+// （WebDAV：ID=路径）与 ID 型（189pc：根 = DefaultRoot "-11"，子目录 =
+// 云盘数字 ID）。此前 ID 直接填路径，对 ID 型驱动必然 "InternalError"。
+// 调用方必须先经 Adapter.resolveObjID 把相对路径解析为 ID 再传入。
+func dirObj(rel, id string) *alistmodel.Object {
 	p := normalizeRel(rel)
 	name := path.Base(p)
 	if p == "/" {
 		name = "/"
 	}
+	if id == "" {
+		id = p // 路径型驱动的兜底（resolveObjID 已保证此处对 ID 型驱动非空）
+	}
 	return &alistmodel.Object{
-		ID:       p,
+		ID:       id,
 		Path:     p,
 		Name:     name,
 		IsFolder: true,
 	}
+}
+
+// joinRelStr 把父目录路径（归一化形态 "/" 或 "/a/b"）与子名拼成新路径。
+func joinRelStr(parentRel, name string) string {
+	base := denormalizeRel(normalizeRel(parentRel))
+	if base == "" {
+		return name
+	}
+	return base + "/" + name
 }
 
 // joinRel 把父目录对象与子名拼成归一化相对路径。

@@ -72,6 +72,16 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 		y.RootFolderID = "-11"
 	}
 
+	// [CloudSync 本地补丁，P0 九轮] 排序参数兜底：本产品经适配层装配无 UI
+	// 表单默认值，Addition 里 order_by/order_direction 可能是空串 → listFiles
+	// 带空 orderBy 会触发天翼 "InternalError"。此处补驱动默认值。
+	if strings.TrimSpace(y.OrderBy) == "" {
+		y.OrderBy = "filename"
+	}
+	if strings.TrimSpace(y.OrderDirection) == "" {
+		y.OrderDirection = "asc"
+	}
+
 	// 限制上传线程数
 	y.uploadThread, _ = strconv.Atoi(y.UploadThread)
 	if y.uploadThread < 1 || y.uploadThread > 32 {
