@@ -100,12 +100,39 @@ func MapBiz(bizCode string, httpStatus int) model.Code {
 //
 // bizCode 从响应体提取（外层 JSON 的任意 result/msg/code 字段）；
 // httpStatus 为 0 表示未拿到 HTTP 状态（纯网络错误 → NET_ 族，交给上层既有映射）。
+//
+// P0 防线（2026-11-18）：bizCode 为空且 cause 非 nil 时，**不得**把它降级成
+// 默认的 NET_RESET——那是"业务码解析失败"的兜底，会把真实错误码吞掉。
+// 此时直接采用 cause 的错误码，message 携带底层错误文本，保证上游可诊断
+// （此前把 err.Error() 当响应体喂给 ExtractBizCode 必然解析失败，最终只剩
+// 一条 "qr_poll: " 空消息）。
 func WrapBizError(op string, bizCode string, httpStatus int, cause error) *model.AppError {
 	code := MapBiz(bizCode, httpStatus)
 	if cause == nil {
 		return model.E(code, "%s: %s", op, bizCode)
 	}
+	if strings.TrimSpace(bizCode) == "" {
+		if c := model.CodeOf(cause); c != "" {
+			code = c // 用 cause 的真实错误码，绝不默认 NET_RESET
+		}
+		return model.Wrap(code, cause, "%s: %s", op, cause.Error())
+	}
 	return model.Wrap(code, cause, "%s: %s", op, bizCode)
+}
+
+// NormalizeAuthError 保证驱动授权面的错误不裸抛且保留真实原因（P0 双吞修复）。
+//
+// 入参已是 *AppError（或包装了 AppError）→ 原样返回（code+message 都不丢）；
+// 否则按 cause 的错误码包装，message 携带底层错误文本。
+// 注意：绝不把 err.Error()（错误文本）当作 HTTP 响应体喂给 ExtractBizCode。
+func NormalizeAuthError(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ae, ok := model.AsAppError(err); ok {
+		return ae
+	}
+	return model.Wrap(model.CodeOf(err), err, "%s: %s", op, err.Error())
 }
 
 // ExtractBizCode 从响应体提取业务码（宽松提取：result / code / errorCode 任一非零）。

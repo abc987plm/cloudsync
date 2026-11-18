@@ -24,11 +24,15 @@ package alist189dual
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
+	"html"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -278,17 +282,17 @@ func (t *HTTPQRTransport) Poll(ctx context.Context, token string) (*QRPollResult
 		t.dropSession(token)
 		return &QRPollResult{Status: QRExpired}, nil
 	case qrStateSuccess:
-		// 5) 成功：GET redirectUrl 让服务端 Set-Cookie → 从 jar 导出 Cookie（Init 唯一认的形态）。
+		// 5) 确认态：双路径取凭证（P0 二轮重写，2026-11-18）。
+		// 真实天翼流程是 POST getSessionForPC.action 换 sessionKey 并让服务端
+		// 经共享 jar 落 Cookie；GET redirectUrl 只在 jar 仍缺登录 Cookie 时回退。
 		if stateResp.RedirectURL == "" {
 			return nil, model.E(model.CodeCloudBusinessUnmapped,
 				"扫码成功但响应缺 redirectUrl（无法取得登录 Cookie）")
 		}
-		cookies, cerr := t.exchangeCookies(ctx, sess, stateResp.RedirectURL)
+		cookies, tokens, cerr := t.confirmLogin(ctx, stateResp.RedirectURL)
 		if cerr != nil {
 			return nil, cerr
 		}
-		// 附加 token（sessionKey/accessToken 等）：当前 Init 不消费，保留供未来 token 面/诊断。
-		tokens := t.fetchTokens(ctx, sess, stateResp.RedirectURL)
 
 		t.mu.Lock()
 		sess.consumed = true
@@ -307,51 +311,56 @@ func (t *HTTPQRTransport) Poll(ctx context.Context, token string) (*QRPollResult
 	}
 }
 
-// exchangeCookies GET redirectUrl（跟随重定向），从共享 cookiejar 导出 Cookie map。
-func (t *HTTPQRTransport) exchangeCookies(ctx context.Context, sess *qrHTTPSession, redirectURL string) (map[string]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, redirectURL, nil)
-	if err != nil {
-		return nil, model.Wrap(model.CodeParamInvalid, err, "构造 redirectUrl 请求失败")
-	}
-	req.Header.Set("User-Agent", qrBrowserUA)
-	req.Header.Set("Referer", t.authBase)
-	resp, err := t.client.Do(req)
-	if err != nil {
-		return nil, model.Wrap(model.CodeNetReset, err, "访问 redirectUrl 取登录 Cookie 失败")
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, qrMaxPNG))
-	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, model.E(model.CodeCloudBusinessUnmapped,
-			"redirectUrl 返回 HTTP %d（取 Cookie 失败）", resp.StatusCode)
+// confirmLogin 确认态取凭证：路径 A（POST getSessionForPC）为主，
+// 路径 B（GET redirectUrl）仅在 A 后 jar 仍缺 COOKIE_LOGIN_USER 时回退，
+// 合并时 A 优先。任何失败都给出可诊断的错误（脱敏）。
+func (t *HTTPQRTransport) confirmLogin(ctx context.Context, redirectURL string) (
+	map[string]string, map[string]string, error) {
+
+	// ---- 路径 A（主）：POST api.cloud.189.cn/getSessionForPC.action ----
+	// redirectURL 作为 query 参数（原值，经 encodeValues 单次编码）；服务端
+	// 除返回 token 外，还会经 Set-Cookie 在共享 jar 落 .189.cn 域 Cookie。
+	aStatus, aBody, aErr := t.fetchSessionForPC(ctx, redirectURL)
+	tokens := parseSessionTokens(aBody)
+	cookiesA := t.cookiesFromJar(redirectURL)
+
+	// ---- 路径 B（回退）：仅当 jar 缺登录 Cookie 时 GET redirectUrl ----
+	var bErr error
+	cookiesB := map[string]string{}
+	if cookiesA[QRCookieKey] == "" {
+		cookiesB, bErr = t.getRedirectAndExportJar(ctx, redirectURL)
 	}
 
-	// 从 jar 导出当前域 Cookie（cloud.189.cn / .189.cn 均覆盖）。
-	jar := t.client.Jar
-	out := map[string]string{}
-	if jar != nil {
-		for _, raw := range []string{t.webBase, redirectURL} {
-			u, uerr := url.Parse(raw)
-			if uerr != nil {
-				continue
-			}
-			for _, c := range jar.Cookies(u) {
-				if c.Value != "" {
-					out[c.Name] = c.Value
-				}
-			}
-		}
+	// 合并：A 优先（同名键取 A）。
+	final := make(map[string]string, len(cookiesA)+len(cookiesB))
+	for k, v := range cookiesB {
+		final[k] = v
 	}
-	if out[QRCookieKey] == "" {
-		return nil, model.E(model.CodeAuthInvalidGrant,
-			"redirectUrl 后 Cookie 缺少必需字段 %s（got=%d 个 Cookie），无法接入", QRCookieKey, len(out))
+	for k, v := range cookiesA {
+		final[k] = v
 	}
-	return out, nil
+
+	// 诊断日志（INFO；cookie 只记名字，值一律脱敏）。
+	slog.Default().Info("qr.confirm",
+		"redirect_url", redactURL(redirectURL),
+		"path_a_status", aStatus,
+		"path_a_err", errStrOf(aErr),
+		"path_a_keys", sortedKeys(tokens),
+		"path_b_err", errStrOf(bErr),
+		"cookie_names", cookieNames(final),
+		"has_login_user", final[QRCookieKey] != "",
+	)
+
+	if final[QRCookieKey] == "" {
+		return nil, tokens, model.E(model.CodeAuthInvalidGrant,
+			"扫码已确认但未取得登录 Cookie（缺少 %s）：redirect_url=%s；路径A=getSessionForPC status=%d body=%q；路径B=%v；jar cookie 名字=%v",
+			QRCookieKey, redactURL(redirectURL), aStatus, truncForErr(aBody), errStrOf(bErr), cookieNames(final))
+	}
+	return final, tokens, nil
 }
 
-// fetchTokens 调 getSessionForPC.action 拿 sessionKey/accessToken 等附加凭证。
-// 失败不阻断授权（主凭证是 Cookie）；返回的 map 兼容驼峰/下划线命名。
-func (t *HTTPQRTransport) fetchTokens(ctx context.Context, sess *qrHTTPSession, redirectURL string) map[string]string {
+// fetchSessionForPC 执行路径 A：POST getSessionForPC.action（诊断需要状态码+响应体）。
+func (t *HTTPQRTransport) fetchSessionForPC(ctx context.Context, redirectURL string) (int, []byte, error) {
 	q := url.Values{
 		"redirectURL": {redirectURL},
 		"clientType":  {"TELEPC"},
@@ -360,19 +369,140 @@ func (t *HTTPQRTransport) fetchTokens(ctx context.Context, sess *qrHTTPSession, 
 		"rand":        {strconv.FormatInt(t.now().UnixMilli(), 10)},
 	}
 	endpoint := t.apiBase + "/getSessionForPC.action?" + encodeValues(q)
-	body, err := t.doRead(ctx, http.MethodPost, endpoint, nil, map[string]string{
+	return t.doFetch(ctx, http.MethodPost, endpoint, map[string]string{
 		"User-Agent": qrBrowserUA,
 		"Referer":    t.webBase,
-	}, "getSessionForPC")
-	if err != nil {
+	})
+}
+
+// parseSessionTokens 解析 getSessionForPC 响应里的 token（JSON 优先，XML 兜底；
+// 驼峰/蛇形键均兼容，驼峰优先——见 normalizeTokenMap）。
+func parseSessionTokens(body []byte) map[string]string {
+	if len(body) == 0 {
 		return map[string]string{}
 	}
 	var raw map[string]any
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return map[string]string{}
+	if err := json.Unmarshal(body, &raw); err == nil {
+		if out := normalizeTokenMap(raw); len(out) > 0 {
+			return out
+		}
 	}
-	// 归一化是确定性的：驼峰键优先，蛇形键永不覆盖（详见 normalizeTokenMap）。
-	return normalizeTokenMap(raw)
+	// XML 兜底：<sessionKey>/<accessToken>/<refreshToken>/<loginName>…（扁平结构）。
+	var x struct {
+		SessionKey    string `xml:"sessionKey"`
+		SessionSecret string `xml:"sessionSecret"`
+		AccessToken   string `xml:"accessToken"`
+		RefreshToken  string `xml:"refreshToken"`
+		LoginName     string `xml:"loginName"`
+	}
+	if err := xml.Unmarshal(body, &x); err == nil {
+		out := map[string]string{}
+		for k, v := range map[string]string{
+			"sessionKey": x.SessionKey, "sessionSecret": x.SessionSecret,
+			"accessToken": x.AccessToken, "refreshToken": x.RefreshToken,
+			"loginName": x.LoginName,
+		} {
+			if v != "" {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	return map[string]string{}
+}
+
+// normalizeRedirectURL 规范化 redirectUrl：① HTML 实体（&amp;）解码；
+// ② 相对路径用 webBase 拼成绝对 URL（否则 http.Client 报 unsupported protocol scheme）。
+func (t *HTTPQRTransport) normalizeRedirectURL(raw string) string {
+	u := html.UnescapeString(strings.TrimSpace(raw))
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return u
+	}
+	if parsed.IsAbs() {
+		return u
+	}
+	base, berr := url.Parse(t.webBase)
+	if berr != nil {
+		return u
+	}
+	return base.ResolveReference(parsed).String()
+}
+
+// getRedirectAndExportJar 执行路径 B：GET redirectUrl（规范化 + 跟重定向），
+// 从共享 jar 导出 Cookie。返回 jar 内容不受"是否含登录 Cookie"影响（由调用方裁决）。
+func (t *HTTPQRTransport) getRedirectAndExportJar(ctx context.Context, redirectURL string) (map[string]string, error) {
+	target := t.normalizeRedirectURL(redirectURL)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return map[string]string{}, model.Wrap(model.CodeParamInvalid, err,
+			"构造 redirectUrl 请求失败（target=%s）", redactURL(target))
+	}
+	req.Header.Set("User-Agent", qrBrowserUA)
+	req.Header.Set("Referer", t.authBase)
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return map[string]string{}, model.Wrap(model.CodeNetReset, err,
+			"访问 redirectUrl 失败（target=%s）", redactURL(target))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, qrMaxPNG))
+	_ = resp.Body.Close()
+	cookies := t.cookiesFromJar(target)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return cookies, model.E(model.CodeCloudBusinessUnmapped,
+			"redirectUrl 返回 HTTP %d（target=%s）", resp.StatusCode, redactURL(target))
+	}
+	return cookies, nil
+}
+
+// cookiesFromJar 从共享 cookiejar 导出 .189.cn 各域 Cookie（同名后写覆盖）。
+func (t *HTTPQRTransport) cookiesFromJar(extraURL string) map[string]string {
+	out := map[string]string{}
+	jar := t.client.Jar
+	if jar == nil {
+		return out
+	}
+	bases := []string{t.webBase, t.authBase, t.apiBase, "https://cloud.189.cn"}
+	if extraURL != "" {
+		bases = append(bases, extraURL)
+	}
+	for _, raw := range bases {
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		for _, c := range jar.Cookies(u) {
+			if c.Value != "" {
+				out[c.Name] = c.Value
+			}
+		}
+	}
+	return out
+}
+
+// doFetch 执行请求并返回（状态码, 响应体, error）。
+// 与 doRead 的区别：非 2xx 不短路，body 原样返回供错误诊断（前 200 字符入 message）。
+func (t *HTTPQRTransport) doFetch(ctx context.Context, method, endpoint string,
+	headers map[string]string) (int, []byte, error) {
+
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+	if err != nil {
+		return 0, nil, model.Wrap(model.CodeParamInvalid, err, "构造请求失败")
+	}
+	req.Header.Set("User-Agent", qrBrowserUA)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return 0, nil, model.Wrap(model.CodeNetReset, err, "请求 getSessionForPC 失败")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return resp.StatusCode, body, model.Wrap(model.CodeNetReset, rerr, "读取 getSessionForPC 响应失败")
+	}
+	return resp.StatusCode, body, nil
 }
 
 // dropSession 移除会话（过期/确认）。
@@ -415,6 +545,45 @@ func (t *HTTPQRTransport) doRead(ctx context.Context, method, endpoint string,
 			"%s: HTTP %d（body=%s）", op, resp.StatusCode, truncForErr(raw))
 	}
 	return raw, nil
+}
+
+// ---- 诊断小工具（P0：错误必须可诊断，敏感值一律脱敏）----
+
+// redactURL 脱敏 URL：保留 scheme/host/path，query/fragment 整体隐去。
+func redactURL(raw string) string {
+	u, err := url.Parse(html.UnescapeString(strings.TrimSpace(raw)))
+	if err != nil || u.Host == "" {
+		return "(不可解析)"
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return u.Scheme + "://" + u.Host + u.Path + "?…"
+	}
+	return u.Scheme + "://" + u.Host + u.Path
+}
+
+// errStrOf 错误文本（nil 为空串）。
+func errStrOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// sortedKeys 返回 map 键的稳定排序切片（诊断日志确定性）。
+func sortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// cookieNames 返回 Cookie 的**名字**列表（值一律不外泄）。
+func cookieNames(cookies map[string]string) []string {
+	return sortedKeys(cookies)
 }
 
 // ---- 小工具 ----

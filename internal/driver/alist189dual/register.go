@@ -264,7 +264,10 @@ func (d *DualDriver) PollAuth(ctx context.Context, sessionID string) (driver.Aut
 	}
 	res, err := tr.Poll(ctx, sessionID)
 	if err != nil {
-		return driver.AuthSession{}, WrapBizError("qr_poll", ExtractBizCode([]byte(err.Error())), 0, err)
+		// P0：err 已是 AppError 时原样透传（code+message 不丢）；否则按 cause 码包装
+		// 并携带底层文本。绝不再对 err.Error() 做 ExtractBizCode（必然解析失败 →
+		// 空业务码 → NET_RESET → 用户只看到一条 "qr_poll: " 空消息）。
+		return driver.AuthSession{}, NormalizeAuthError("qr_poll", err)
 	}
 	out := driver.AuthSession{SessionID: sessionID, Status: model.AuthPending}
 	switch res.Status {

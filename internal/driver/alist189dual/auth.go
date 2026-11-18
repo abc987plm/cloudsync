@@ -12,8 +12,6 @@ package alist189dual
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"time"
 
 	"github.com/cloudsync/drive/internal/model"
@@ -117,7 +115,9 @@ func RunQRSession(ctx context.Context, tr QRTransport, pollInterval, maxDur time
 
 	sess, err := tr.CreateSession(ctx)
 	if err != nil {
-		return nil, WrapBizError("qr_create", ExtractBizCode([]byte(errText(err))), 0, err)
+		// P0：err 是 error 不是 HTTP 响应体——直接归一透传（保留 code+message），
+		// 不得再对 err.Error() 做 ExtractBizCode（必失败 → 空业务码 → NET_RESET）。
+		return nil, NormalizeAuthError("qr_create", err)
 	}
 	refreshed := 0
 	ticker := time.NewTicker(pollInterval)
@@ -253,9 +253,11 @@ func isSpaceASCII(c byte) bool {
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
 
+// errText 返回错误文本（P0：绝不用 errors.Unwrap——对未包装 error 返回 nil → "<nil>"，
+// 会把真实原因伪装成空串/空指针文本，双重吞错的另一半）。
 func errText(err error) string {
 	if err == nil {
 		return ""
 	}
-	return fmt.Sprintf("%v", errors.Unwrap(err))
+	return err.Error()
 }
