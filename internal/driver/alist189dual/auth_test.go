@@ -237,3 +237,54 @@ func TestInitCookiePreValidation(t *testing.T) {
 		t.Fatalf("合法 Cookie 不应被预校验拒绝: %v", err)
 	}
 }
+
+// TestValidateQRCookiesTable 会话 Cookie 双键放宽（P0 三轮）：
+// SSON（新版）/ COOKIE_LOGIN_USER（旧版）任一即通过；都缺报错点名字段。
+func TestValidateQRCookiesTable(t *testing.T) {
+	cases := []struct {
+		name    string
+		cookies map[string]string
+		wantOK  bool
+	}{
+		{"仅SSON_新版", map[string]string{"SSON": "s-1", "LT": "lt"}, true},
+		{"仅COOKIE_LOGIN_USER_旧版", map[string]string{"COOKIE_LOGIN_USER": "u-1"}, true},
+		{"两者都有", map[string]string{"SSON": "s", "COOKIE_LOGIN_USER": "u"}, true},
+		{"都缺", map[string]string{"GUID": "g", "JSESSIONID": "j"}, false},
+		{"空集合", map[string]string{}, false},
+		{"值为空视同缺失", map[string]string{"SSON": "", "COOKIE_LOGIN_USER": ""}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateQRCookies(tc.cookies)
+			if tc.wantOK && err == nil {
+				return
+			}
+			if !tc.wantOK && err == nil {
+				t.Fatal("应拒绝")
+			}
+			if tc.wantOK && err != nil {
+				t.Fatalf("应通过: %v", err)
+			}
+			// 缺会话字段的错误必须点名两个候选键（用户可操作提示）。
+			if len(tc.cookies) > 0 {
+				msg := err.Error()
+				for _, k := range QRCookieKeys {
+					if !strings.Contains(msg, k) {
+						t.Fatalf("错误未点名候选键 %s: %v", k, msg)
+					}
+				}
+			}
+			if model.CodeOf(err) != model.CodeAuthInvalidGrant {
+				t.Fatalf("错误码应为 AUTH_INVALID_GRANT: %v", model.CodeOf(err))
+			}
+		})
+	}
+}
+
+// TestSessionCookieKey SSON 优先命中（优先级序）。
+func TestSessionCookieKey(t *testing.T) {
+	k, ok := SessionCookieKey(map[string]string{"SSON": "s", "COOKIE_LOGIN_USER": "u"})
+	if !ok || k != "SSON" {
+		t.Fatalf("应优先命中 SSON: key=%q ok=%v", k, ok)
+	}
+}

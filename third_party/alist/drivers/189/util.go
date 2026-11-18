@@ -17,9 +17,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/core/driver"
 	"github.com/cloudsync/drive/third_party/alist/core/model"
+	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/pkg/utils"
 	myrand "github.com/cloudsync/drive/third_party/alist/pkg/utils/random"
 	"github.com/go-resty/resty/v2"
@@ -261,7 +261,7 @@ func (d *Cloud189) oldUpload(dstDir model.Obj, file model.FileStreamer) error {
 	if utils.Json.Get(res.Body(), "MD5").ToString() != "" {
 		return nil
 	}
-	log.Debugf(res.String())
+	log.Debugf("%s", res.String()) // [CloudSync] 修正非恒定格式串（go vet printf）
 	return errors.New(res.String())
 }
 

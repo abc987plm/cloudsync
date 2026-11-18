@@ -22,7 +22,6 @@ import (
 
 	"golang.org/x/sync/semaphore"
 
-	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/core/conf"
 	"github.com/cloudsync/drive/third_party/alist/core/driver"
 	"github.com/cloudsync/drive/third_party/alist/core/errs"
@@ -30,6 +29,7 @@ import (
 	"github.com/cloudsync/drive/third_party/alist/core/op"
 	"github.com/cloudsync/drive/third_party/alist/core/setting"
 	"github.com/cloudsync/drive/third_party/alist/core/stream"
+	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/pkg/errgroup"
 	"github.com/cloudsync/drive/third_party/alist/pkg/utils"
 
@@ -359,7 +359,7 @@ func (y *Cloud189PC) login() (err error) {
 		return &erron
 	}
 	if tokenInfo.ResCode != 0 {
-		err = fmt.Errorf(tokenInfo.ResMessage)
+		err = fmt.Errorf("%s", tokenInfo.ResMessage) // [CloudSync] 修正非恒定格式串（go vet printf）
 		return
 	}
 	y.tokenInfo = &tokenInfo

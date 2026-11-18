@@ -12,6 +12,7 @@ package alist189dual
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/cloudsync/drive/internal/model"
@@ -42,9 +43,26 @@ const (
 	QRExpired QRStatus = "-1"
 )
 
-// QRCookieKey 是登录成功后 Cookie 串的必需字段（缺失 = 会话不完整，
-// 后续请求必然 401，宁可接入失败也不留一个「看起来能用其实掉线」的账号）。
+// QRCookieKeys 是登录成功后 Cookie 串的**会话字段候选**（按优先级排列）。
+// 天翼的会话语义键名随版本变化：新版扫码/SSO 落 `SSON`，旧版 web 登录落
+// `COOKIE_LOGIN_USER`（P0 三轮实测：用户扫码确认后 jar 里仅 SSON 无 COOKIE_LOGIN_USER）。
+// 两者**任一**存在即视为会话已建立；都缺 = 会话不完整（后续请求必然 401，
+// 宁可接入失败也不留「看起来能用其实掉线」的账号）。
+// 保留为列表而非单键：天翼可能再次调整键名，命中记录（SessionCookieKey）可诊断。
+var QRCookieKeys = []string{"SSON", QRCookieKey}
+
+// QRCookieKey 是旧版 web 登录的会话键名（兼容保留；校验请用 QRCookieKeys/SessionCookieKey）。
 const QRCookieKey = "COOKIE_LOGIN_USER"
+
+// SessionCookieKey 返回命中的会话 Cookie 键名（按 QRCookieKeys 优先级）。
+func SessionCookieKey(cookies map[string]string) (string, bool) {
+	for _, k := range QRCookieKeys {
+		if cookies[k] != "" {
+			return k, true
+		}
+	}
+	return "", false
+}
 
 // QRSession 是 CreateSession 的返回（二维码面）。
 type QRSession struct {
@@ -165,14 +183,16 @@ func RunQRSession(ctx context.Context, tr QRTransport, pollInterval, maxDur time
 	}
 }
 
-// validateQRCookies 校验 Cookie 串必需字段（M6「Cookie 串必需字段校验」）。
+// validateQRCookies 校验 Cookie 串的会话字段（M6「Cookie 串必需字段校验」）。
+// 放宽口径（P0 三轮）：SSON / COOKIE_LOGIN_USER 任一存在即通过；都缺时报错点名两者。
 func validateQRCookies(cookies map[string]string) error {
 	if len(cookies) == 0 {
 		return model.E(model.CodeAuthInvalidGrant, "扫码成功但未取得登录 Cookie")
 	}
-	if cookies[QRCookieKey] == "" {
+	if _, ok := SessionCookieKey(cookies); !ok {
 		return model.E(model.CodeAuthInvalidGrant,
-			"登录 Cookie 缺少必需字段 %s（会话不完整，拒绝接入）", QRCookieKey)
+			"登录 Cookie 缺少会话字段（需要 %s 之一；会话不完整，拒绝接入）",
+			strings.Join(QRCookieKeys, " 或 "))
 	}
 	return nil
 }

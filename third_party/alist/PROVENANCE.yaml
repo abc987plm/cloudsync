@@ -47,6 +47,17 @@ modifications:
   - kind: gorm_model_prune
     desc: core/model 删除 role.go / user.go / sshkey.go（gorm 链，闭包不需要）
     files: [core/model/role.go, core/model/user.go, core/model/sshkey.go]
+  - kind: cookie_login_patch
+    desc: 【P0 扫码授权，2026-11-18】drivers/189/login.go 补上对 Addition.Cookie 的
+      消费（上游只有用户名密码一条登录路径；本产品扫码/粘贴授权拿到的凭证形态是
+      Cookie 串，经 alistadapter.credKeyAliases 映射到 Addition.Cookie）：Cookie 注入
+      resty 共享 jar（Domain 按目标主机作用域）+ 已登录判定改为路径包含 /web/main
+      （兼容 .action 变体）+ Cookie 存疑且无账号密码时返回可操作错误；登录面 base
+      URL 提取为包级变量（httptest 覆写）。drivers/189/driver.go 增测试标志字段
+      additionCookieUsed。另：drivers/189/util.go、drivers/189pc/utils.go 各修一处
+      go vet printf 非恒定格式串（上游既有，阻断 go test）。
+      白名单第⑤类（T-36 裁决的最小上游补丁，附 httptest 回归 login_cookie_test.go）。
+    files: [drivers/189/login.go, drivers/189/driver.go, drivers/189/util.go, drivers/189pc/utils.go]
 
 # 语义适配的落点：所有"alist 行为适配本项目契约"的代码都在适配层，
 # 不写入本树（铁律 §3.8.1）。

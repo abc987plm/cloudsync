@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/core/driver"
 	"github.com/cloudsync/drive/third_party/alist/core/model"
+	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/pkg/utils"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
@@ -19,6 +19,9 @@ type Cloud189 struct {
 	client     *resty.Client
 	rsa        Rsa
 	sessionKey string
+	// additionCookieUsed 标记本次 Init 是否消费了 Addition.Cookie（本地补丁；
+	// 测试断言用：证明 Cookie 注入路径真实生效）。
+	additionCookieUsed bool
 }
 
 func (d *Cloud189) Config() driver.Config {

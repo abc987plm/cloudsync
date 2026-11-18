@@ -324,10 +324,10 @@ func (t *HTTPQRTransport) confirmLogin(ctx context.Context, redirectURL string) 
 	tokens := parseSessionTokens(aBody)
 	cookiesA := t.cookiesFromJar(redirectURL)
 
-	// ---- 路径 B（回退）：仅当 jar 缺登录 Cookie 时 GET redirectUrl ----
+	// ---- 路径 B（回退）：仅当 jar 缺会话 Cookie（SSON/COOKIE_LOGIN_USER 皆无）时 GET redirectUrl ----
 	var bErr error
 	cookiesB := map[string]string{}
-	if cookiesA[QRCookieKey] == "" {
+	if _, ok := SessionCookieKey(cookiesA); !ok {
 		cookiesB, bErr = t.getRedirectAndExportJar(ctx, redirectURL)
 	}
 
@@ -341,6 +341,7 @@ func (t *HTTPQRTransport) confirmLogin(ctx context.Context, redirectURL string) 
 	}
 
 	// 诊断日志（INFO；cookie 只记名字，值一律脱敏）。
+	sessionKey, hasSession := SessionCookieKey(final)
 	slog.Default().Info("qr.confirm",
 		"redirect_url", redactURL(redirectURL),
 		"path_a_status", aStatus,
@@ -348,13 +349,15 @@ func (t *HTTPQRTransport) confirmLogin(ctx context.Context, redirectURL string) 
 		"path_a_keys", sortedKeys(tokens),
 		"path_b_err", errStrOf(bErr),
 		"cookie_names", cookieNames(final),
-		"has_login_user", final[QRCookieKey] != "",
+		"has_session_cookie", hasSession,
+		"session_cookie_key", sessionKey,
 	)
 
-	if final[QRCookieKey] == "" {
+	if _, ok := SessionCookieKey(final); !ok {
 		return nil, tokens, model.E(model.CodeAuthInvalidGrant,
-			"扫码已确认但未取得登录 Cookie（缺少 %s）：redirect_url=%s；路径A=getSessionForPC status=%d body=%q；路径B=%v；jar cookie 名字=%v",
-			QRCookieKey, redactURL(redirectURL), aStatus, truncForErr(aBody), errStrOf(bErr), cookieNames(final))
+			"扫码已确认但未取得登录会话 Cookie（需要 %s 之一）：redirect_url=%s；路径A=getSessionForPC status=%d body=%q；路径B=%v；jar cookie 名字=%v",
+			strings.Join(QRCookieKeys, " 或 "), redactURL(redirectURL), aStatus,
+			truncForErr(aBody), errStrOf(bErr), cookieNames(final))
 	}
 	return final, tokens, nil
 }

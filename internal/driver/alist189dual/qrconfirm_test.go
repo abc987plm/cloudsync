@@ -197,3 +197,46 @@ func TestNormalizeAuthErrorPassthrough(t *testing.T) {
 		t.Fatal("nil 应透传 nil")
 	}
 }
+
+// ⑧ SSON-only 确认（P0 三轮实测形态）：路径 A 只落 SSON（无 COOKIE_LOGIN_USER）→ 成功。
+func TestConfirmSSONOnly(t *testing.T) {
+	cs, _ := newConfirmServer(t)
+	// 路径 A 响应 Set-Cookie SSON（真实天翼扫码会话键名）。
+	mux := http.NewServeMux()
+	mux.HandleFunc("/getSessionForPC.action", func(w http.ResponseWriter, r *http.Request) {
+		cs.a.Add(1)
+		http.SetCookie(w, &http.Cookie{Name: "SSON", Value: "sson-abc", Path: "/"})
+		_, _ = w.Write([]byte(`<userSession><loginName>18900000000@189.cn</loginName><sessionKey>sk</sessionKey></userSession>`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	tr2 := NewHTTPQRTransport(srv.Client()).WithBaseURLs(srv.URL, srv.URL, srv.URL)
+
+	cookies, tokens, err := tr2.confirmLogin(context.Background(), srv.URL+"/web/main")
+	if err != nil {
+		t.Fatalf("SSON-only 应通过: %v", err)
+	}
+	if cookies["SSON"] != "sson-abc" {
+		t.Fatalf("SSON 未收入: %v", cookieNames(cookies))
+	}
+	if tokens["loginName"] != "18900000000@189.cn" {
+		t.Fatalf("XML token 解析失败: %v", tokens)
+	}
+	if cs.b.Load() != 0 {
+		t.Fatal("SSON 已命中时不应触发路径 B")
+	}
+}
+
+// ⑨ 双键都缺 → 错误点名 SSON 与 COOKIE_LOGIN_USER（可操作提示）。
+func TestConfirmErrorNamesBothKeys(t *testing.T) {
+	_, tr := newConfirmServer(t) // A/B 都不落会话 cookie
+	_, _, err := tr.confirmLogin(context.Background(), "https://cloud.189.cn/web/main")
+	if err == nil {
+		t.Fatal("双键都缺必须报错")
+	}
+	for _, k := range QRCookieKeys {
+		if !strings.Contains(err.Error(), k) {
+			t.Fatalf("错误必须点名 %s: %v", k, err)
+		}
+	}
+}
