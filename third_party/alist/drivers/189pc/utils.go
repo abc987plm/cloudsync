@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 	"unicode/utf8"
 
 	"golang.org/x/sync/semaphore"
@@ -119,6 +121,21 @@ func (y *Cloud189PC) EncryptParams(params Params, isFamily bool) string {
 func (y *Cloud189PC) request(url, method string, callback base.ReqCallback, params Params, resp interface{}, isFamily ...bool) ([]byte, error) {
 	req := y.getClient().R().SetQueryParams(clientSuffix())
 
+	// [CloudSync 本地补丁，P0 八轮] sessionSecret 长度守卫：EncryptParams 内部做
+	// sessionSecret[:16]，扫码 token 的 secret 若短于 16 字节会直接 panic。
+	// 这里前置检查并给出可诊断错误（绝不 panic，绝不静默错key）。
+	if params != nil {
+		secret := y.getTokenInfo().SessionSecret
+		if isBool(isFamily...) {
+			secret = y.getTokenInfo().FamilySessionSecret
+		}
+		if len(secret) < 16 {
+			return nil, fmt.Errorf(
+				"189pc sessionSecret 长度异常（%d<16，扫码 token 形态与密码登录不一致）：请重新授权",
+				len(secret))
+		}
+	}
+
 	// 设置params
 	paramsData := y.EncryptParams(params, isBool(isFamily...))
 	if paramsData != "" {
@@ -137,10 +154,38 @@ func (y *Cloud189PC) request(url, method string, callback base.ReqCallback, para
 	if resp != nil {
 		req.SetResult(resp)
 	}
+	startAt := time.Now()
 	res, err := req.Execute(method, url)
+	elapsedMs := time.Since(startAt).Milliseconds()
 	if err != nil {
+		log.Warnf("[189pc] %s %s transport_error elapsed=%dms err=%v",
+			method, url, elapsedMs, err)
 		return nil, err
 	}
+	// [CloudSync 本地补丁，P0 八轮] 请求级诊断（脱敏：SessionKey/Signature 仅
+	// 前 8 位+长度；params 只打长度；响应体前 500 字含 errorCode 时 WARN）。
+	diagBody := string(res.Body())
+	if len(diagBody) > 500 {
+		diagBody = diagBody[:500] + "…"
+	}
+	fullURL := url
+	if res.Request != nil && res.Request.URL != "" {
+		fullURL = res.Request.URL
+	}
+	headerNames := make([]string, 0, 6)
+	if res.Request != nil {
+		for k := range res.Request.Header {
+			headerNames = append(headerNames, k)
+		}
+		sortStringsInPlace(headerNames)
+	}
+	isErr := res.StatusCode() >= 400 || strings.Contains(diagBody, "errorCode")
+	logFn := log.Debugf
+	if isErr {
+		logFn = log.Warnf
+	}
+	logFn("[189pc] %s %s status=%d elapsed=%dms params_len=%d headers=%v body=%q",
+		method, fullURL, res.StatusCode(), elapsedMs, len(paramsData), headerNames, diagBody)
 
 	// [CloudSync 本地补丁，P0 六轮] 刷新重试必须单次：上游在此"刷新后原样重试"，
 	// 若会话本身已失效（扫码 token 失效/登录 IP 变更），刷新拿不到新会话，
@@ -1276,4 +1321,13 @@ func truncateForErr(s string, limit int) string {
 		return s
 	}
 	return string(r[:limit]) + "…"
+}
+
+// sortStringsInPlace 对切片原地升序（诊断日志确定性；避免新 import）。
+func sortStringsInPlace(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
 }

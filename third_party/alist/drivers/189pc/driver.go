@@ -3,6 +3,7 @@ package _189pc
 import (
 	"context"
 	"fmt"
+	log "github.com/sirupsen/logrus"
 	"net/http"
 	"strconv"
 	"strings"
@@ -101,6 +102,9 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 				RefreshToken: y.Addition.RefreshToken,
 			}
 			y.identity = utils.GetMD5EncodeStr("pc-token:" + y.Addition.SessionKey)
+			// [CloudSync P0 八轮] 诊断：sessionSecret 长度（AES 参数加密要求 ≥16）。
+			log.Infof("[189pc] 扫码 token 预置: sessionKey_len=%d sessionSecret_len=%d loginName=%q",
+				len(y.Addition.SessionKey), len(y.Addition.SessionSecret), y.Addition.LoginName)
 		}
 
 		if y.tokenInfo != nil {

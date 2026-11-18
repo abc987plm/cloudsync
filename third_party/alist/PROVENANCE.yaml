@@ -72,7 +72,11 @@ modifications:
       失败报"扫码会话无效或已过期"；无 session_key 时走原密码路径（回归保护）。
       utils.go：API_URL 改为包级变量（httptest 覆写，生产默认不变）+ request()
       的 InvalidSessionKey"刷新后重试"加单次深度闸（上游在会话持续失效时会无限
-      递归打满，真实表现为挂死）；driver.go 增 refreshDepth 字段。
+      递归打满，真实表现为挂死）；driver.go 增 refreshDepth 字段。P0 八轮追加：
+      request() 请求级诊断日志（DEBUG 成功/WARN 失败：URL/状态/耗时/params 长度/
+      头名列表/响应体前 500 字；敏感值仅前 8 位+长度）与 sessionSecret 长度守卫
+      （<16 字节时 EncryptParams 的 sessionSecret[:16] 会 panic，前置报可诊断错误）；
+      Init 预置 token 时记录 sessionKey/sessionSecret 长度。
       白名单第⑤类（T-36 裁决的最小上游补丁，附 init_token_test.go 回归）。
     files: [drivers/189pc/meta.go, drivers/189pc/driver.go, drivers/189pc/utils.go]
 

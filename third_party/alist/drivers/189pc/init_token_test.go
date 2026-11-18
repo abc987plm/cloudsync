@@ -125,3 +125,20 @@ func TestInitNoTokenFallsBackToPassword(t *testing.T) {
 		t.Fatalf("无 token 时不得误入 token 分支: %v", err)
 	}
 }
+
+// TestShortSessionSecretGuard 扫码 sessionSecret <16 字节时不得 panic：
+// EncryptParams 内部 sessionSecret[:16] 会越界；request() 前置守卫返回可诊断错误。
+func TestShortSessionSecretGuard(t *testing.T) {
+	y := &Cloud189PC{client: resty.New()}
+	y.tokenInfo = &AppSessionResp{
+		UserSessionResp: UserSessionResp{SessionKey: "sk", SessionSecret: "short8!!"},
+	}
+	_, err := y.request(API_URL+"/any.action", http.MethodGet, nil,
+		Params{"a": "b"}, nil)
+	if err == nil {
+		t.Fatal("短 sessionSecret + 加密 params 必须报错而非 panic")
+	}
+	if !strings.Contains(err.Error(), "sessionSecret 长度异常") {
+		t.Fatalf("错误必须可诊断: %v", err)
+	}
+}

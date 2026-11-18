@@ -17,13 +17,18 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -43,14 +48,140 @@ const diagUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 
 func main() {
 	cookie := flag.String("cookie", "", `Cookie 串（"k=v; k2=v2"；值支持 URL 编码态）`)
+	sessionKey := flag.String("sessionkey", "", "扫码会话 sessionKey（与 --cookie 二选一；P0 八轮）")
+	sessionSecret := flag.String("sessionsecret", "", "扫码会话 sessionSecret（配 --sessionkey）")
+	loginName := flag.String("loginname", "", "登录名（可选；仅展示）")
 	timeout := flag.Duration("timeout", 20*time.Second, "HTTP 超时")
 	flag.Parse()
 
+	// token 模式（P0 八轮）：直接验证 189pc PC API 通道（getUserInfo + listFiles）。
+	if strings.TrimSpace(*sessionKey) != "" {
+		if strings.TrimSpace(*sessionSecret) == "" {
+			fmt.Fprintln(os.Stderr, "--sessionkey 需要配 --sessionsecret")
+			os.Exit(2)
+		}
+		os.Exit(runTokenProbe(*sessionKey, *sessionSecret, *loginName, *timeout))
+	}
 	if strings.TrimSpace(*cookie) == "" {
-		fmt.Fprintln(os.Stderr, "用法: cloudsync-diag189 --cookie \"SSON=xxx; GUID=yyy\"")
+		fmt.Fprintln(os.Stderr, "用法: cloudsync-diag189 --cookie \"SSON=xxx\" 或 --sessionkey SK --sessionsecret SS")
 		os.Exit(2)
 	}
 	os.Exit(run(*cookie, *timeout))
+}
+
+// ---- token 模式（189pc PC API 直连探针）----
+//
+// 依赖最小签名逻辑的本地副本（cmd 不 import third_party/alist——§3.8.1 铁律：
+// 只有 alistadapter 允许 import vendored 树）。与 189pc 的实现保持一致：
+// SessionKey/Operate/RequestURI/Date 的 HMAC-SHA1（params 为空时不加）。
+const (
+	pcAPIBase  = "https://api.cloud.189.cn"
+	pcClientTy = "TELEPC"
+	pcVersion  = "6.2"
+	pcChannel  = "web_cloud.189.cn"
+)
+
+func runTokenProbe(sessionKey, sessionSecret, loginName string, timeout time.Duration) int {
+	fmt.Printf("[diag] token 模式: sessionKey=%s sessionSecret=%s loginName=%q\n",
+		maskSecret(sessionKey), maskSecret(sessionSecret), loginName)
+	client := &http.Client{Timeout: timeout}
+
+	// 探针 1：getUserInfo（无 params，与 Init 的 isLogin 等价）。
+	u1 := pcAPIBase + "/getUserInfo.action"
+	st1, body1, err := signedGet(client, u1, sessionKey, sessionSecret)
+	if err != nil {
+		fmt.Printf("[diag] getUserInfo 请求失败: %v\n", err)
+		return 3
+	}
+	fmt.Printf("[diag] getUserInfo: HTTP=%d body=%.500s\n", st1, body1)
+	userInfoOK := st1 == http.StatusOK && !strings.Contains(body1, "errorCode")
+
+	// 探针 2：listFiles（root，与 189pc getFilesWithPage 的 query 一致）。
+	q2 := url.Values{
+		"folderId":   {"-11"},
+		"fileType":   {"0"},
+		"mediaAttr":  {"0"},
+		"iconOption": {"5"},
+		"pageNum":    {"1"},
+		"pageSize":   {"1"},
+		"recursive":  {"0"},
+		"orderBy":    {"filename"},
+		"descending": {"false"},
+	}
+	u2 := pcAPIBase + "/listFiles.action?" + q2.Encode() + "&" + clientSuffix189PC()
+	st2, body2, err := signedGet(client, u2, sessionKey, sessionSecret)
+	if err != nil {
+		fmt.Printf("[diag] listFiles 请求失败: %v\n", err)
+		return 3
+	}
+	fmt.Printf("[diag] listFiles: HTTP=%d body=%.500s\n", st2, body2)
+	listOK := st2 == http.StatusOK && !strings.Contains(body2, "errorCode")
+
+	switch {
+	case userInfoOK && listOK:
+		fmt.Println("[diag] 结论: token 完全可用（getUserInfo + listFiles 均通过）")
+		return 0
+	case userInfoOK && !listOK:
+		fmt.Println("[diag] 结论: 会话有效但 listFiles 被拒（PC API 权限/端点问题）—— 把上面两行 body 贴给开发，\n" +
+			"        并对照密码登录同账号是否同样失败：密码登录正常 → 扫码会话权限形态差异；同样失败 → 189pc 驱动需适配当前天翼 API")
+		return 1
+	default:
+		fmt.Println("[diag] 结论: token 无效或已过期（getUserInfo 未通过）")
+		return 3
+	}
+}
+
+// signedGet 发一次带 189pc 签名的 GET（无加密 params 的接口专用）。
+func signedGet(client *http.Client, target, sessionKey, sessionSecret string) (int, string, error) {
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	date := time.Now().UTC().Format(http.TimeFormat)
+	req.Header.Set("Date", date)
+	req.Header.Set("SessionKey", sessionKey)
+	req.Header.Set("X-Request-ID", fmt.Sprintf("%d", time.Now().UnixNano()))
+	req.Header.Set("Signature", signHMAC189PC(sessionSecret, sessionKey, http.MethodGet, target, date, ""))
+	req.Header.Set("Accept", "application/json;charset=UTF-8")
+	req.Header.Set("Referer", "https://cloud.189.cn")
+	req.Header.Set("User-Agent", diagUA)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	return resp.StatusCode, string(body), nil
+}
+
+// signHMAC189PC 复刻 189pc signatureOfHmac（RequestURI 取 path 部分）。
+func signHMAC189PC(sessionSecret, sessionKey, operate, fullURL, date, params string) string {
+	m := regexp.MustCompile(`://[^/]+((/[^/\s?#]+)*)`).FindStringSubmatch(fullURL)
+	path := ""
+	if len(m) > 1 {
+		path = m[1]
+	}
+	mac := hmac.New(sha1.New, []byte(sessionSecret))
+	data := fmt.Sprintf("SessionKey=%s&Operate=%s&RequestURI=%s&Date=%s", sessionKey, operate, path, date)
+	if params != "" {
+		data += "&params=" + params
+	}
+	mac.Write([]byte(data))
+	return strings.ToUpper(hex.EncodeToString(mac.Sum(nil)))
+}
+
+// clientSuffix189PC 复刻 189pc clientSuffix（clientType/version/channelId/rand）。
+func clientSuffix189PC() string {
+	return fmt.Sprintf("clientType=%s&version=%s&channelId=%s&rand=%d_%d",
+		pcClientTy, pcVersion, pcChannel, rand.Int63n(1e5), rand.Int63n(1e10))
+}
+
+// maskSecret 脱敏：前 8 位 + 长度。
+func maskSecret(s string) string {
+	if len(s) <= 8 {
+		return fmt.Sprintf("****（len=%d）", len(s))
+	}
+	return fmt.Sprintf("%s****（len=%d）", s[:8], len(s))
 }
 
 // run 执行诊断并返回退出码。
