@@ -48,14 +48,19 @@ const (
 
 	WEB_URL    = "https://cloud.189.cn"
 	AUTH_URL   = "https://open.e.189.cn"
-	API_URL    = "https://api.cloud.189.cn"
 	UPLOAD_URL = "https://upload.cloud.189.cn"
 
 	RETURN_URL = "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html"
 
 	PC  = "TELEPC"
 	MAC = "TELEMAC"
+)
 
+// [CloudSync 本地补丁，P0 六轮] API 面 base URL 改为包级变量（httptest 覆写；
+// 生产默认值不变）。
+var API_URL = "https://api.cloud.189.cn"
+
+const (
 	CHANNEL_ID = "web_cloud.189.cn"
 )
 
@@ -137,15 +142,17 @@ func (y *Cloud189PC) request(url, method string, callback base.ReqCallback, para
 		return nil, err
 	}
 
-	if strings.Contains(res.String(), "userSessionBO is null") {
-		if err = y.refreshSession(); err != nil {
-			return nil, err
+	// [CloudSync 本地补丁，P0 六轮] 刷新重试必须单次：上游在此"刷新后原样重试"，
+	// 若会话本身已失效（扫码 token 失效/登录 IP 变更），刷新拿不到新会话，
+	// 递归会无限打满 —— 真实场景表现为"挂死"。深度闸超限即返回可诊断错误。
+	if strings.Contains(res.String(), "userSessionBO is null") ||
+		strings.Contains(res.String(), "InvalidSessionKey") {
+		if y.refreshDepth >= 1 {
+			return nil, fmt.Errorf("189pc 会话已失效且刷新后仍被拒绝（%s）：请重新授权",
+				truncateForErr(res.String(), 200))
 		}
-		return y.request(url, method, callback, params, resp, isFamily...)
-	}
-
-	// if erron.ErrorCode == "InvalidSessionKey" || erron.Code == "InvalidSessionKey" {
-	if strings.Contains(res.String(), "InvalidSessionKey") {
+		y.refreshDepth++
+		defer func() { y.refreshDepth-- }()
 		if err = y.refreshSession(); err != nil {
 			return nil, err
 		}
@@ -1260,4 +1267,13 @@ func (y *Cloud189PC) getClient() *resty.Client {
 		return y.ref.getClient()
 	}
 	return y.client
+}
+
+// truncateForErr 错误信息截断（诊断用，不切坏 UTF-8）。
+func truncateForErr(s string, limit int) string {
+	r := []rune(s)
+	if len(r) <= limit {
+		return s
+	}
+	return string(r[:limit]) + "…"
 }

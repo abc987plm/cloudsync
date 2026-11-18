@@ -64,6 +64,18 @@ modifications:
       白名单第⑤类（T-36 裁决的最小上游补丁，附 httptest 回归 login_cookie_test.go）。
     files: [drivers/189/login.go, drivers/189/driver.go, drivers/189/util.go, drivers/189pc/utils.go]
 
+  - kind: pctoken_login_patch
+    desc: 【P0 六轮，2026-11-18】drivers/189pc 支持扫码 token 直连（PC/开放平台
+      API 通道，CloudDrive 同款）：meta.go Addition 增 session_key/session_secret/
+      access_token/refresh_token/login_name 五字段；driver.go Init 在 client 初始化后
+      预置 tokenInfo（与密码登录 getSessionForPC 产物等价）并用 getUserInfo 校验，
+      失败报"扫码会话无效或已过期"；无 session_key 时走原密码路径（回归保护）。
+      utils.go：API_URL 改为包级变量（httptest 覆写，生产默认不变）+ request()
+      的 InvalidSessionKey"刷新后重试"加单次深度闸（上游在会话持续失效时会无限
+      递归打满，真实表现为挂死）；driver.go 增 refreshDepth 字段。
+      白名单第⑤类（T-36 裁决的最小上游补丁，附 init_token_test.go 回归）。
+    files: [drivers/189pc/meta.go, drivers/189pc/driver.go, drivers/189pc/utils.go]
+
 # 语义适配的落点：所有"alist 行为适配本项目契约"的代码都在适配层，
 # 不写入本树（铁律 §3.8.1）。
 adapter: internal/driver/alistadapter

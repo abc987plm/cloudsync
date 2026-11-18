@@ -35,6 +35,8 @@ type Cloud189PC struct {
 
 	storageConfig driver.Config
 	ref           *Cloud189PC
+	// refreshDepth 是会话刷新重试深度（本地补丁：防刷新无效时的无限递归）。
+	refreshDepth int
 }
 
 func (y *Cloud189PC) Config() driver.Config {
@@ -84,12 +86,39 @@ func (y *Cloud189PC) Init(ctx context.Context) (err error) {
 			})
 		}
 
-		// 避免重复登陆
-		identity := utils.GetMD5EncodeStr(y.Username + y.Password)
-		if !y.isLogin() || y.identity != identity {
-			y.identity = identity
-			if err = y.login(); err != nil {
-				return
+		// [CloudSync 本地补丁，2026-11-18，P0 六轮] 扫码接入：预置 tokenInfo。
+		// 扫码确认产出的 sessionKey/sessionSecret/accessToken/refreshToken 与
+		// 密码登录最后一步 getSessionForPC.action 的产物完全等价，直接预置即可
+		// 跳过整段密码登录（CloudDrive 同款通道：PC/开放平台 API + HMAC 签名）。
+		if y.tokenInfo == nil && y.Addition.SessionKey != "" && y.Addition.SessionSecret != "" {
+			y.tokenInfo = &AppSessionResp{
+				UserSessionResp: UserSessionResp{
+					LoginName:     y.Addition.LoginName,
+					SessionKey:    y.Addition.SessionKey,
+					SessionSecret: y.Addition.SessionSecret,
+				},
+				AccessToken:  y.Addition.AccessToken,
+				RefreshToken: y.Addition.RefreshToken,
+			}
+			y.identity = utils.GetMD5EncodeStr("pc-token:" + y.Addition.SessionKey)
+		}
+
+		if y.tokenInfo != nil {
+			// 扫码 token 路径：用 getUserInfo 实测有效性（isLogin 的就是这一步）。
+			// 失败 = token 失效/过期/被 IP 校验拒绝，报可操作错误而非落密码分支。
+			if !y.isLogin() {
+				return fmt.Errorf("扫码会话无效或已过期（sessionKey 校验失败，" +
+					"可能是会话已刷新、账号已登出，或登录 IP 与授权时不一致）：请重新授权")
+			}
+		} else {
+			// 原密码登录路径（无 session_key 时回归保护，语义不变）。
+			// 避免重复登陆
+			identity := utils.GetMD5EncodeStr(y.Username + y.Password)
+			if !y.isLogin() || y.identity != identity {
+				y.identity = identity
+				if err = y.login(); err != nil {
+					return
+				}
 			}
 		}
 	}

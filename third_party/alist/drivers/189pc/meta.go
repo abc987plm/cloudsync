@@ -20,6 +20,15 @@ type Addition struct {
 	FamilyTransfer bool   `json:"family_transfer"`
 	RapidUpload    bool   `json:"rapid_upload"`
 	NoUseOcr       bool   `json:"no_use_ocr"`
+
+	// [CloudSync 本地补丁，2026-11-18，P0 六轮] 扫码接入（AuthKind QRCode）：
+	// 预置 189pc 会话 token（与密码登录 getSessionForPC 的产物等价），
+	// Init 时跳过密码登录。见 driver.go Init 的 tokenInfo 预置块。
+	SessionKey    string `json:"session_key"`
+	SessionSecret string `json:"session_secret"`
+	AccessToken   string `json:"access_token"`
+	RefreshToken  string `json:"refresh_token"`
+	LoginName     string `json:"login_name"`
 }
 
 var config = driver.Config{

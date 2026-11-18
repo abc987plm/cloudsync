@@ -36,6 +36,13 @@ var credKeyAliases = []struct {
 	{credKey: "pass", additionKey: "password"},
 	{credKey: "password", additionKey: "password"},
 	{credKey: "cookie", additionKey: "cookie"},
+	// 天翼扫码接入（P0 六轮）：扫码确认产出的 189pc 会话 token（驼峰键）
+	// → 189pc Addition 的 snake_case 字段，Init 预置后跳过密码登录。
+	{credKey: "sessionKey", additionKey: "session_key"},
+	{credKey: "sessionSecret", additionKey: "session_secret"},
+	{credKey: "accessToken", additionKey: "access_token"},
+	{credKey: "refreshToken", additionKey: "refresh_token"},
+	{credKey: "loginName", additionKey: "login_name"},
 }
 
 // BuildStorage 在内存合成 alist model.Storage。

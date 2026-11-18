@@ -128,3 +128,25 @@ func TestMapErrorIPBound(t *testing.T) {
 		t.Fatalf("原始 check ip error 应映射 AUTH_INVALID_GRANT: %v", model.CodeOf(err2))
 	}
 }
+
+// TestCredKeyAliasesQRCodeTokens 扫码 token 映射（P0 六轮）：驼峰 Credentials 键
+// → 189pc Addition 的 snake_case 字段（session_key 等），一处定义两处消费。
+func TestCredKeyAliasesQRCodeTokens(t *testing.T) {
+	want := map[string]string{
+		"cookie":        "cookie",
+		"sessionKey":    "session_key",
+		"sessionSecret": "session_secret",
+		"accessToken":   "access_token",
+		"refreshToken":  "refresh_token",
+		"loginName":     "login_name",
+	}
+	got := map[string]string{}
+	for _, a := range credKeyAliases {
+		got[a.credKey] = a.additionKey
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("别名映射错误 %s: got=%q want=%q（全表=%v）", k, got[k], v, got)
+		}
+	}
+}
