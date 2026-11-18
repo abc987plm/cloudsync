@@ -78,6 +78,10 @@ type Report struct {
 	ListRequests int64
 	// TasksSubmitted 本轮提交的传输任务数。
 	TasksSubmitted int64
+	// PlaceholdersCreated 本轮创建的占位数（文件+目录；T-19）。
+	PlaceholdersCreated int64
+	// PlaceholderFailed 占位创建失败数（单条失败不中断对账）。
+	PlaceholderFailed int64
 }
 
 // cloudMeta 是云端条目的比对元数据（紧凑布局：9.4 万条 ≈ 8MB）。
@@ -112,6 +116,9 @@ type ReconcilerOptions struct {
 	Logger *slog.Logger
 	// Progress 可选进度回调（phase ∈ {scan_cloud, scan_local, done}）。
 	Progress func(phase string, done int64)
+	// PlaceholderCreator 为仅云端条目建本地占位（T-19）：
+	// l1.Creator（降级 L1 稀疏）或 cfapi.Creator（原生）；nil = M2 形态（本地不出现）。
+	PlaceholderCreator PlaceholderCreator
 }
 
 // Reconciler 实现首次与增量对账。
@@ -678,6 +685,20 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 
 	var rows []model.SyncStateRow
 	var pendings []pendingTask
+	// 占位创建收集（T-19）：flush 后统一创建，避免对账中途的半成品树。
+	type phFile struct {
+		root  model.SyncRoot
+		rel   string
+		size  int64
+		mtime int64
+		hash  string
+	}
+	type phDir struct {
+		root model.SyncRoot
+		rel  string
+	}
+	var phFiles []phFile
+	var phDirs []phDir
 	flush := func() error {
 		if len(rows) == 0 || dry {
 			rows = rows[:0]
@@ -753,6 +774,10 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			case le == nil:
 				rep.OnlyCloud++
 				st = model.StateCloudOnly
+				// 仅云端目录：建本地目录树（树形与云端一致；下一轮按双端存在判 synced）。
+				if r.opts.PlaceholderCreator != nil {
+					phDirs = append(phDirs, phDir{root: *root, rel: rel})
+				}
 			default:
 				rep.BothSame++
 			}
@@ -772,17 +797,26 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			return err
 		}
 
-		localExists := false
+		// L1/原生占位文件（FILE_ATTRIBUTE_OFFLINE）≠ 真实本地内容：
+		// 按"本地不存在"参与对账（SDD §9.4 LocalExists 语义），状态保持 cloud_only。
+		localExists := le != nil && !le.Offline
 		var size, mtime int64
 		if le != nil {
-			localExists = true
 			size, mtime = le.Size, le.MtimeMs
 		}
 
 		in := AssembleStateInput(existing, root.Direction, root.DeletePolicy,
 			localExists, size, mtime, "", cloudMetaToNode(cm))
+		// 占位引擎启用（T-19）：首同步仅云端文件建占位而非排队整文件下载。
+		in.PlaceholderFirstSync = r.opts.PlaceholderCreator != nil
 		res := Compute(in)
 		r.classify(rep, res.State)
+
+		// 占位创建收集：仅云端文件（含已有占位的重扫）按云端大小/mtime 建占位。
+		if r.opts.PlaceholderCreator != nil && res.State == model.StateCloudOnly && cm != nil {
+			phFiles = append(phFiles, phFile{root: *root, rel: rel, size: cm.Size,
+				mtime: cm.Mtime, hash: cm.Hash})
+		}
 
 		// pending 任务预提交（行内直接标记 queued，避免万级单条回写）。
 		transfer := in.Task
@@ -809,8 +843,9 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 	var walkMu stdsync.Mutex
 	var walkErrs int64
 	werr := local.Walk(ctx, root.LocalPath, local.WalkOptions{
-		Concurrency: r.opts.LocalConcurrency,
-		Exclude:     local.SkipTrash,
+		Concurrency:   r.opts.LocalConcurrency,
+		Exclude:       local.SkipTrash,
+		OfflineDetect: r.opts.PlaceholderCreator != nil, // 占位引擎启用时识别 OFFLINE 文件
 		OnError: func(relPath string, err error) {
 			walkMu.Lock()
 			walkErrs++
@@ -853,6 +888,44 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		if err := r.opts.Transfers.Submit(ctx, p.task); err != nil {
 			rep.Errors++
 			r.opts.Logger.Warn("sync.reconcile.submit_failed", "path", p.rel, "err", err)
+		}
+	}
+	if dry {
+		return nil // 只读预估：占位创建与任务同口径跳过（不产生本地副作用）
+	}
+
+	// 占位创建（T-19）：先目录后文件（文件占位依赖父目录树已就位）。
+	// 单条失败只计数不中断（与 walk/submit 同口径）；已存在的目标由实现幂等跳过。
+	if r.opts.PlaceholderCreator != nil {
+		for _, d := range phDirs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := r.opts.PlaceholderCreator.CreateDirPlaceholder(d.root, d.rel); err != nil {
+				rep.PlaceholderFailed++
+				r.opts.Logger.Warn("sync.reconcile.ph_dir_failed", "path", d.rel, "err", err.Error())
+				continue
+			}
+			rep.PlaceholdersCreated++
+		}
+		for _, f := range phFiles {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := r.opts.PlaceholderCreator.CreateFilePlaceholder(f.root, f.rel, f.size, f.mtime); err != nil {
+				rep.PlaceholderFailed++
+				r.opts.Logger.Warn("sync.reconcile.ph_file_failed", "path", f.rel, "err", err.Error())
+				continue
+			}
+			rep.PlaceholdersCreated++
+			// 占位 = 云端内容的本地物化（逐字节一致）：基线即云端版本。
+			// 否则用户覆盖占位后无基线可判，会误入 Q11 冲突（应按本地修改上传）。
+			if row, gerr := stateStore.Get(ctx, f.root.ID, f.rel); gerr == nil && row != nil {
+				row.Base = model.BaseVersion{MtimeLocal: f.mtime, MtimeCloud: f.mtime, Hash: f.hash}
+				if uerr := stateStore.Upsert(ctx, row); uerr != nil {
+					r.opts.Logger.Warn("sync.reconcile.ph_base_failed", "path", f.rel, "err", uerr.Error())
+				}
+			}
 		}
 	}
 	return nil

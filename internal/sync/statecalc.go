@@ -46,6 +46,7 @@ const (
 	reasonNoBaseConflict       = "no_base_conflict"          // 首同步双端非空且不同 → 冲突（Q11）
 	reasonFirstSyncUpload      = "first_sync_upload"         // 首同步仅本地 → 待上传
 	reasonFirstSyncDownload    = "first_sync_download"       // 首同步仅云端 → 待下载
+	reasonPlaceholderFirstSync = "placeholder_first_sync"    // 占位引擎启用：首同步仅云端 → 建占位（T-19）
 	reasonBothGone             = "both_gone_tombstone"       // 双端均已删除（墓碑）
 	reasonDeleteVsModify       = "delete_vs_modify_conflict" // 一端删一端改 → 冲突（SDD §9.5，绝不静默覆盖）
 )
@@ -80,6 +81,11 @@ type StateInput struct {
 	ExcludedBy   string // 命中的排除规则名（空 = 未命中）
 	ConflictOpen bool   // 是否有未解决的冲突记录
 	LastError    string // 最近一次失败的错误码（空 = 无）
+
+	// PlaceholderFirstSync 是 T-19 占位引擎偏差字段：占位引擎（L1 稀疏 / 原生
+	// CfAPI）启用时，首同步"仅云端"文件不排队下载（省流量），落 cloud_only
+	// 交对账钩子建本地占位；关闭时保持 M2 语义（pending_download）。
+	PlaceholderFirstSync bool
 }
 
 // StateResult 是 Compute 的输出：状态 + 理由码。
@@ -228,6 +234,11 @@ func computeFingerprint(in StateInput) StateResult {
 		if hasBase && cacheUncached(in.CacheState) {
 			// 有基线 + 占位：内容只是被淘汰，云端指纹仍等于基线 → cloud_only（FR-44）。
 			return StateResult{model.StateCloudOnly, reasonEvictedPlaceholder}
+		}
+		if in.PlaceholderFirstSync && in.Direction.AllowsDownload() {
+			// 占位引擎启用：首同步云端文件落占位（L1 稀疏 / 原生 CfAPI），
+			// 不排队整文件下载（T-19 切换点表）。
+			return StateResult{model.StateCloudOnly, reasonPlaceholderFirstSync}
 		}
 		if in.Direction.AllowsDownload() {
 			return StateResult{model.StatePendingDownload, reasonFirstSyncDownload}

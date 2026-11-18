@@ -34,6 +34,10 @@ type Entry struct {
 	// FRN 是 NTFS FileReferenceNumber（Windows 且 WithFRN 开启时非 0；
 	// 其它平台/关闭时为 0 = 未知。对账比对主用 (size, mtime, 类型) 三元组）。
 	FRN uint64
+	// Offline 报告文件带 FILE_ATTRIBUTE_OFFLINE（L1 稀疏占位/脱水文件）。
+	// 仅 WalkOptions.OfflineDetect 开启时探测；其它情况恒 false。
+	// 占位文件 ≠ 真实本地内容：状态机按 localExists=false 处理（SDD §9.4）。
+	Offline bool
 }
 
 // WalkOptions 是遍历参数。
@@ -49,6 +53,9 @@ type WalkOptions struct {
 	// WithFRN 为 true 时逐条目打开句柄取 FRN（仅 Windows；代价约每条目 +100µs，
 	// 仅重建索引场景需要，常规对账关闭）。
 	WithFRN bool
+	// OfflineDetect 为 true 时逐文件探测 FILE_ATTRIBUTE_OFFLINE（仅 Windows；
+	// L1 占位识别必需——占位文件按"非本地内容"参与对账）。代价约每文件 +2µs。
+	OfflineDetect bool
 }
 
 // dirQueue 是带终止判定的目录工作队列：
@@ -184,6 +191,9 @@ func Walk(ctx context.Context, root string, opts WalkOptions, fn func(Entry) err
 					}
 					if opts.WithFRN {
 						e.FRN = frnOf(abs + string(os.PathSeparator) + de.Name())
+					}
+					if opts.OfflineDetect && !e.IsDir {
+						e.Offline = offlineAttr(abs + string(os.PathSeparator) + de.Name())
 					}
 					select {
 					case results <- e:

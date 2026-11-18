@@ -35,3 +35,17 @@ func frnOf(absPath string) uint64 {
 	}
 	return uint64(bi.FileIndexHigh)<<32 | uint64(bi.FileIndexLow)
 }
+
+// offlineAttr 探测文件是否带 FILE_ATTRIBUTE_OFFLINE（L1 稀疏占位/脱水文件标志）。
+// 一次 GetFileAttributesW（约 2µs）；目标不存在/探测失败返回 false（按真实内容处理）。
+func offlineAttr(absPath string) bool {
+	p, err := windows.UTF16PtrFromString(absPath)
+	if err != nil {
+		return false
+	}
+	attrs, err := windows.GetFileAttributes(p)
+	if err != nil {
+		return false
+	}
+	return attrs&windows.FILE_ATTRIBUTE_OFFLINE != 0
+}
