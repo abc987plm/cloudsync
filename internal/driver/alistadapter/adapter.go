@@ -13,6 +13,7 @@ package alistadapter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -109,6 +110,17 @@ func (a *Adapter) Init(ctx context.Context, cfg model.AccountConfig) error {
 		return err
 	}
 	d.SetStorage(st)
+	// [P0 修复，2026-11-18 七轮] Storage.Addition 是 JSON 字符串（alist 的存储
+	// 持久化形态），SetStorage 只赋 Storage 本体，**不会**把 Addition 反序列化
+	// 回驱动实例的 Addition 字段——不回填则驱动拿到零值（session_key/cookie/
+	// username 全空），表现为"用户名或密码为空"/"未取得登录 Cookie"。
+	// 装配顺序必须是：SetStorage → 回填 Addition → Init。
+	if st.Addition != "" {
+		if err := json.Unmarshal([]byte(st.Addition), d.GetAddition()); err != nil {
+			return model.E(model.CodeSysInternal,
+				"回填驱动 %s 的 Addition 失败: %v", cfg.DriveID, err)
+		}
+	}
 	if err := d.Init(ctx); err != nil {
 		return mapError("Init", err)
 	}
