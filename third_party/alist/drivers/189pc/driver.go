@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/core/driver"
 	"github.com/cloudsync/drive/third_party/alist/core/errs"
 	"github.com/cloudsync/drive/third_party/alist/core/model"
+	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 	"github.com/cloudsync/drive/third_party/alist/pkg/utils"
 	"github.com/go-resty/resty/v2"
 	"github.com/google/uuid"

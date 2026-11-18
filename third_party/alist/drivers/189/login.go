@@ -18,6 +18,7 @@ package _189
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -86,10 +87,22 @@ func (d *Cloud189) newLogin() error {
 		return nil
 	}
 	// [CloudSync 本地补丁 3] Cookie 已注入但仍被要求账号密码，且没有账号密码可退：
-	// 说明 Cookie 失效/不完整——给出可操作错误，而不是笼统的 appConf 解析失败。
+	// 说明 Cookie 失效或不是 web 会话 Cookie——错误里带全套诊断（cookie 名列表 /
+	// 最终重定向 URL / HTTP 状态 / 页面首 200 字），用户贴一份错误即可定位，
+	// 不用反复扫码（P0 四轮需求③）。
 	if strings.TrimSpace(d.Addition.Cookie) != "" && strings.TrimSpace(d.Addition.Username) == "" {
-		return errors.New("Cookie 已失效或不完整，请重新授权（未检测到已登录态；" +
-			"需要 SSON/COOKIE_LOGIN_USER 等会话 Cookie）")
+		status := 0
+		if res.RawResponse != nil {
+			status = res.RawResponse.StatusCode
+		}
+		names := cookieNameList(d.Addition.Cookie)
+		finalURL := redirectURL.String()
+		bodyPrefix := truncRunes(res.String(), 200)
+		log.Warnf("189 cookie 登录失败: cookie_names=%v final_url=%s status=%d body=%s",
+			names, finalURL, status, bodyPrefix)
+		return fmt.Errorf("Cookie 已失效或非 web 会话 Cookie（可能需 SSON 之外的其他键）："+
+			"cookie_names=%v；最终URL=%s；HTTP=%d；页面首200字=%q",
+			names, finalURL, status, bodyPrefix)
 	}
 	lt := redirectURL.Query().Get("lt")
 	reqId := redirectURL.Query().Get("reqId")
@@ -220,7 +233,31 @@ func parseCookieHeader(raw string) []*http.Cookie {
 		if k == "" {
 			continue
 		}
+		// 与 alist189dual.SerializeCookieString 配对：值是 url.QueryEscape 编码态，
+		// 解码失败保留原文（兼容历史未编码串）。
+		if uv, uerr := url.QueryUnescape(v); uerr == nil {
+			v = uv
+		}
 		out = append(out, &http.Cookie{Name: k, Value: v, Path: "/"})
 	}
 	return out
+}
+
+// cookieNameList 返回 Cookie 串里的键名列表（值不出现；诊断用）。
+func cookieNameList(raw string) []string {
+	cookies := parseCookieHeader(raw)
+	names := make([]string, 0, len(cookies))
+	for _, c := range cookies {
+		names = append(names, c.Name)
+	}
+	return names
+}
+
+// truncRunes 按 rune 截断（诊断文本用，不会切坏多字节字符）。
+func truncRunes(s string, limit int) string {
+	r := []rune(s)
+	if len(r) <= limit {
+		return s
+	}
+	return string(r[:limit]) + "…"
 }

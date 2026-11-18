@@ -99,8 +99,12 @@ func TestInitWithInvalidAdditionCookie(t *testing.T) {
 	if err == nil {
 		t.Fatal("无效 Cookie 必须报错")
 	}
-	if !strings.Contains(err.Error(), "Cookie 已失效或不完整") {
-		t.Fatalf("错误必须可操作（提示重新授权）: %v", err)
+	msg := err.Error()
+	// 可操作性 + 全套诊断（P0 四轮需求③：cookie 名/最终URL/HTTP/页面首段）。
+	for _, want := range []string{"Cookie 已失效", "cookie_names=", "最终URL=", "HTTP=", "页面首200字="} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("错误缺诊断字段 %q: %v", want, msg)
+		}
 	}
 	if fs.loginSubmit.Load() != 0 {
 		t.Fatal("无账号密码时不得进入 loginSubmit")
@@ -118,5 +122,22 @@ func TestParseCookieHeader(t *testing.T) {
 	}
 	if got[1].Name != "COOKIE_LOGIN_USER" || got[1].Value != "u1" {
 		t.Fatalf("次项解析错误: %+v", got[1])
+	}
+}
+
+// TestParseCookieHeaderEscapedPairing 与生产 SerializeCookieString（url.QueryEscape）
+// 严格配对：%3B/%2C/'+'/%3D 必须还原为 ';' ',' ' ' '='。
+func TestParseCookieHeaderEscapedPairing(t *testing.T) {
+	raw := "SSON=abc%3Bdef%2Cghi+jkl%3Dmn; COOKIE_LOGIN_USER=u1"
+	got := parseCookieHeader(raw)
+	if len(got) != 2 {
+		t.Fatalf("解析数量错误: %d %+v", len(got), got)
+	}
+	if got[0].Name != "SSON" || got[0].Value != "abc;def,ghi jkl=mn" {
+		t.Fatalf("转义还原错误: %+v", got[0])
+	}
+	// 历史未编码串不受影响。
+	if got[1].Value != "u1" {
+		t.Fatalf("裸值回归: %+v", got[1])
 	}
 }

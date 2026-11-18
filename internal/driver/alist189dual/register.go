@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"sync"
 
 	cloud189 "github.com/cloudsync/drive/third_party/alist/drivers/189"
@@ -163,23 +164,37 @@ func (d *DualDriver) Init(ctx context.Context, cfg model.AccountConfig) error {
 	}
 
 	var ready ProtocolState
+	var pcErr, webErr error
 	// ① 189pc 握手。
 	if d.opts.PCFactory != nil {
-		if pcDrv, perr := d.opts.PCFactory(ctx, cfg); perr == nil {
+		pcDrv, perr := d.opts.PCFactory(ctx, cfg)
+		if perr == nil {
 			d.pc = &protocolFace{id: model.Proto189PC, drv: pcDrv, caps: capsPC()}
 			ready = StatePCReady
+		} else {
+			// P0 四轮：握手错误必须透出（此前 perr 被丢弃，用户只见笼统"请重新授权"）。
+			pcErr = perr
+			slog.Default().Warn("protocol_handshake_failed", "face", "189pc", "err", perr.Error())
 		}
 	}
 	// ② 189pc 失败 → 189 web 握手。
 	if ready == "" && d.opts.WebFactory != nil {
-		if webDrv, werr := d.opts.WebFactory(ctx, cfg); werr == nil {
+		webDrv, werr := d.opts.WebFactory(ctx, cfg)
+		if werr == nil {
 			d.web = &protocolFace{id: model.Proto189, drv: webDrv, caps: capsWeb()}
 			ready = StateWebReady
+		} else {
+			webErr = werr
+			slog.Default().Warn("protocol_handshake_failed", "face", "189", "err", werr.Error())
 		}
 	}
 	if ready == "" {
 		d.sel.SetInitial(StateUnavailable)
-		return model.E(model.CodeAuthExpired, "天翼云盘双协议握手均失败，请重新授权")
+		// 两个真实错误进 message（各截 240 字符）：189pc 失败多为"无账号密码"正常降级，
+		// 关键信息在 web 面（cookie 登录失败原因已含 cookie 名字/最终 URL/状态码）。
+		return model.E(model.CodeAuthExpired,
+			"天翼云盘双协议握手均失败：189pc=%s；189=%s",
+			briefHandshakeErr(pcErr), briefHandshakeErr(webErr))
 	}
 	oc := d.sel.SetInitial(ready)
 	d.applySwitchLocked(context.Background(), oc)
@@ -814,3 +829,17 @@ var (
 	_ driver.PutParter        = (*DualDriver)(nil)
 	_ driver.RapidUploader    = (*DualDriver)(nil)
 )
+
+// briefHandshakeErr 把握手错误折叠为可进 message 的简短摘要（各限 240 字符）。
+// nil（面无错误或工厂未装配）单独标注，避免"两个错误都没了"的重演。
+func briefHandshakeErr(err error) string {
+	if err == nil {
+		return "未装配/未执行"
+	}
+	const limit = 240
+	msg := err.Error()
+	if len(msg) > limit {
+		return msg[:limit] + "…"
+	}
+	return msg
+}

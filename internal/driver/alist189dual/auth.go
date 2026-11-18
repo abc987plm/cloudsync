@@ -12,6 +12,7 @@ package alist189dual
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"time"
 
@@ -208,6 +209,9 @@ func ValidateCookieString(raw string) (map[string]string, error) {
 }
 
 // ParseCookieString 解析 Cookie 串（"k1=v1; k2=v2" → map；宽松容错）。
+//
+// 与 SerializeCookieString 严格配对：值是 url.QueryEscape 编码态，此处解码；
+// 解码失败保留原文（兼容历史存量未编码串与裸值）。
 func ParseCookieString(raw string) map[string]string {
 	out := map[string]string{}
 	for _, part := range splitAndTrim(raw, ';') {
@@ -215,21 +219,26 @@ func ParseCookieString(raw string) map[string]string {
 		if !ok || k == "" {
 			continue
 		}
+		if uv, uerr := url.QueryUnescape(v); uerr == nil {
+			v = uv
+		}
 		out[k] = v
 	}
 	return out
 }
 
 // SerializeCookieString 把 Cookie 集合序列化回 Cookie 串（落库前统一形态）。
+//
+// 值中的 ';' / ',' / 空格 / 引号 / '%' 等一律 url.QueryEscape —— SSON 等会话值
+// 是长 base64/JWT 形态，裸拼会被 Cookie 串自身的 '; ' 分隔符破坏（P0 四轮）。
+// 键名按键排序，序列化结果确定（日志/测试可比对）。往返无损由属性测试保证。
 func SerializeCookieString(cookies map[string]string) string {
-	out := ""
-	for k, v := range cookies {
-		if out != "" {
-			out += "; "
-		}
-		out += k + "=" + v
+	keys := sortedKeys(cookies)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+url.QueryEscape(cookies[k]))
 	}
-	return out
+	return strings.Join(parts, "; ")
 }
 
 // ---- 小工具（避免为 3 个函数拉 strings 大表）----
