@@ -34,6 +34,10 @@ type bizRule struct {
 // 避免把"参数错"映射成"凭证过期"触发错误的重新授权流程。
 var bizRules = []bizRule{
 	// ---- 天翼（189/189pc）会话与登录 ----
+	// IP 绑定必须排在 invalidSessionKey 之前：天翼把「会话与登录 IP 不一致」
+	// 也包成 InvalidSessionKey，但重授权才是解法（会话本身没过期）。
+	{substr: "check ip error", code: model.CodeAuthInvalidGrant},
+	{substr: "与登录 ip 绑定", code: model.CodeAuthInvalidGrant},
 	{substr: "invalidsessionkey", code: model.CodeAuthExpired},
 	{substr: "sessionkey已失效", code: model.CodeAuthExpired},
 	{substr: "session过期", code: model.CodeAuthExpired},

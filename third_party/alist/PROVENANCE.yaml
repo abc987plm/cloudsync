@@ -57,7 +57,10 @@ modifications:
       最终重定向 URL/HTTP 状态/页面首 200 字）；登录面 base URL 提取为包级变量
       （httptest 覆写）。drivers/189/driver.go 增测试标志字段 additionCookieUsed。
       另：drivers/189/util.go、drivers/189pc/utils.go 各修一处 go vet printf 非恒定
-      格式串（上游既有，阻断 go test）。
+      格式串（上游既有，阻断 go test）。P0 五轮追加：登录态主判据改为 GET /web/main
+      （天翼现版本 loginUrl.action 无论是否登录都 302 登录页，原判据永远失效）；
+      request() 识别 InvalidSessionKey "check ip error" → 返回含 cookiesIp/curIp 的
+      可操作错误并防重登录递归（drivers/189/util.go）。
       白名单第⑤类（T-36 裁决的最小上游补丁，附 httptest 回归 login_cookie_test.go）。
     files: [drivers/189/login.go, drivers/189/driver.go, drivers/189/util.go, drivers/189pc/utils.go]
 

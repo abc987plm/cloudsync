@@ -108,3 +108,23 @@ func TestIsUnsupported(t *testing.T) {
 		t.Errorf("普通错误不应判为 unsupported")
 	}
 }
+
+// TestMapErrorIPBound IP 绑定错误（P0 五轮）：归 AUTH_INVALID_GRANT（重授权可解），
+// 不得归 AUTH_EXPIRED（会话没过期，重新扫码也没用，先要同网络）。
+func TestMapErrorIPBound(t *testing.T) {
+	err := mapError("List", errors.New(
+		"天翼云盘会话与登录 IP 绑定（cookiesIp=202.105.12.222, curIp=202.105.12.218）："+
+			"请关闭代理/VPN 后在同一网络下重新授权，或改为用户名密码登录"))
+	if model.CodeOf(err) != model.CodeAuthInvalidGrant {
+		t.Fatalf("IP 绑定应映射 AUTH_INVALID_GRANT: %v", model.CodeOf(err))
+	}
+	if !strings.Contains(err.Error(), "cookiesIp=202.105.12.222") ||
+		!strings.Contains(err.Error(), "curIp=202.105.12.218") {
+		t.Fatalf("IP 信息必须透出: %v", err)
+	}
+	// 原始英文形态也命中。
+	err2 := mapError("List", errors.New("check ip error - curIp=1.1.1.1, cookiesIp=2.2.2.2"))
+	if model.CodeOf(err2) != model.CodeAuthInvalidGrant {
+		t.Fatalf("原始 check ip error 应映射 AUTH_INVALID_GRANT: %v", model.CodeOf(err2))
+	}
+}

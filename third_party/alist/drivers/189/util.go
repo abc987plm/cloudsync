@@ -162,11 +162,28 @@ func (d *Cloud189) request(url string, method string, callback base.ReqCallback,
 	//log.Debug(res.String())
 	if e.ErrorCode != "" {
 		if e.ErrorCode == "InvalidSessionKey" {
+			// [CloudSync 本地补丁 6，P0 五轮] 天翼会话与登录 IP 绑定：
+			// "check ip error - curIp=X, cookiesIp=Y" 时重登录也无济于事
+			//（网页会话可能有效、API 仍被拒），必须给出可理解的错误而非
+			// 原始 errorCode；同时防止"重登录成功但 API 继续拒绝"导致无限递归。
+			if strings.Contains(e.ErrorMsg, "check ip error") {
+				return nil, ipBoundError(e.ErrorMsg)
+			}
+			if d.loginRetried {
+				return nil, fmt.Errorf("189 会话失效且重新登录后仍被拒绝（%s: %s）",
+					e.ErrorCode, e.ErrorMsg)
+			}
+			d.loginRetried = true
+			defer func() { d.loginRetried = false }()
 			err = d.newLogin()
 			if err != nil {
 				return nil, err
 			}
 			return d.request(url, method, callback, resp)
+		}
+		if e.ErrorMsg != "" {
+			// 其他 errorCode 也把服务端原文带出（此前被静默丢弃）。
+			return nil, fmt.Errorf("189 API 错误（%s: %s）", e.ErrorCode, e.ErrorMsg)
 		}
 	}
 	if jsoniter.Get(res.Body(), "res_code").ToInt() != 0 {
@@ -422,4 +439,33 @@ func (d *Cloud189) newUpload(ctx context.Context, dstDir model.Obj, file model.F
 		"opertype":     "3",
 	}, nil)
 	return err
+}
+
+// ipBoundError 把天翼"登录 IP 绑定"错误转为可操作错误（P0 五轮）。
+// 原始形态：InvalidSessionKey / "check ip error - curIp=X, cookiesIp=Y"。
+// 用户场景：浏览器（授权时）与程序出口 IP 不一致（代理/VPN/多出口）。
+func ipBoundError(errMsg string) error {
+	curIP := extractKV(errMsg, "curIp")
+	cookiesIP := extractKV(errMsg, "cookiesIp")
+	if curIP != "" || cookiesIP != "" {
+		return fmt.Errorf("天翼云盘会话与登录 IP 绑定（cookiesIp=%s, curIp=%s）："+
+			"请关闭代理/VPN 后在同一网络下重新授权，或改为用户名密码登录", cookiesIP, curIP)
+	}
+	return fmt.Errorf("天翼云盘会话与登录 IP 绑定（%s）："+
+		"请关闭代理/VPN 后在同一网络下重新授权，或改为用户名密码登录", errMsg)
+}
+
+// extractKV 从文本中提取 "key=value" 形式的值（value 到 ','/空白/结尾为止）。
+func extractKV(text, key string) string {
+	idx := strings.Index(text, key+"=")
+	if idx < 0 {
+		return ""
+	}
+	rest := text[idx+len(key)+1:]
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == ',' || rest[i] == ' ' || rest[i] == ')' || rest[i] == ';' {
+			return rest[:i]
+		}
+	}
+	return rest
 }

@@ -74,6 +74,21 @@ func (d *Cloud189) newLogin() error {
 	if err := d.installAdditionCookies(); err != nil {
 		return err
 	}
+	// [CloudSync 本地补丁 5，P0 五轮] 登录态主判据 = GET /web/main。
+	// 天翼当前版本无论是否已登录，loginUrl.action 都 302 到
+	// open.e.189.cn/.../unifyAccountLogin.do（登录页），该端点已不能当判据；
+	// /web/main 返回 200 且页面不含登录页特征（unifyAccountLogin/loginErrorPc/_uxt）
+	// 才是真登录态 —— 命中即跳过整段密码流程。
+	if strings.TrimSpace(d.Addition.Cookie) != "" {
+		loggedIn, perr := d.probeLoggedIn()
+		if perr != nil {
+			log.Warnf("189 /web/main 登录态探测失败（继续 loginUrl 兜底）: %v", perr)
+		} else if loggedIn {
+			return nil
+		} else {
+			log.Warnf("189 /web/main 未呈现登录态（继续 loginUrl 兜底）")
+		}
+	}
 	url := cloud189Base + "/api/portal/loginUrl.action?redirectURL=" +
 		url.QueryEscape(cloud189Base+"/main.action")
 	res, err := d.client.R().Get(url)
@@ -174,6 +189,29 @@ func (d *Cloud189) newLogin() error {
 		return errors.New(utils.Json.Get(res.Body(), "msg").ToString())
 	}
 	return nil
+}
+
+// probeLoggedIn 用 GET /web/main 判断 Cookie 是否已是登录态（P0 五轮，主判据）。
+//
+// 200 且页面**不含**登录页特征（unifyAccountLogin / loginErrorPc / _uxt）→ 已登录；
+// 非 200、或出现任一登录页标记 → 未登录（交给 loginUrl 流程兜底/诊断）。
+// 注意：/web/main 200 只是「网页会话有效」，不代表 API 可用——天翼 API 还会做
+// 登录 IP 校验（InvalidSessionKey "check ip error"），那层由 request() 报错透出。
+func (d *Cloud189) probeLoggedIn() (bool, error) {
+	res, err := d.client.R().Get(cloud189Base + "/web/main")
+	if err != nil {
+		return false, err
+	}
+	if res.StatusCode() != http.StatusOK {
+		return false, nil
+	}
+	body := res.String()
+	for _, marker := range []string{"unifyAccountLogin", "loginErrorPc", "_uxt"} {
+		if strings.Contains(body, marker) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // installAdditionCookies 把 Addition.Cookie（"k1=v1; k2=v2"）灌进 resty 共享 jar。

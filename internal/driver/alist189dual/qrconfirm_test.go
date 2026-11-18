@@ -240,3 +240,54 @@ func TestConfirmErrorNamesBothKeys(t *testing.T) {
 		}
 	}
 }
+
+// ⑩ 路径 C（web/main 预热）：SSON 会话下服务端补发网页 Cookie → 合并入凭证。
+func TestConfirmWarmWebSession(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/getSessionForPC.action", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "SSON", Value: "sson-1", Path: "/"})
+		_, _ = w.Write([]byte(`{"sessionKey":"sk"}`))
+	})
+	mux.HandleFunc("/web/main", func(w http.ResponseWriter, r *http.Request) {
+		// 只有 SSON 会话在才补发网页 Cookie（真实天翼行为）。
+		if c, err := r.Cookie("SSON"); err == nil && c.Value == "sson-1" {
+			http.SetCookie(w, &http.Cookie{Name: QRCookieKey, Value: "web-session-1", Path: "/"})
+		}
+		_, _ = w.Write([]byte("<html>main</html>"))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	tr := NewHTTPQRTransport(srv.Client()).WithBaseURLs(srv.URL, srv.URL, srv.URL)
+
+	cookies, _, err := tr.confirmLogin(context.Background(), srv.URL+"/web/main")
+	if err != nil {
+		t.Fatalf("确认失败: %v", err)
+	}
+	if cookies["SSON"] != "sson-1" {
+		t.Fatalf("SSON 丢失: %v", cookieNames(cookies))
+	}
+	if cookies[QRCookieKey] != "web-session-1" {
+		t.Fatalf("网页体系 Cookie 未由 web/main 补发: %v", cookieNames(cookies))
+	}
+}
+
+// ⑪ 路径 C 失败不致命：web/main 404 时仍以 A/B 凭证成功。
+func TestConfirmWarmFailureTolerated(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/getSessionForPC.action", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "SSON", Value: "sson-1", Path: "/"})
+		_, _ = w.Write([]byte(`{"sessionKey":"sk"}`))
+	})
+	// 无 /web/main → 404
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	tr := NewHTTPQRTransport(srv.Client()).WithBaseURLs(srv.URL, srv.URL, srv.URL)
+
+	cookies, _, err := tr.confirmLogin(context.Background(), srv.URL+"/web/main")
+	if err != nil {
+		t.Fatalf("预热失败不应拖垮确认: %v", err)
+	}
+	if cookies["SSON"] != "sson-1" {
+		t.Fatalf("SSON 丢失: %v", cookieNames(cookies))
+	}
+}

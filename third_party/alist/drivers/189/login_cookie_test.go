@@ -17,33 +17,51 @@ import (
 	"github.com/go-resty/resty/v2"
 )
 
-// fakeLoginServer 模拟天翼登录面：cookie 有效 → /web/main；否则 → 登录页。
+// fakeLoginServer 模拟天翼登录面（P0 五轮：/web/main 是主判据）。
+// webMainMode：main=正常页 / loginPage=200 但含 _uxt 登录页标记 / redirect=302 登录页。
 type fakeLoginServer struct {
 	srv         *httptest.Server
 	loginSubmit atomic.Int32 // loginSubmit.do 命中数（密码登录路径）
 	appConf     atomic.Int32
+	webMain     atomic.Int32 // /web/main 命中数
+	// webMainMode 控制 /web/main 响应：main（默认）/ loginPage / redirect。
+	webMainMode atomic.Value // string
 }
 
 func newFakeLoginServer(t *testing.T, cookieValid bool) *fakeLoginServer {
 	t.Helper()
 	fs := &fakeLoginServer{}
+	fs.webMainMode.Store("main")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/portal/loginUrl.action", func(w http.ResponseWriter, r *http.Request) {
-		if cookieValid {
-			if c, err := r.Cookie("SSON"); err == nil && c.Value != "" {
-				http.Redirect(w, r, "/web/main", http.StatusFound)
-				return
-			}
-		}
+		// 天翼现版本：无论是否登录都 302 到登录页（模拟真实行为）。
 		http.Redirect(w, r, "/web/login?lt=LT1&reqId=R1&appId=APP1", http.StatusFound)
 	})
 	mux.HandleFunc("/web/main", func(w http.ResponseWriter, r *http.Request) {
+		fs.webMain.Add(1)
+		switch fs.webMainMode.Load() {
+		case "redirect":
+			http.Redirect(w, r, "/web/login", http.StatusFound)
+			return
+		case "loginPage":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html><script>var _uxt = _uxt || [];</script>登录</html>"))
+			return
+		}
+		// main：需要有效 cookie 才呈现登录态；无效 cookie 也回登录页（真实行为）。
+		if cookieValid {
+			if c, err := r.Cookie("SSON"); err == nil && c.Value != "" {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html><body>天翼云盘主页</body></html>"))
+				return
+			}
+		}
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = w.Write([]byte("main"))
+		_, _ = w.Write([]byte("<html><script>var _uxt = _uxt || [];</script>请登录</html>"))
 	})
 	mux.HandleFunc("/web/login", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		_, _ = w.Write([]byte("login"))
+		_, _ = w.Write([]byte(`<html><script>var _uxt = _uxt || [];</script>登录页</html>`))
 	})
 	mux.HandleFunc("/api/logbox/oauth2/appConf.do", func(w http.ResponseWriter, r *http.Request) {
 		fs.appConf.Add(1)
@@ -84,6 +102,9 @@ func TestInitWithValidAdditionCookie(t *testing.T) {
 	}
 	if n := fs.appConf.Load(); n != 0 {
 		t.Fatalf("已登录后不应再走 appConf: %d 次", n)
+	}
+	if fs.webMain.Load() == 0 {
+		t.Fatal("应以 /web/main 为主判据探测登录态")
 	}
 }
 
@@ -139,5 +160,47 @@ func TestParseCookieHeaderEscapedPairing(t *testing.T) {
 	// 历史未编码串不受影响。
 	if got[1].Value != "u1" {
 		t.Fatalf("裸值回归: %+v", got[1])
+	}
+}
+
+// TestWebMainLoginPageNotLoggedIn 200 但含 _uxt（登录页）→ 不判已登录，走兜底并报诊断错误。
+func TestWebMainLoginPageNotLoggedIn(t *testing.T) {
+	fs := newFakeLoginServer(t, true) // cookie 名对，但页面是登录页
+	fs.webMainMode.Store("loginPage")
+	defer withOverriddenBases(fs)()
+
+	d := &Cloud189{client: resty.New()}
+	d.Addition.Cookie = "SSON=sson-abc"
+	err := d.newLogin()
+	if err == nil || !strings.Contains(err.Error(), "Cookie 已失效") {
+		t.Fatalf("登录页应判未登录并报诊断错误: %v", err)
+	}
+	if fs.loginSubmit.Load() != 0 {
+		t.Fatal("无账号密码不得进入 loginSubmit")
+	}
+}
+
+// TestWebMainRedirectNotLoggedIn 302 → 不判已登录，走兜底。
+func TestWebMainRedirectNotLoggedIn(t *testing.T) {
+	fs := newFakeLoginServer(t, true)
+	fs.webMainMode.Store("redirect")
+	defer withOverriddenBases(fs)()
+
+	d := &Cloud189{client: resty.New()}
+	d.Addition.Cookie = "SSON=sson-abc"
+	if err := d.newLogin(); err == nil {
+		t.Fatal("302 登录页不应判已登录")
+	}
+}
+
+// TestIPBoundError 天翼 IP 绑定错误 → 可操作文案（含 cookiesIp/curIp 与建议）。
+func TestIPBoundError(t *testing.T) {
+	err := ipBoundError("check ip error - curIp=202.105.12.218, cookiesIp=202.105.12.222")
+	msg := err.Error()
+	for _, want := range []string{"登录 IP 绑定", "cookiesIp=202.105.12.222", "curIp=202.105.12.218",
+		"关闭代理/VPN", "用户名密码"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("IP 绑定错误缺 %q: %v", want, msg)
+		}
 	}
 }

@@ -340,6 +340,19 @@ func (t *HTTPQRTransport) confirmLogin(ctx context.Context, redirectURL string) 
 		final[k] = v
 	}
 
+	// ---- 路径 C（预热）：GET /web/main 让服务端按 SSON 补发网页体系 Cookie ----
+	// 天翼扫码体系（SSON）与网页体系（COOKIE_LOGIN_USER…）可能不通用；
+	// web/main 是官方页面自己必走的入口，服务端会在此按会话补 Set-Cookie。
+	// 预热失败不致命（保留已有凭证），成功则以新下发的 Cookie 为准（最权威）。
+	var cErr error
+	cookiesC := map[string]string{}
+	if _, ok := SessionCookieKey(final); ok {
+		cookiesC, cErr = t.warmWebSession(ctx)
+		for k, v := range cookiesC {
+			final[k] = v
+		}
+	}
+
 	// 诊断日志（INFO；cookie 只记名字，值一律脱敏）。
 	sessionKey, hasSession := SessionCookieKey(final)
 	slog.Default().Info("qr.confirm",
@@ -348,6 +361,7 @@ func (t *HTTPQRTransport) confirmLogin(ctx context.Context, redirectURL string) 
 		"path_a_err", errStrOf(aErr),
 		"path_a_keys", sortedKeys(tokens),
 		"path_b_err", errStrOf(bErr),
+		"path_c_err", errStrOf(cErr),
 		"cookie_names", cookieNames(final),
 		"has_session_cookie", hasSession,
 		"session_cookie_key", sessionKey,
@@ -456,6 +470,30 @@ func (t *HTTPQRTransport) getRedirectAndExportJar(ctx context.Context, redirectU
 			"redirectUrl 返回 HTTP %d（target=%s）", resp.StatusCode, redactURL(target))
 	}
 	return cookies, nil
+}
+
+// warmWebSession 用当前 jar 会话 GET /web/main（预热网页体系：服务端按会话
+// Set-Cookie 补发 COOKIE_LOGIN_USER 等），返回刷新后的 jar Cookie。
+// 触发条件：已取得 SSON/COOKIE_LOGIN_USER（有会话才值得预热）。
+func (t *HTTPQRTransport) warmWebSession(ctx context.Context) (map[string]string, error) {
+	target := t.webBase + "/web/main"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return map[string]string{}, model.Wrap(model.CodeParamInvalid, err, "构造 web/main 预热请求失败")
+	}
+	req.Header.Set("User-Agent", qrBrowserUA)
+	req.Header.Set("Referer", t.webBase+"/")
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return map[string]string{}, model.Wrap(model.CodeNetReset, err, "web/main 预热失败")
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, qrMaxPNG))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return t.cookiesFromJar(target), model.E(model.CodeCloudBusinessUnmapped,
+			"web/main 预热返回 HTTP %d", resp.StatusCode)
+	}
+	return t.cookiesFromJar(target), nil
 }
 
 // cookiesFromJar 从共享 cookiejar 导出 .189.cn 各域 Cookie（同名后写覆盖）。

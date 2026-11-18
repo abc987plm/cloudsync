@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// cmd/diag189/main.go —— 天翼 189 Cookie 登录态一次性诊断（P0 四轮）。
+// cmd/diag189/main.go —— 天翼 189 Cookie 诊断（P0 四/五轮）。
 //
-// 用途：用户贴一份 Cookie 串即可判定"能否直接登录 web 面"，不必反复扫码。
+// 用途：用户贴一份 Cookie 串即可判定三态，不必反复扫码：
 //
 //	cloudsync-diag189 --cookie "SSON=xxx; GUID=yyy"
 //
-// 流程：解析 Cookie 串（与生产的 url.QueryEscape 编码规则配对）→ 注入 jar →
-// GET cloud.189.cn/api/portal/loginUrl.action（跟随重定向）→ 打印：
-//   - HTTP 状态码 / 最终重定向 URL / 是否落在 /web/main（已登录态）；
-//   - 页面首 300 字（判断是被踢回登录页还是别的问题）；
-//   - 注入的 cookie 名字列表（值永不输出）。
+// 流程（P0 五轮升级）：
+//  1. GET /web/main（主判据）——200 且页面无登录页特征 = 网页会话有效；
+//  2. GET /api/portal/getUserSizeInfo.action ——验证 API 是否可用，能区分
+//     「网页可访问但 API 被登录 IP 绑定拒绝」与「完全未登录」；
+//  3. GET /api/portal/loginUrl.action ——参考输出（天翼现版本无论是否登录都
+//     302 到 unifyAccountLogin.do，仅作对照，不作判据）；
+//  4. 输出三态结论：Cookie 完全可用 / 网页可访问但 API 被 IP 绑定拒绝 / Cookie 无效。
 //
-// 退出码：0 = 已登录态；1 = 被重定向回登录页/其他响应；2 = 参数错误。
+// 退出码：0 = 完全可用；1 = 部分可用（如 IP 绑定）；2 = 参数错误；3 = 无效。
 package main
 
 import (
@@ -26,15 +28,21 @@ import (
 	"time"
 )
 
-const defaultProbeURL = "https://cloud.189.cn/api/portal/loginUrl.action" +
-	"?redirectURL=https%3A%2F%2Fcloud.189.cn%2Fmain.action"
+const (
+	// webMainURL 是登录态主判据（P0 五轮实证：loginUrl.action 已不可用）。
+	webMainURL = "https://cloud.189.cn/web/main"
+	// apiProbeURL 验证 API 可用性（会触发天翼登录 IP 校验）。
+	apiProbeURL = "https://cloud.189.cn/api/portal/getUserSizeInfo.action"
+	// loginURLRef 仅作参考输出（现版本无论是否登录都 302 到登录页）。
+	loginURLRef = "https://cloud.189.cn/api/portal/loginUrl.action" +
+		"?redirectURL=https%3A%2F%2Fcloud.189.cn%2Fmain.action"
+)
 
 const diagUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 func main() {
 	cookie := flag.String("cookie", "", `Cookie 串（"k=v; k2=v2"；值支持 URL 编码态）`)
-	probeURL := flag.String("url", defaultProbeURL, "登录态探测 URL（默认 loginUrl.action）")
 	timeout := flag.Duration("timeout", 20*time.Second, "HTTP 超时")
 	flag.Parse()
 
@@ -42,11 +50,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "用法: cloudsync-diag189 --cookie \"SSON=xxx; GUID=yyy\"")
 		os.Exit(2)
 	}
-	os.Exit(run(*cookie, *probeURL, *timeout))
+	os.Exit(run(*cookie, *timeout))
 }
 
 // run 执行诊断并返回退出码。
-func run(cookieRaw, probeURL string, timeout time.Duration) int {
+func run(cookieRaw string, timeout time.Duration) int {
 	cookies := parseCookieString(cookieRaw)
 	names := make([]string, 0, len(cookies))
 	for _, c := range cookies {
@@ -77,41 +85,117 @@ func run(cookieRaw, probeURL string, timeout time.Duration) int {
 		jar.SetCookies(u, scoped)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, probeURL, nil)
+	// ---- 探针 1：/web/main（登录态主判据）----
+	webStatus, webFinalURL, webBody, webErr := get(client, webMainURL)
+	if webErr != nil {
+		fmt.Printf("[diag] web/main 请求失败: %v\n", webErr)
+		return 3
+	}
+	webMarkers := []string{"unifyAccountLogin", "loginErrorPc", "_uxt"}
+	webOK := webStatus == http.StatusOK && !containsAny(webBody, webMarkers)
+	fmt.Printf("[diag] web/main: HTTP=%d 最终URL=%s 登录页特征=%v → 网页会话%s\n",
+		webStatus, webFinalURL, containsAny(webBody, webMarkers), verdictWord(webOK, "有效", "无效"))
+	if !webOK {
+		fmt.Printf("[diag] web/main 页面首 300 字: %s\n", truncRunes(webBody, 300))
+	}
+
+	// ---- 探针 2：getUserSizeInfo.action（API 可用性 / 登录 IP 校验）----
+	apiStatus, _, apiBody, apiErr := get(client, apiProbeURL)
+	ipBound := false
+	curIP, cookiesIP := "", ""
+	apiOK := false
+	if apiErr != nil {
+		fmt.Printf("[diag] getUserSizeInfo 请求失败: %v\n", apiErr)
+	} else {
+		apiOK = apiStatus == http.StatusOK && strings.Contains(apiBody, "sizeInfo") &&
+			!strings.Contains(apiBody, "InvalidSessionKey")
+		if strings.Contains(apiBody, "check ip error") {
+			ipBound = true
+			curIP = extractKV(apiBody, "curIp")
+			cookiesIP = extractKV(apiBody, "cookiesIp")
+		}
+		fmt.Printf("[diag] getUserSizeInfo: HTTP=%d api可用=%v ip绑定=%v\n", apiStatus, apiOK, ipBound)
+		if !apiOK {
+			fmt.Printf("[diag] getUserSizeInfo 响应首 300 字: %s\n", truncRunes(apiBody, 300))
+		}
+	}
+
+	// ---- 探针 3：loginUrl.action（参考输出；现版本无论是否登录都 302 登录页）----
+	refStatus, refFinalURL, _, refErr := get(client, loginURLRef)
+	if refErr == nil {
+		fmt.Printf("[diag] loginUrl.action（参考）: HTTP=%d 最终URL=%s\n", refStatus, refFinalURL)
+	}
+
+	// ---- 三态结论 ----
+	switch {
+	case webOK && apiOK:
+		fmt.Println("[diag] 结论: Cookie 完全可用（网页会话有效且 API 可用）")
+		return 0
+	case ipBound:
+		fmt.Printf("[diag] 结论: 网页可访问但 API 被登录 IP 绑定拒绝（cookiesIp=%s, curIp=%s）→ "+
+			"关闭代理/VPN 后在同一网络下重新授权，或改为用户名密码登录\n", cookiesIP, curIP)
+		return 1
+	case webOK && !apiOK:
+		fmt.Println("[diag] 结论: 网页可访问但 API 不可用（非 IP 绑定；见上方响应内容）")
+		return 1
+	default:
+		fmt.Println("[diag] 结论: Cookie 无效或已过期（web/main 未呈现登录态）")
+		return 3
+	}
+}
+
+// get 执行一次 GET（跟随重定向），返回状态码/最终 URL/响应体/错误。
+func get(client *http.Client, target string) (int, string, string, error) {
+	req, err := http.NewRequest(http.MethodGet, target, nil)
 	if err != nil {
-		fmt.Printf("[diag] 构造请求失败: %v\n", err)
-		return 2
+		return 0, "", "", err
 	}
 	req.Header.Set("User-Agent", diagUA)
 	req.Header.Set("Referer", "https://cloud.189.cn/")
-
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Printf("[diag] 请求失败: %v\n", err)
-		return 1
+		return 0, "", "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-
 	finalURL := ""
 	if resp.Request != nil && resp.Request.URL != nil {
 		finalURL = resp.Request.URL.String()
 	}
-	loggedIn := resp.Request != nil && resp.Request.URL != nil &&
-		strings.Contains(resp.Request.URL.Path, "/web/main")
+	return resp.StatusCode, finalURL, string(body), nil
+}
 
-	fmt.Printf("[diag] HTTP 状态=%d\n", resp.StatusCode)
-	fmt.Printf("[diag] 最终重定向 URL=%s\n", finalURL)
-	fmt.Printf("[diag] 是否已登录态(/web/main)=%v\n", loggedIn)
-	fmt.Printf("[diag] 页面首 300 字: %s\n", truncRunes(string(body), 300))
-
-	if loggedIn {
-		fmt.Println("[diag] 结论: Cookie 有效（web 面可直接登录）")
-		return 0
+// containsAny 判断 body 是否含任一标记。
+func containsAny(body string, markers []string) bool {
+	for _, m := range markers {
+		if strings.Contains(body, m) {
+			return true
+		}
 	}
-	fmt.Println("[diag] 结论: 被重定向回登录页 → Cookie 已失效、非 web 会话 Cookie，" +
-		"或缺少 SSON 之外的关键键（对照 cookie 名字列表排查）")
-	return 1
+	return false
+}
+
+// verdictWord 二选一词。
+func verdictWord(ok bool, yes, no string) string {
+	if ok {
+		return yes
+	}
+	return no
+}
+
+// extractKV 从文本提取 key=value（value 到 ,/空白/)/; 为止）。
+func extractKV(text, key string) string {
+	idx := strings.Index(text, key+"=")
+	if idx < 0 {
+		return ""
+	}
+	rest := text[idx+len(key)+1:]
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == ',' || rest[i] == ' ' || rest[i] == ')' || rest[i] == ';' || rest[i] == '"' {
+			return rest[:i]
+		}
+	}
+	return rest
 }
 
 // parseCookieString 解析 Cookie 串（与生产 SerializeCookieString 配对：

@@ -22,6 +22,8 @@ type Cloud189 struct {
 	// additionCookieUsed 标记本次 Init 是否消费了 Addition.Cookie（本地补丁；
 	// 测试断言用：证明 Cookie 注入路径真实生效）。
 	additionCookieUsed bool
+	// loginRetried 防 InvalidSessionKey 重登录的无限递归（P0 五轮本地补丁）。
+	loginRetried bool
 }
 
 func (d *Cloud189) Config() driver.Config {
