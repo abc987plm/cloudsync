@@ -87,13 +87,20 @@ func cloudSupportsTrash(ctx context.Context, svc *service.Service, accountID str
 	return d.Capability().SupportsTrash
 }
 
-// syncReconciler 构造对账器（生产注入：真库 + 驱动列举 + 传输引擎提交）。
+// syncReconciler 构造对账器（生产注入：真库 + 驱动列举 + 传输引擎提交 + 占位钩子）。
 func (s *Server) syncReconciler() (*sync.Reconciler, error) {
-	return sync.NewReconciler(sync.ReconcilerOptions{
+	opts := sync.ReconcilerOptions{
 		Store:     s.svc.Store(),
 		Lister:    cloudListerAdapter{s.svc},
 		Transfers: s.svc.Engine(), // nil = 只算状态不提交（引擎未装配时）
-	})
+	}
+	// T-19 运行时自适应：占位引擎注入（l1 稀疏 / cfapi 原生 / nil = M2 形态）。
+	if s.opt.PlaceholderDecider != nil {
+		if _, creator := s.opt.PlaceholderDecider(); creator != nil {
+			opts.PlaceholderCreator = creator
+		}
+	}
+	return sync.NewReconciler(opts)
 }
 
 // ---- 校验：五类非法绑定（验收①，SDD §12.2 #48 + 负向用例组） ----

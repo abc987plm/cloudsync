@@ -42,6 +42,9 @@ const (
 	KindCredentialProbePaused = "credential_probe_paused"
 	// KindCredentialNeedReauth 是凭证失效需重新授权。
 	KindCredentialNeedReauth = "credential_need_reauth"
+	// KindPlaceholderDowngrade 是 CfAPI 探测失败落 L1 的降级提示（T-19，
+	// SDD §4.1 ④：托盘通知 + 高级设置黄条「当前系统未开放云文件占位…」）。
+	KindPlaceholderDowngrade = "placeholder_downgrade"
 )
 
 // Sink 是通知的出口（系统通知 / WebSocket / 内存环……）。

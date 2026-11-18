@@ -69,11 +69,42 @@ type Log struct {
 	PathPlaintext bool `json:"pathPlaintext"`
 }
 
-// Placeholder 是占位文件引擎配置（ADR-01）。
+// Placeholder 是占位文件引擎配置（ADR-01 + §4.1 运行时自适应）。
 type Placeholder struct {
+	// Engine 是旧三值字段（cfapi|winfsp_junction|hydrate_on_open）：
+	// 保留兼容，读配置时一次性迁移进 Mode（迁移规则见 MigratePlaceholder）。
 	Engine        string `json:"engine"`
 	CFAPIFallback string `json:"cfapiFallback"`
+	// Mode 是运行时自适应开关（SDD §4.1 切换开关）：auto|cfapi|l1|winfsp_junction。
+	// auto = 启动探测决定；cfapi/l1 = 强制（跳过自动选择）；
+	// winfsp_junction = L2 兜底（T-22 落地，行为同 l1 占位 + junction 标注）。
+	Mode string `json:"mode"`
+	// Probe 是最近一次探测结果（auto 模式每次冷启动重探并覆盖）。
+	Probe ProbeState `json:"probe"`
 }
+
+// ProbeState 是 CfAPI 能力探测的持久化结论（SDD §4.1 ②）。
+type ProbeState struct {
+	// Available 为 true 时原生路径可用。
+	Available bool `json:"available"`
+	// At 是探测时刻（Unix ms；0 = 未探测过）。
+	At int64 `json:"at"`
+	// HResult 是失败 HRESULT（0 = 成功或非 HRESULT 失败如 DLL 缺失）。
+	HResult uint32 `json:"hresult"`
+	// Mode 是本次探测的判定（cfapi|l1；空 = 未探测）。
+	Mode string `json:"mode"`
+	// Reason 是固定判定理由（cfapi.Reason* 常量；落 UI 诊断展示）。
+	Reason string `json:"reason,omitempty"`
+}
+
+// 占位模式枚举（SDD §4.1 切换开关）。
+const (
+	PlaceholderModeAuto           = "auto"
+	PlaceholderModeCFAPI          = "cfapi"
+	PlaceholderModeL1             = "l1"
+	PlaceholderModeWinFspJunction = "winfsp_junction"
+	DefaultPlaceholderMode        = PlaceholderModeAuto
+)
 
 // Startup 是开机自启与托盘行为配置。
 type Startup struct {
@@ -107,8 +138,10 @@ func Default() Config {
 			MaxFiles:  DefaultLogMaxFiles,
 		},
 		Placeholder: Placeholder{Engine: DefaultPlaceholder, CFAPIFallback: DefaultCFAPIFallback},
-		Startup:     Startup{AutoStart: true, StartDelaySec: DefaultStartDelaySecond, MinimizeToTray: true},
-		Advanced:    Advanced{LongPath: true, ExperimentalDelta: false},
+		// Mode 故意留空：migrate() 依旧 engine 三值一次性迁移；全空 → auto。
+		// 直接给默认值会让"旧配置缺 mode 字段"与"显式 auto"无法区分，吞掉迁移。
+		Startup:  Startup{AutoStart: true, StartDelaySec: DefaultStartDelaySecond, MinimizeToTray: true},
+		Advanced: Advanced{LongPath: true, ExperimentalDelta: false},
 	}
 }
 
@@ -175,10 +208,36 @@ func (c Config) migrate() Config {
 	if c.Placeholder.CFAPIFallback == "" {
 		c.Placeholder.CFAPIFallback = d.Placeholder.CFAPIFallback
 	}
+	// 旧三值 engine 一次性迁移为 Mode（SDD §4.1 ④ 映射规则）：
+	// cfapi → cfapi、hydrate_on_open → l1、winfsp_junction → winfsp_junction。
+	c.Placeholder = MigratePlaceholder(c.Placeholder)
 	if c.Startup.StartDelaySec < 0 {
 		c.Startup.StartDelaySec = d.Startup.StartDelaySec
 	}
 	return c
+}
+
+// MigratePlaceholder 补齐 Mode 并映射旧 engine 三值（幂等；Mode 已有合法值时不迁移）。
+func MigratePlaceholder(p Placeholder) Placeholder {
+	switch p.Mode {
+	case PlaceholderModeAuto, PlaceholderModeCFAPI, PlaceholderModeL1, PlaceholderModeWinFspJunction:
+		return p // 已是新口径
+	case "":
+		switch p.Engine {
+		case "cfapi":
+			p.Mode = PlaceholderModeCFAPI
+		case "hydrate_on_open":
+			p.Mode = PlaceholderModeL1
+		case "winfsp_junction":
+			p.Mode = PlaceholderModeWinFspJunction
+		default:
+			p.Mode = DefaultPlaceholderMode
+		}
+		return p
+	default:
+		p.Mode = DefaultPlaceholderMode // 非法值回退 auto（Validate 兜底）
+		return p
+	}
 }
 
 // Validate 校验配置取值域。返回的错误可直接展示给用户（不含凭证）。
@@ -201,6 +260,17 @@ func (c Config) Validate() error {
 	case "cfapi", "winfsp_junction", "hydrate_on_open":
 	default:
 		return fmt.Errorf("占位引擎 %q 非法", c.Placeholder.Engine)
+	}
+	switch c.Placeholder.Mode {
+	// "" 合法：migrate() 迁移前的缺省形态（语义 = auto；落盘前已被 migrate 补齐）。
+	case "", PlaceholderModeAuto, PlaceholderModeCFAPI, PlaceholderModeL1, PlaceholderModeWinFspJunction:
+	default:
+		return fmt.Errorf("占位模式 %q 非法（仅 auto/cfapi/l1/winfsp_junction）", c.Placeholder.Mode)
+	}
+	switch c.Placeholder.Probe.Mode {
+	case "", PlaceholderModeCFAPI, PlaceholderModeL1:
+	default:
+		return fmt.Errorf("探测判定 %q 非法（仅空/cfapi/l1）", c.Placeholder.Probe.Mode)
 	}
 	switch c.Cache.Policy {
 	case "hybrid", "lru", "lfu":

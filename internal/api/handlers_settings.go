@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// handlers_settings.go —— GET/PATCH /settings（openapi §12.2 settings 组）。
+//
+// T-19 切换面：placeholder.mode（auto/cfapi/l1/winfsp_junction）+
+// placeholder.probe（最近探测快照）+ placeholder.probe.reprobe（手动重探）。
+// 模式切换即时生效（影响新会话的路径选择，不改动已有同步盘文件与索引），
+// restartRequired 恒为空。后端由 app 注入（SettingsBackend），api 不依赖 config。
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+
+	"github.com/cloudsync/drive/internal/model"
+)
+
+// SettingItem 是 openapi SettingItem 的响应体。
+type SettingItem struct {
+	Key             string   `json:"key"`
+	Value           any      `json:"value"`
+	Type            string   `json:"type"` // int|bool|string|enum|json
+	Default         any      `json:"default,omitempty"`
+	Enum            []string `json:"enum,omitempty"`
+	Description     string   `json:"description,omitempty"`
+	RequiresRestart bool     `json:"requiresRestart"`
+	Scope           string   `json:"scope,omitempty"`
+}
+
+// SettingsBackend 是 /settings 的后端（app 注入实现，避免 api→config 依赖）。
+type SettingsBackend interface {
+	// Items 返回全量设置项（含默认值/取值范围/是否需重启）。
+	Items(ctx context.Context) ([]SettingItem, error)
+	// Patch 应用补丁，返回生效回显与需重启项。
+	Patch(ctx context.Context, patch map[string]any) (applied map[string]any, restartRequired []string, err error)
+}
+
+// 设置项键名（T-19 占位面）。
+const (
+	SettingKeyPlaceholderMode  = "placeholder.mode"
+	SettingKeyPlaceholderEff   = "placeholder.effective"
+	SettingKeyPlaceholderProbe = "placeholder.probe"
+	SettingKeyPlaceholderRetry = "placeholder.probe.reprobe"
+)
+
+// handleGetSettings 实现 GET /settings：全量设置。
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	if s.opt.Settings == nil {
+		WriteError(w, r, model.E(model.CodeSysInternal, "settings 未装配"))
+		return
+	}
+	items, err := s.opt.Settings.Items(r.Context())
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, map[string]any{"items": items})
+}
+
+// handlePatchSettings 实现 PATCH /settings：修改设置（返回生效回显与需重启项）。
+func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
+	if s.opt.Settings == nil {
+		WriteError(w, r, model.E(model.CodeSysInternal, "settings 未装配"))
+		return
+	}
+	var patch map[string]any
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&patch); err != nil {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "请求体不是合法 JSON 对象: %v", err))
+		return
+	}
+	applied, restart, err := s.opt.Settings.Patch(r.Context(), patch)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, map[string]any{"applied": applied, "restartRequired": restart})
+}

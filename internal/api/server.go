@@ -13,6 +13,7 @@ import (
 
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/service"
+	cloudsync "github.com/cloudsync/drive/internal/sync"
 	"github.com/cloudsync/drive/internal/version"
 	"github.com/cloudsync/drive/internal/webui"
 )
@@ -68,6 +69,11 @@ type Options struct {
 	Info SystemInfoFunc
 	// Services 是业务层（nil 时仅系统端点可用）。
 	Services *service.Service
+	// Settings 是 /settings 后端（nil = settings 端点报"未装配"）。
+	Settings SettingsBackend
+	// PlaceholderDecider 返回当前生效占位引擎与占位创建器（T-19 运行时自适应；
+	// nil = M2 形态，对账不建占位）。
+	PlaceholderDecider func() (engine model.PlaceholderEngine, creator cloudsync.PlaceholderCreator)
 	// Logger 是根日志器。
 	Logger *slog.Logger
 }
@@ -103,6 +109,10 @@ func (s *Server) routes() {
 	prefix := "/api/" + APIVersion
 	mux.HandleFunc("GET "+prefix+"/system/info", s.handleSystemInfo)
 	mux.HandleFunc("GET "+prefix+"/system/health", s.handleHealth)
+	// settings（T-19 切换面：placeholder.mode / probe / reprobe；openapi §12.2）。
+	// 注册在 svc 早退之前：后端独立注入（handler 自守卫 nil）。
+	mux.HandleFunc("GET "+prefix+"/settings", s.handleGetSettings)
+	mux.HandleFunc("PATCH "+prefix+"/settings", s.handlePatchSettings)
 
 	if s.svc == nil {
 		return // 服务层未装配（系统自检模式）

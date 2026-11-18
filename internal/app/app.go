@@ -103,6 +103,8 @@ type App struct {
 	engine   *transport.Engine
 	spoolDir string
 	server   *api.Server
+	phCtl    *PlaceholderController
+	notifier *notify.Notifier
 	// steps 记录装配顺序（单测断言用）。
 	steps []string
 	// closers 按装配的逆序关闭。
@@ -220,17 +222,21 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 		return nil, model.Wrap(model.CodeSysInternal, err, "创建上传暂存目录失败")
 	}
 	a.spoolDir = spoolDir
+	nf := notify.New(notify.NewMemorySink(256))
+	a.notifier = nf
 	svc, err := service.New(service.Options{
 		Store:    st,
 		Secrets:  sec,
 		SpoolDir: spoolDir,
-		Notifier: notify.New(notify.NewMemorySink(256)),
+		Notifier: nf,
 	})
 	if err != nil {
 		_ = a.closeAll(context.Background())
 		return nil, err
 	}
 	a.svc = svc
+	// ⑥b 占位引擎控制器（T-19 运行时自适应；探测在 Start 执行）。
+	a.phCtl = NewPlaceholderController(cfg.Placeholder, cfgPath, cfg.ProviderID, nf)
 	eng, err := transport.New(transport.Options{
 		Store:           st,
 		Drivers:         svc,
@@ -254,13 +260,15 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 
 	// ⑦ HTTP 服务
 	a.server = deps.NewServer(api.Options{
-		Port:              cfg.Port,
-		PortFallbackTries: cfg.PortFallbackTries,
-		ProviderID:        cfg.ProviderID,
-		AccessToken:       tokenValue(cfg),
-		Info:              a.systemInfo,
-		Services:          svc,
-		Logger:            logger.Logger,
+		Port:               cfg.Port,
+		PortFallbackTries:  cfg.PortFallbackTries,
+		ProviderID:         cfg.ProviderID,
+		AccessToken:        tokenValue(cfg),
+		Info:               a.systemInfo,
+		Services:           svc,
+		Settings:           newSettingsBackend(a.phCtl),
+		PlaceholderDecider: a.phCtl.Decider(),
+		Logger:             logger.Logger,
 	})
 	a.steps = append(a.steps, "api")
 	return a, nil
@@ -293,10 +301,18 @@ func (a *App) Logger() *logx.Logger { return a.log }
 // Config 返回生效配置。
 func (a *App) Config() config.Config { return a.cfg }
 
-// Start 启动全部需要"跑起来"的子系统：传输引擎 → 事件循环 → 暂存清扫 → HTTP。
+// Start 启动全部需要"跑起来"的子系统：占位自适应 → 传输引擎 → 事件循环 → 暂存清扫 → HTTP。
 func (a *App) Start(ctx context.Context) error {
 	if a.server == nil {
 		return model.E(model.CodeSysInternal, "HTTP 服务未装配")
+	}
+	// 占位引擎决策（T-19 ①启动探测）：auto 每次冷启动重探；强制模式直接生效。
+	if a.phCtl != nil {
+		eff := a.phCtl.Resolve(ctx)
+		a.log.InfoContext(ctx, "app.placeholder_resolved",
+			"mode", a.phCtl.Snapshot().Mode,
+			"effective", eff,
+			"probe_available", a.phCtl.Snapshot().Probe.Available)
 	}
 	if a.engine != nil {
 		if err := a.engine.Start(ctx); err != nil {
