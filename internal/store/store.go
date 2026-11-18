@@ -389,6 +389,37 @@ type DriverSourceStore interface {
 	Count(ctx context.Context) (int64, error)
 }
 
+// CacheEntryStore 是 cache_entries 表的读写接口（T-18 内容缓存数据面，SDD §8 / FR-47/48）。
+// 所有写经单写者；读走独立连接池。时间戳单位统一为 UnixMilli。
+type CacheEntryStore interface {
+	// Upsert 按 key_hash 幂等写入（存在则覆盖非计数面字段）。
+	// 计数面（hit_count/open_handles/ref_count）用专用方法改，避免读改写丢失更新。
+	Upsert(ctx context.Context, e *model.CacheEntry) error
+	// Get 按 key_hash 读取；不存在返回 ErrNodeNotFound。
+	Get(ctx context.Context, keyHash string) (*model.CacheEntry, error)
+	// ListEvictCandidates SQL 粗筛淘汰候选（SDD §8.3）：
+	// state IN ('cached','partial') AND open_handles=0 AND 未 pin 或已过期
+	// AND last_access_at < cutoffMs（最近 1h 访问过的绝不淘汰），按 last_access_at ASC。
+	ListEvictCandidates(ctx context.Context, cutoffMs int64, limit int) ([]model.CacheEntry, error)
+	// AdjustHandles 原子增减 open_handles（可负），返回调整后的值。
+	AdjustHandles(ctx context.Context, keyHash string, delta int) (int, error)
+	// RecordAccess 记录一次访问：写 last_access_at / hit_count(×1000) / hit_decay_at。
+	RecordAccess(ctx context.Context, keyHash string, atMs, hitCountMilli, hitDecayMs int64) error
+	// SetPin 设置/清除 pin_expire_at（nil = 清除）。
+	SetPin(ctx context.Context, keyHash string, expireAtMs *int64, atMs int64) error
+	// MarkEvicted 淘汰落库：state=uncached, bytes_on_disk=0, block_bitmap=NULL；
+	// 同事务清 sync_state 的 cache_state/cached_bytes（SDD §8.3 步骤 d）。
+	MarkEvicted(ctx context.Context, keyHash string, atMs int64) error
+	// MarkVersionCorrupt 版本失效：旧 key 置 state=corrupt, ref_count=0（FR-48）。
+	MarkVersionCorrupt(ctx context.Context, keyHash string, atMs int64) error
+	// SumBytesOnDisk 返回 SUM(bytes_on_disk) WHERE state IN ('cached','partial')。
+	SumBytesOnDisk(ctx context.Context) (int64, error)
+	// Count 返回行数（自检）。
+	Count(ctx context.Context) (int64, error)
+	// Delete 删除一行（一致性校验发现损坏时用）。
+	Delete(ctx context.Context, keyHash string) error
+}
+
 // Store 是索引存储的聚合根：一个实例对应一个 index.db。
 type Store interface {
 	// UpsertDrive 写入/更新驱动注册镜像（drives 表；账号行的外键目标）。
@@ -408,6 +439,7 @@ type Store interface {
 	AuthProbes() AuthProbeStore
 	ProtocolEvents() ProtocolEventStore
 	DriverSources() DriverSourceStore
+	CacheEntries() CacheEntryStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。
 	SchemaVersion(ctx context.Context) (int, error)
 	// Ping 检查读写连通性（健康检查用）。

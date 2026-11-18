@@ -77,6 +77,7 @@ type DB struct {
 	probes         *authProbeStore
 	protocolEvents *protocolEventStore
 	sources        *driverSourceStore
+	cacheEntries   *cacheEntryStore
 }
 
 // Open 打开（必要时创建）索引库，执行自检与迁移，并启动写者 goroutine。
@@ -138,6 +139,7 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.probes = &authProbeStore{db: db}
 	db.protocolEvents = &protocolEventStore{db: db}
 	db.sources = &driverSourceStore{db: db}
+	db.cacheEntries = &cacheEntryStore{db: db}
 	return db, nil
 }
 
@@ -255,6 +257,9 @@ func (d *DB) ProtocolEvents() store.ProtocolEventStore { return d.protocolEvents
 
 // DriverSources 实现 store.Store。
 func (d *DB) DriverSources() store.DriverSourceStore { return d.sources }
+
+// CacheEntries 实现 store.Store（T-18 cache_entries 数据面）。
+func (d *DB) CacheEntries() store.CacheEntryStore { return d.cacheEntries }
 
 // SchemaVersion 实现 store.Store。
 func (d *DB) SchemaVersion(ctx context.Context) (int, error) {
