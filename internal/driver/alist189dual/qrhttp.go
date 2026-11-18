@@ -365,15 +365,8 @@ func (t *HTTPQRTransport) fetchTokens(ctx context.Context, sess *qrHTTPSession, 
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return map[string]string{}
 	}
-	out := map[string]string{}
-	for k, v := range raw {
-		if s, ok := v.(string); ok && s != "" {
-			// 驼峰 → 下划线归一（sessionKey/session_key 统一存 sessionKey）。
-			key := normalizeTokenKey(k)
-			out[key] = s
-		}
-	}
-	return out
+	// 归一化是确定性的：驼峰键优先，蛇形键永不覆盖（详见 normalizeTokenMap）。
+	return normalizeTokenMap(raw)
 }
 
 // dropSession 移除会话（过期/确认）。
@@ -453,19 +446,49 @@ func matchGroup(re *regexp.Regexp, s string) string {
 	return m[1]
 }
 
-func normalizeTokenKey(k string) string {
-	// session_key → sessionKey；其余保持原样（兼容服务端下划线命名）。
-	if i := strings.IndexByte(k, '_'); i >= 0 {
-		parts := strings.Split(k, "_")
-		out := parts[0]
-		for _, p := range parts[1:] {
-			if p != "" {
-				out += strings.ToUpper(p[:1]) + p[1:]
-			}
+// normalizeTokenMap 把 getSessionForPC 返回的原始键值对归一化为驼峰命名。
+// 规则是确定性的，与 map 遍历顺序无关：
+//  1. 第一遍写入原样为驼峰（不含下划线）的键；
+//  2. 第二遍处理蛇形键：归一化后仅在目标驼峰键不存在时补位，
+//     且蛇形键之间按字典序处理 —— 服务端同时返回 sessionKey/session_key
+//     两种命名时，结果恒取驼峰值（蛇形永不覆盖已存在的驼峰键）。
+func normalizeTokenMap(raw map[string]any) map[string]string {
+	out := map[string]string{}
+	for k, v := range raw {
+		if s, ok := v.(string); ok && s != "" && !strings.Contains(k, "_") {
+			out[k] = s
 		}
-		return out
 	}
-	return k
+	snake := make([]string, 0, len(raw))
+	for k := range raw {
+		if strings.Contains(k, "_") {
+			snake = append(snake, k)
+		}
+	}
+	sortStrings(snake)
+	for _, k := range snake {
+		s, ok := raw[k].(string)
+		if !ok || s == "" {
+			continue
+		}
+		key := normalizeTokenKey(k)
+		if _, exists := out[key]; !exists {
+			out[key] = s
+		}
+	}
+	return out
+}
+
+// normalizeTokenKey 蛇形 → 驼峰归一（session_key → sessionKey；无下划线保持原样）。
+func normalizeTokenKey(k string) string {
+	parts := strings.Split(k, "_")
+	out := parts[0]
+	for _, p := range parts[1:] {
+		if p != "" {
+			out += strings.ToUpper(p[:1]) + p[1:]
+		}
+	}
+	return out
 }
 
 func truncForErr(b []byte) string {

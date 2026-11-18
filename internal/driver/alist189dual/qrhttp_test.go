@@ -329,3 +329,83 @@ func TestHTTPQRTransportPollAuthIntegration(t *testing.T) {
 	}
 	_ = q
 }
+
+// TestNormalizeTokenMapDeterministic 归一化确定性回归：
+// 服务端同时返回驼峰与蛇形同名键时，结果恒取驼峰值；蛇形键单独出现时归一为驼峰。
+// 循环 100 次断言结果逐字段一致 —— 若归一化依赖 map 遍历顺序（历史 bug）必然 flake。
+func TestNormalizeTokenMapDeterministic(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  map[string]any
+		want map[string]string
+	}{
+		{
+			name: "双命名并存_驼峰胜出",
+			raw: map[string]any{
+				"sessionKey":   "sk-camel",
+				"session_key":  "sk-snake",
+				"accessToken":  "at-camel",
+				"access_token": "at-snake",
+			},
+			want: map[string]string{
+				"sessionKey":  "sk-camel",
+				"accessToken": "at-camel",
+			},
+		},
+		{
+			name: "仅蛇形_归一为驼峰",
+			raw: map[string]any{
+				"refresh_token": "rt-only",
+			},
+			want: map[string]string{"refreshToken": "rt-only"},
+		},
+		{
+			name: "蛇形空值不补位",
+			raw: map[string]any{
+				"sessionKey":  "sk-camel",
+				"session_key": "",
+			},
+			want: map[string]string{"sessionKey": "sk-camel"},
+		},
+		{
+			name: "非字符串与空驼峰忽略",
+			raw: map[string]any{
+				"sessionKey":  "",
+				"session_key": "sk-snake",
+				"uid":         12345,
+			},
+			want: map[string]string{"sessionKey": "sk-snake"},
+		},
+		{
+			name: "多蛇形同归一目标_字典序决定",
+			raw: map[string]any{
+				"login_name":   "n1",
+				"login__name_": "n2", // 归一亦为 loginName；字典序 '_'(0x5F) < 'n'(0x6E)，login__name_ 先写入
+			},
+			want: map[string]string{"loginName": "n2"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 100; i++ {
+				got := normalizeTokenMap(tc.raw)
+				if len(got) != len(tc.want) {
+					t.Fatalf("第 %d 次结果键数不符: got=%v want=%v", i, got, tc.want)
+				}
+				for k, wantV := range tc.want {
+					if got[k] != wantV {
+						t.Fatalf("第 %d 次键 %q 应为 %q（确定性破坏，疑似依赖 map 遍历顺序）: got=%v",
+							i, k, wantV, got)
+					}
+				}
+				// 蛇形原始键不得出现在结果里。
+				for k := range got {
+					if strings.Contains(k, "_") {
+						t.Fatalf("第 %d 次结果含未归一键 %q: %v", i, k, got)
+					}
+				}
+			}
+		})
+	}
+}
