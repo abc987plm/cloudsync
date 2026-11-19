@@ -6,6 +6,7 @@ import (
 	"context"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -93,9 +94,12 @@ func (s *Service) EventLoop(ctx context.Context) {
 					return
 				}
 				switch ev.Kind {
-				case "done", "failed", "canceled":
+				case "done":
 					s.cleanupSpool(ctx, ev.TaskID)
-					s.settleSyncRow(ctx, ev.TaskID)
+					s.settleSyncRow(ctx, ev.TaskID, true)
+				case "failed", "canceled":
+					s.cleanupSpool(ctx, ev.TaskID)
+					s.settleSyncRow(ctx, ev.TaskID, false)
 				}
 				// 扇出给所有 SSE 订阅者（未订阅时 no-op）。
 				s.PublishEvent(ev)
@@ -145,10 +149,13 @@ func (s *Service) SweepSpool(ctx context.Context) {
 // joinSpool 拼路径（filepath 包装）。
 func joinSpool(dir, name string) string { return dir + string(os.PathSeparator) + name }
 
-// settleSyncRow 把同步盘任务对应的 sync_state 行从活动态复位为 idle
-// （P0 十轮：此前任务终态不回写同步行，一次失败会让该文件永远卡在
-// queued/running、再也不会重试；下一次对账凭 idle 重新评估并重提交）。
-func (s *Service) settleSyncRow(ctx context.Context, taskID string) {
+// settleSyncRow 把同步盘任务对应的 sync_state 行按终态回写（P0 十轮）：
+//   - done：写"已同步 + 基线"（此前不回写，上传成功后下一轮对账因无基线
+//     把同一文件误判 conflict）；
+//   - failed/canceled：活动态复位 idle（否则该文件永远卡 queued、不再重试）。
+//
+// 基线写入失败（如云端 Stat 暂不可达）时退化为仅复位 idle，下一轮对账收敛。
+func (s *Service) settleSyncRow(ctx context.Context, taskID string, done bool) {
 	t, err := s.opt.Store.Transfers().Get(ctx, taskID)
 	if err != nil || t == nil || t.SyncRootID == nil {
 		return
@@ -161,9 +168,60 @@ func (s *Service) settleSyncRow(ctx context.Context, taskID string) {
 	if gerr != nil || row == nil {
 		return
 	}
+	if done {
+		if merr := s.markSyncedWithBase(ctx, t, row, rel); merr == nil {
+			return
+		}
+	}
 	if !row.TransferState.IsActivity() {
 		return
 	}
 	_ = s.opt.Store.SyncStates().UpdateState(ctx, rootID, rel,
 		row.SyncState, model.SubIdle, "", "", time.Now().UnixMilli())
+}
+
+// markSyncedWithBase 任务成功后写基线：云端 Stat 拿真实 mtime/hash，与本地
+// mtime 一起落 Base（base 单位毫秒；CloudEntry.Mtime 是 Unix 秒）。
+func (s *Service) markSyncedWithBase(ctx context.Context, t *model.TransferTask,
+	row *model.SyncStateRow, rel string) error {
+
+	cloudPath := t.DstPath
+	if t.Kind == model.TransferDownload {
+		cloudPath = t.SrcPath
+	}
+	p, perr := model.ParseCloudPath(cloudPath)
+	if perr != nil {
+		return perr
+	}
+	d, derr := s.Driver(ctx, t.AccountID)
+	if derr != nil {
+		return derr
+	}
+	e, serr := d.Stat(ctx, p)
+	if serr != nil || e == nil {
+		if serr == nil {
+			serr = model.E(model.CodeCloudNotFound, "Stat 未返回条目")
+		}
+		return serr
+	}
+	var localMtimeMs int64
+	if root, rerr := s.opt.Store.SyncRoots().Get(ctx, *t.SyncRootID); rerr == nil {
+		abs := filepath.Join(root.LocalPath, filepath.FromSlash(rel))
+		if fi, ferr := os.Stat(abs); ferr == nil {
+			localMtimeMs = fi.ModTime().UnixMilli()
+		}
+	}
+	if localMtimeMs == 0 {
+		localMtimeMs = row.MtimeLocal
+	}
+	row.SyncState = model.StateSynced
+	row.TransferState = model.SubIdle
+	row.Progress = 0
+	row.UpdatedAt = time.Now().UnixMilli()
+	row.Base = model.BaseVersion{
+		MtimeLocal: localMtimeMs,
+		MtimeCloud: e.Mtime * 1000,
+		Hash:       e.Hash,
+	}
+	return s.opt.Store.SyncStates().Upsert(ctx, row)
 }
