@@ -33,6 +33,13 @@ type TransferSubmitter interface {
 	Submit(ctx context.Context, t *model.TransferTask) error
 }
 
+// ActiveKeySource 是提交器的可选扩展：回答"某账号哪些 FileKey 有活跃任务"
+// （P0 十轮：陈旧 queued 行自愈的前置判断）。生产 *transport.Engine 实现；
+// 测试 fake 不实现时按旧语义保守跳过（活动态一律视为仍在跑）。
+type ActiveKeySource interface {
+	ActiveFileKeys(ctx context.Context, accountID string) (map[string]bool, error)
+}
+
 // CloudMover 是云端改名的窄接口（生产注入 driver.Driver.Move 的适配层，
 // 测试注入 fake）。重命名零流量的唯一通道：本地纯改名 + 云端未变 →
 // 直接 Move 云端条目，不产生上传/下载任务（SRS"100 文件改名上传流量 < 2MB"）。
@@ -69,12 +76,22 @@ type StateEngine struct {
 	exMu    stdsync.Mutex
 	exCache map[string]exCacheEntry
 
+	// 活动任务 FileKey 缓存（P0 十轮：陈旧 queued 行自愈需要判断任务是否真在跑）。
+	activeMu   stdsync.Mutex
+	activeKeys map[string]activeKeysEntry
+
 	// 统计计数（观测/测试断言用）。
 	processed       int64 // 成功处理的变更数
 	stateUpserts    int64 // 状态落库次数
 	tasksSubmitted  int64 // 实际提交的传输任务数
 	taskSkipped     int64 // 因已有活动而跳过的提交数
 	computeFailures int64 // 组装输入/落库失败次数
+}
+
+// activeKeysEntry 是单账号"活动任务 FileKey 集合"的短 TTL 缓存项。
+type activeKeysEntry struct {
+	keys map[string]bool
+	atMs int64
 }
 
 // exCacheEntry 是单 root 的排除匹配器缓存项。
@@ -377,8 +394,16 @@ func (e *StateEngine) maybeSubmit(ctx context.Context, root *model.SyncRoot, rel
 		return nil // dry-run
 	}
 	if existing != nil && existing.TransferState.IsActivity() {
-		e.taskSkipped++
-		return nil
+		fileKey := root.ID + ":" + relPath
+		if e.hasActiveTask(ctx, root.AccountID, fileKey) {
+			e.taskSkipped++
+			return nil
+		}
+		// 陈旧活动态自愈（P0 十轮）：行标着 queued/running，但传输队列里没有
+		// 对应任务（典型来源：一次 Submit/执行失败后终态未回写到同步行）。
+		// 不修复的话该文件永远不再上传/下载。重置为 idle 后继续本轮提交。
+		_ = e.opts.Store.SyncStates().UpdateState(ctx, root.ID, relPath,
+			res.State, model.SubIdle, "", "", e.opts.Now())
 	}
 
 	var task *model.TransferTask
@@ -409,6 +434,31 @@ func (e *StateEngine) maybeSubmit(ctx context.Context, root *model.SyncRoot, rel
 	// 任务已入队 → 条目传输子状态推进为 queued（仍走状态面入口）。
 	return e.opts.Store.SyncStates().UpdateState(ctx, root.ID, relPath,
 		res.State, model.SubQueued, "", "", e.opts.Now())
+}
+
+// hasActiveTask 判断该 FileKey 是否有真正活跃（queued/running）的传输任务。
+// 提交器未实现 ActiveKeySource（如测试 fake）→ 保守返回 true（旧语义：
+// 活动态一律跳过）。生产提交器按队列实况回答，单账号结果缓存 2s。
+func (e *StateEngine) hasActiveTask(ctx context.Context, accountID, fileKey string) bool {
+	src, ok := e.opts.Transfers.(ActiveKeySource)
+	if !ok {
+		return true
+	}
+	e.activeMu.Lock()
+	defer e.activeMu.Unlock()
+	nowMs := e.opts.Now()
+	if ent, hit := e.activeKeys[accountID]; hit && nowMs-ent.atMs < 2000 {
+		return ent.keys[fileKey]
+	}
+	keys, err := src.ActiveFileKeys(ctx, accountID)
+	if err != nil || keys == nil {
+		return true // 查询失败按保守语义处理（宁可跳过，不可重复入队）
+	}
+	if e.activeKeys == nil {
+		e.activeKeys = make(map[string]activeKeysEntry, 2)
+	}
+	e.activeKeys[accountID] = activeKeysEntry{keys: keys, atMs: nowMs}
+	return keys[fileKey]
 }
 
 // inferTaskKind 在条目有排队/执行活动时推断活动类型：

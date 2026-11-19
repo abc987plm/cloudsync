@@ -36,6 +36,14 @@ type fakeStore struct {
 // Transfers 实现 store.Store（引擎启动与暂存清扫会用到）。
 func (f *fakeStore) Transfers() store.TransferTaskStore { return &f.transfers }
 
+// SyncRoots 实现 store.Store（周期对账调度器会列举同步盘；空表即可）。
+func (f *fakeStore) SyncRoots() store.SyncRootStore { return fakeSyncRoots{} }
+
+// fakeSyncRoots 是 SyncRootStore 的空实现（无同步盘）。
+type fakeSyncRoots struct{ store.SyncRootStore }
+
+func (fakeSyncRoots) List(context.Context) ([]model.SyncRoot, error) { return nil, nil }
+
 // fakeTransfers 是 TransferTaskStore 的安全占位实现（无任务、无状态）。
 type fakeTransfers struct{}
 

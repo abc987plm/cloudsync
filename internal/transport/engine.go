@@ -253,6 +253,26 @@ func (e *Engine) Stop(ctx context.Context) error {
 }
 
 // Submit 入队一个新任务。
+// ActiveFileKeys 实现 sync.ActiveKeySource：返回该账号在队列中真正活跃
+// （queued/running）的任务 FileKey 集合（P0 十轮陈旧活动态自愈的判断依据）。
+func (e *Engine) ActiveFileKeys(ctx context.Context, accountID string) (map[string]bool, error) {
+	tasks, err := e.opts.Store.Transfers().List(ctx, store.TransferQuery{
+		AccountID: accountID,
+		States:    []model.TransferState{model.TransferQueued, model.TransferRunning},
+		Limit:     1000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	keys := make(map[string]bool, len(tasks))
+	for i := range tasks {
+		if tasks[i].FileKey != "" {
+			keys[tasks[i].FileKey] = true
+		}
+	}
+	return keys, nil
+}
+
 func (e *Engine) Submit(ctx context.Context, t *model.TransferTask) error {
 	if t == nil {
 		return model.E(model.CodeParamInvalid, "transport: 任务不得为空")

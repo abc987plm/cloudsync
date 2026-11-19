@@ -10,6 +10,7 @@ package sync
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -343,3 +344,47 @@ func TestEngineUnknownRootRejected(t *testing.T) {
 
 // 编译期守住 FeedRaw 的 usn 依赖（与 intake 测试同源，防止误删 import）。
 var _ = usn.ReasonFileCreate
+
+// activeAwareMock 实现 ActiveKeySource 的提交器（陈旧活动态自愈测试用）。
+type activeAwareMock struct {
+	mockTransfers
+	active map[string]bool
+}
+
+func (m *activeAwareMock) ActiveFileKeys(_ context.Context, _ string) (map[string]bool, error) {
+	return m.active, nil
+}
+
+// TestEngineStaleActivitySelfHeal 陈旧 queued 行（任务已终态/提交失败遗留）自愈：
+// 队列里没有对应活动任务时，重新提交（P0 十轮）。
+func TestEngineStaleActivitySelfHeal(t *testing.T) {
+	engine, db, _, _, _ := newEngineFixture(t, func(o *StateEngineOptions) {
+		o.Transfers = &activeAwareMock{active: map[string]bool{}} // 队列无任务
+	})
+	ctx := context.Background()
+	root, err := db.SyncRoots().Get(ctx, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 预置一条陈旧 queued 行。
+	if err := db.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: "r1", RelPath: "stale.txt", SyncState: model.StatePendingUpload,
+		TransferState: model.SubQueued, CacheState: model.CacheUncached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 本地写真文件，触发 upsert 变更。
+	if err := os.WriteFile(filepath.Join(root.LocalPath, "stale.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs := ChangeSet{SyncRootID: "r1", Changes: []StableChange{
+		{SyncRootID: "r1", Kind: ChangeUpsert, RelPath: "stale.txt", Size: 5, Mtime: 200},
+	}}
+	if err := engine.Submit(ctx, cs); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	mt := engine.opts.Transfers.(*activeAwareMock)
+	if mt.count(model.TransferUpload) != 1 {
+		t.Fatalf("陈旧活动态应自愈并重新提交，实际任务数=%d", mt.count(model.TransferUpload))
+	}
+}

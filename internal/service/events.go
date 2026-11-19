@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/cloudsync/drive/internal/driver"
 	"github.com/cloudsync/drive/internal/model"
@@ -94,6 +95,7 @@ func (s *Service) EventLoop(ctx context.Context) {
 				switch ev.Kind {
 				case "done", "failed", "canceled":
 					s.cleanupSpool(ctx, ev.TaskID)
+					s.settleSyncRow(ctx, ev.TaskID)
 				}
 				// 扇出给所有 SSE 订阅者（未订阅时 no-op）。
 				s.PublishEvent(ev)
@@ -142,3 +144,26 @@ func (s *Service) SweepSpool(ctx context.Context) {
 
 // joinSpool 拼路径（filepath 包装）。
 func joinSpool(dir, name string) string { return dir + string(os.PathSeparator) + name }
+
+// settleSyncRow 把同步盘任务对应的 sync_state 行从活动态复位为 idle
+// （P0 十轮：此前任务终态不回写同步行，一次失败会让该文件永远卡在
+// queued/running、再也不会重试；下一次对账凭 idle 重新评估并重提交）。
+func (s *Service) settleSyncRow(ctx context.Context, taskID string) {
+	t, err := s.opt.Store.Transfers().Get(ctx, taskID)
+	if err != nil || t == nil || t.SyncRootID == nil {
+		return
+	}
+	rootID, rel, ok := strings.Cut(t.FileKey, ":")
+	if !ok || rel == "" {
+		return
+	}
+	row, gerr := s.opt.Store.SyncStates().Get(ctx, rootID, rel)
+	if gerr != nil || row == nil {
+		return
+	}
+	if !row.TransferState.IsActivity() {
+		return
+	}
+	_ = s.opt.Store.SyncStates().UpdateState(ctx, rootID, rel,
+		row.SyncState, model.SubIdle, "", "", time.Now().UnixMilli())
+}
