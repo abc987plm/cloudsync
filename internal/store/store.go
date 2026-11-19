@@ -247,6 +247,8 @@ type SyncStateStore interface {
 	// 返回 (rows, nextCursor)：nextCursor 非空表示还有下一页（把它作为
 	// 下一次调用的 cursor 即可）；行按 rel_path 字典序排列。
 	ListPage(ctx context.Context, syncRootID, status, cursor string, limit int) ([]model.SyncStateRow, string, error)
+	// Delete 删除单行（内置临时项的陈旧行清理，P0 十四轮）。
+	Delete(ctx context.Context, syncRootID, relPath string) error
 	// DeleteByRoot 清空某同步盘的全部状态行（解绑时）。
 	DeleteByRoot(ctx context.Context, syncRootID string) (int64, error)
 	// Count 返回行数（自检用）。

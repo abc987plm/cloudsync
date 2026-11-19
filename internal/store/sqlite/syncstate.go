@@ -275,6 +275,18 @@ func (s *syncStateStore) UpdateState(ctx context.Context, syncRootID, relPath st
 }
 
 // DeleteByRoot 实现 store.SyncStateStore。
+// Delete 删除单行（内置临时项的陈旧行清理，P0 十四轮）。
+func (s *syncStateStore) Delete(ctx context.Context, syncRootID, relPath string) error {
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			"DELETE FROM sync_state WHERE sync_root_id = ? AND rel_path = ?",
+			syncRootID, relPath); err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "删除状态行失败: %s", relPath)
+		}
+		return nil
+	})
+}
+
 func (s *syncStateStore) DeleteByRoot(ctx context.Context, syncRootID string) (int64, error) {
 	var affected int64
 	err := s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {

@@ -965,6 +965,10 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		return err
 	}
 
+	// 内置临时项陈旧行清理（P0 十四轮）：历史版本曾把 *.part 等当普通文件写入
+	// sync_state；本轮起不再产生，但旧行需删除，否则 UI 永远残留"待上传"。
+	r.purgeBuiltinRows(ctx, root)
+
 	// 批量落库完成后统一提交任务（Submit 失败只计数，不回滚状态）。
 	for i := range pendings {
 		if dry {
@@ -1511,4 +1515,22 @@ func (r *Reconciler) conflictContentEqual(_ context.Context, root *model.SyncRoo
 	}
 	r.opts.Logger.Info("sync.conflict.content_differs", "path", rel, "local", got, "cloud", want)
 	return false
+}
+
+// purgeBuiltinRows 删除内置临时项（*.part/*.tmp/~$*/.cloudsync-trash）的历史状态行。
+// 单次对账一遍全表扫描；失败只告警（下轮重试）。
+func (r *Reconciler) purgeBuiltinRows(ctx context.Context, root *model.SyncRoot) {
+	rows, _, err := r.opts.Store.SyncStates().ListPage(ctx, root.ID, "", "", 1000)
+	if err != nil {
+		return
+	}
+	for i := range rows {
+		if !IsBuiltinTempRel(rows[i].RelPath) {
+			continue
+		}
+		if derr := r.opts.Store.SyncStates().Delete(ctx, root.ID, rows[i].RelPath); derr != nil {
+			r.opts.Logger.Warn("sync.reconcile.purge_builtin_failed",
+				"path", rows[i].RelPath, "err", derr.Error())
+		}
+	}
 }

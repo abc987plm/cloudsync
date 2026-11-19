@@ -607,3 +607,25 @@ func TestPermDeniedMarksTerminal(t *testing.T) {
 		t.Fatalf("终态文件不得再排队下载: %d", n)
 	}
 }
+
+// TestPurgeStalePartRows 历史遗留的 .part 状态行在下一轮对账被清除（P0 十四轮）。
+func TestPurgeStalePartRows(t *testing.T) {
+	rc, _, _, dir, _ := newReconcileFixture(t, nil)
+	ctx := context.Background()
+	writeLocal(t, dir, "keep.txt", "hello", 1700000000000)
+	if err := rc.opts.Store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: "r1", RelPath: "old.bin.part", SyncState: model.StatePendingUpload,
+		TransferState: model.SubIdle, CacheState: model.CacheCached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.Run(ctx, "r1", ModeFull); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "old.bin.part"); row != nil {
+		t.Fatalf(".part 陈旧行应被清除: %+v", row)
+	}
+	if row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "keep.txt"); row == nil {
+		t.Fatal("正常文件行不应被误删")
+	}
+}
