@@ -823,14 +823,25 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		// 无 open 行（历史遗留：对账当时未接冲突服务）→ 用户无法裁决、状态永卡。
 		// 处理：双端同尺寸 → 判 synced（同内容高置信）；否则补建档（Detect），
 		// 让裁决端点可用。新检出的冲突（无既有行）保持原语义（引擎侧建档）。
-		if res.State == model.StateConflict && existing != nil &&
-			existing.SyncState == model.StateConflict && r.opts.Conflicts != nil &&
+		if res.State == model.StateConflict && r.opts.Conflicts != nil &&
 			!r.opts.Conflicts.IsOpen(ctx, root.ID, rel) {
-			if localExists && cm != nil && size == cm.Size {
+			switch {
+			case localExists && cm == nil:
+				// 悬空且云端已消失：本地即为唯一副本（同内容上传历史所致）。
+				res = StateResult{State: model.StateLocalOnly}
+			case !localExists && cm != nil:
+				res = StateResult{State: model.StateCloudOnly}
+			case existing != nil && existing.SyncState == model.StateConflict &&
+				localExists && cm != nil && size == cm.Size:
+				// 悬空且双端同尺寸：同内容高置信（上传成功的自指冲突）→ synced。
 				res = StateResult{State: model.StateSynced}
-			} else if _, derr := r.opts.Conflicts.Detect(ctx, root, rel, in); derr != nil {
-				r.opts.Logger.Warn("sync.reconcile.conflict_detect_failed",
-					"path", rel, "err", derr.Error())
+			default:
+				// 真冲突：只建档不执行策略（对账无副作用，保证"预估=实际"），
+				// 用户经 resolve 端点裁决。
+				if _, derr := r.opts.Conflicts.EnsureRecord(ctx, root, rel, in); derr != nil {
+					r.opts.Logger.Warn("sync.reconcile.conflict_detect_failed",
+						"path", rel, "err", derr.Error())
+				}
 			}
 		}
 

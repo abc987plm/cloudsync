@@ -475,6 +475,51 @@ func (s *ConflictService) IsOpen(ctx context.Context, rootID, relPath string) bo
 	return err == nil
 }
 
+// EnsureRecord 只建冲突记录（不执行策略、不改动任何文件）。
+//
+// 用途：对账（Reconciler）检出 conflict 时保证"有行可裁决"——此前的对账完全
+// 不接冲突服务，sync_state 标 conflict 但 conflicts 表永远空（悬空、不可裁决，
+// P0 十二轮 bug）。策略执行留给用户裁决（resolve 端点）或引擎事件路径，避免
+// 对账（尤其 Estimar/预估）产生副作用、破坏"预估=实际"不变式。
+func (s *ConflictService) EnsureRecord(ctx context.Context, root *model.SyncRoot,
+	rel string, in StateInput) (*model.ConflictRecord, error) {
+
+	conflicts := s.opts.Store.Conflicts()
+	if existing, gerr := conflicts.GetOpenByPath(ctx, root.ID, rel); gerr == nil {
+		return existing, nil
+	} else if model.CodeOf(gerr) != model.CodeStoreNotFound {
+		return nil, model.Wrap(model.CodeStoreIO, gerr, "查询冲突失败: %s", rel)
+	}
+	now := s.opts.Now()
+	var nodeID int64
+	if in.CloudExists {
+		if n, nerr := s.opts.Store.Nodes().GetByPath(ctx, root.AccountID,
+			joinCloudPath(root.CloudRelPath, rel)); nerr == nil {
+			nodeID = n.ID
+		}
+	}
+	rec := &model.ConflictRecord{
+		SyncRootID: root.ID,
+		NodeID:     nodeID,
+		RelPath:    rel,
+		GroupID:    "cg-" + rel + "@" + strconvFormatMs(now),
+		LocalMtime: in.MtimeLocal,
+		LocalSize:  in.SizeLocal,
+		LocalHash:  in.HashLocal,
+		CloudMtime: in.MtimeCloud,
+		CloudSize:  in.SizeCloud,
+		CloudHash:  in.HashCloud,
+		BaseHash:   in.Base.Hash,
+		Strategy:   root.ConflictPolicy,
+		State:      model.ConflictOpen,
+		CreatedAt:  now.UnixMilli(),
+	}
+	if err := conflicts.Create(ctx, rec); err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "写冲突记录失败: %s", rel)
+	}
+	return rec, nil
+}
+
 // Detect 处理一条被判定为冲突的条目（engine/reconcile 检出后调用）。
 //
 // 流程：幂等检查（已有 open 冲突直接返回）→ 落 conflicts 表 →
