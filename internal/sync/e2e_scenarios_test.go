@@ -360,7 +360,7 @@ func TestE2EScenarios(t *testing.T) {
 		{name: "08_双端改_冲突keep_both落地", run: caseBothModifiedKeepBoth},
 		{name: "09_双端同名新增_冲突", run: caseBothCreateConflict},
 		{name: "10_51文件批量删除_确认门", run: caseBatchDeleteConfirmGate},
-		{name: "11_排除规则目录变更_ignored不上传", exclude: "node_modules\n*.tmp", run: caseExcludeRulesIgnored},
+		{name: "11_排除规则目录变更_ignored不上传", exclude: "node_modules\n*.log", run: caseExcludeRulesIgnored},
 		{name: "12_仅大小写改名_两步零上传", run: caseCaseOnlyRename},
 		{name: "13_独占句柄_copy_on_upload", run: caseExclusiveHandleCopyOnUpload},
 		{name: "14_空文件", run: caseEmptyFile},
@@ -669,7 +669,8 @@ func caseBatchDeleteConfirmGate(t *testing.T, env *e2eEnv) {
 func caseExcludeRulesIgnored(t *testing.T, env *e2eEnv) {
 	writeLocal(t, env.dir, "keep.txt", "keep", e2eMtime)
 	writeLocal(t, env.dir, "node_modules/lib/x.js", "dep", e2eMtime)
-	writeLocal(t, env.dir, "cache.tmp", "tmp", e2eMtime)
+	writeLocal(t, env.dir, "cache.log", "log", e2eMtime)
+	writeLocal(t, env.dir, "partial.txt.part", "part", e2eMtime)
 	env.fc.addDir("node_modules", e2eMtime)
 	env.fc.addFile("node_modules", "c.js", 3, e2eMtime)
 	env.fc.addFile("", "cloud.txt", 6, e2eMtime)
@@ -678,20 +679,22 @@ func caseExcludeRulesIgnored(t *testing.T, env *e2eEnv) {
 	if err != nil {
 		t.Fatalf("Run 失败: %v", err)
 	}
-	// 排除项：本地 3（cache.tmp、node_modules 目录、x.js）+ 云端 2（目录、c.js）。
-	if rep.Skipped != 5 {
-		t.Fatalf("Skipped = %d，期望 5: %+v", rep.Skipped, rep)
+	// 排除项：本地 4（cache.log、partial.txt.part 内置、node_modules 目录、x.js）
+	// + 云端 2（目录、c.js）= 6。
+	if rep.Skipped != 6 {
+		t.Fatalf("Skipped = %d，期望 6: %+v", rep.Skipped, rep)
 	}
 	if env.mock.count(model.TransferUpload) != 1 || env.mock.count(model.TransferDownload) != 1 {
 		t.Fatalf("排除项不应产生任务: up=%d down=%d",
 			env.mock.count(model.TransferUpload), env.mock.count(model.TransferDownload))
 	}
 	mustState(t, env, "keep.txt", model.StatePendingUpload)
-	mustState(t, env, "cache.tmp", model.StateIgnored)
+	mustState(t, env, "cache.log", model.StateIgnored)
+	noState(t, env, "partial.txt.part") // 内置临时项不落行（P0 十四轮）
 	mustState(t, env, "node_modules", model.StateIgnored)
 	mustState(t, env, "node_modules/lib/x.js", model.StateIgnored)
 	noState(t, env, "node_modules/c.js") // 云端排除项不进索引不落行
-	if env.mock.tasks[0].FileKey == "r1:cache.tmp" || env.mock.tasks[0].FileKey == "r1:node_modules/lib/x.js" {
+	if env.mock.tasks[0].FileKey == "r1:node_modules/lib/x.js" {
 		t.Fatal("排除项不应入队")
 	}
 }

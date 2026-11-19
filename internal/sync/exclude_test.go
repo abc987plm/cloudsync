@@ -72,8 +72,19 @@ func TestExcludeMatcherPathRule(t *testing.T) {
 	}
 }
 
+// TestNewExcludeMatcherEmpty 空用户规则时仍保留内置默认项（P0 十四轮：
+// *.part/*.tmp/.cloudsync-trash/~$* 恒生效，不可被用户规则取消）。
 func TestNewExcludeMatcherEmpty(t *testing.T) {
-	if NewExcludeMatcher("") != nil || NewExcludeMatcher("  \n# only comment\n") != nil {
-		t.Fatal("空规则应返回 nil 匹配器")
+	m := NewExcludeMatcher("")
+	if m == nil {
+		t.Fatal("内置默认规则应始终生效（不可返回 nil）")
+	}
+	for _, rel := range []string{"a.part", "dir/b.tmp", ".cloudsync-trash/x", "~$report.docx"} {
+		if m.Match(rel) == "" {
+			t.Fatalf("内置排除未命中: %s", rel)
+		}
+	}
+	if m.Match("normal.txt") != "" {
+		t.Fatal("普通文件不应被内置规则排除")
 	}
 }

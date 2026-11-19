@@ -214,6 +214,11 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 	if relPath == "" {
 		return nil // 根目录自身不进状态机
 	}
+	// 内置临时文件（*.part/*.tmp/~$*/.cloudsync-trash）：不落状态、不提交任务
+	//（P0 十四轮：下载 .part 曾被 USN 引擎当普通上传，污染云端）。
+	if IsBuiltinTempRel(relPath) {
+		return nil
+	}
 
 	// ---- 组装 StateInput ----
 	row, rowErr := e.opts.Store.SyncStates().Get(ctx, root.ID, relPath)
@@ -253,13 +258,17 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 	// ---- L1 阈值预下载（P0 十三轮，与对账同口径）----
 	// USN 实时路径同样适用：云端新文件/占位重扫时，≤ 阈值的直接排队完整下载，
 	// 不做稀疏占位（双击即可打开）。永久失败（PERM_DENIED，如版权限制）不重试。
-	if res.State == model.StateCloudOnly && e.opts.InlineDownloadMaxFn != nil {
-		maxBytes := e.opts.InlineDownloadMaxFn()
+	if res.State == model.StateCloudOnly {
 		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
-		if maxBytes > 0 && !permFailed && in.SizeCloud <= maxBytes &&
-			root.Direction.AllowsDownload() {
-			res = StateResult{State: model.StatePendingDownload}
-			in.Task = model.SubIdle
+		// PERM_DENIED 永久失败 → failed 终态（P0 十四轮，与对账同口径）。
+		if permFailed {
+			res = StateResult{State: model.StateFailed}
+		} else if e.opts.InlineDownloadMaxFn != nil {
+			maxBytes := e.opts.InlineDownloadMaxFn()
+			if maxBytes > 0 && in.SizeCloud <= maxBytes && root.Direction.AllowsDownload() {
+				res = StateResult{State: model.StatePendingDownload}
+				in.Task = model.SubIdle
+			}
 		}
 	}
 

@@ -23,6 +23,12 @@ package sync
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
+	"hash"
+	"io"
 	"log/slog"
 	"os"
 	"path"
@@ -80,6 +86,8 @@ type Report struct {
 	TasksSubmitted int64
 	// InlineDownloads 是按阈值（L1 小文件预下载）升级为下载的条目数（P0 十三轮）。
 	InlineDownloads int64
+	// ConflictHealed 是"内容等价、仅 mtime 不同"被自愈为 synced 的冲突数（P0 十四轮）。
+	ConflictHealed int64
 	// PlaceholdersCreated 本轮创建的占位数（文件+目录；T-19）。
 	PlaceholdersCreated int64
 	// PlaceholderFailed 占位创建失败数（单条失败不中断对账）。
@@ -742,6 +750,9 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 					isDir = m.IsDir // 仅云端剩余项：类型取云端元数据
 				}
 				delete(cloudIdx, rel)
+				if IsBuiltinTempRel(rel) {
+					return nil // 内置临时项：连状态行都不产生（P0 十四轮）
+				}
 				existing, gerr := r.getStateRow(ctx, root.ID, rel)
 				if gerr != nil {
 					return gerr
@@ -823,11 +834,28 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		// 占位引擎启用（T-19）：首同步仅云端文件建占位而非排队整文件下载。
 		in.PlaceholderFirstSync = r.opts.PlaceholderCreator != nil
 		res := Compute(in)
+		// 永久性失败终态（P0 十四轮）：PERM_DENIED（如天翼版权限制）是云端永久
+		// 拒绝 → 转 failed 终态（UI 显示明确原因），不再留在下载队列反复重试。
+		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
+		if permFailed && (res.State == model.StateCloudOnly || res.State == model.StatePendingDownload) {
+			res = StateResult{State: model.StateFailed}
+		}
+
+		// 内容等价自愈（P0 十四轮）：双端同尺寸时比较内容——hash 优先（按云端
+		// hash 串长选算法），无云端 hash 则按尺寸判定（WARN 审计）。相同 → synced
+		// 并重写基线；不同 → 保持真冲突。避免"下载后 mtime 变化"引发满屏假冲突
+		//（实测 14 条全为此类）。
+		conflictHealed := false
+		if res.State == model.StateConflict && localExists && cm != nil && size == cm.Size {
+			if r.conflictContentEqual(ctx, root, rel, cm) {
+				res = StateResult{State: model.StateSynced}
+				conflictHealed = true
+				rep.ConflictHealed++
+			}
+		}
+
 		// L1 阈值预下载（P0 十三轮）：小文件不做占位、直接下载（双击可开）。
 		// 仅作用于"纯云端"条目；已有占位文件重扫时同样命中（转为补下载）。
-		// 永久性失败（如天翼版权限制 PERM_DENIED）不再自动重试：保持占位 + UI
-		// 提示，避免每轮周期对账都撞同一堵墙（P0 十三轮：小王子.txt 实测）。
-		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
 		if res.State == model.StateCloudOnly && cm != nil && !permFailed &&
 			r.opts.InlineDownloadMaxBytes > 0 && cm.Size <= r.opts.InlineDownloadMaxBytes &&
 			root.Direction.AllowsDownload() {
@@ -881,6 +909,16 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		}
 
 		row := buildStateRow(root.ID, rel, false, res, transfer, existing, mtime, now)
+		if conflictHealed {
+			// 内容等价 → 双端即一致：基线取本次观测（本地 mtime + 云端 mtime/hash）。
+			row.Base = model.BaseVersion{MtimeLocal: mtime, MtimeCloud: cm.Mtime, Hash: cm.Hash}
+			row.ErrorCode, row.ErrorDetail = "", ""
+		}
+		if res.State == model.StateFailed && row.ErrorCode == "" {
+			// failed 终态必须携带原因（P0 十四轮：PERM_DENIED 需在 UI 可见）。
+			row.ErrorCode = existingError(existing)
+			row.ErrorDetail = existingDetail(existing)
+		}
 		if localExists {
 			// 本地有真实内容 → 缓存态为 cached（删除场景判定依赖此语义：
 			// uncached = 占位（云端文件、内容未落地），cached = 内容在本盘）。
@@ -1429,4 +1467,48 @@ func existingDetail(existing *model.SyncStateRow) string {
 		return ""
 	}
 	return existing.ErrorDetail
+}
+
+// conflictContentEqual 判定"双端内容是否等价"（冲突自愈用，P0 十四轮）。
+//
+// 云端 hash 存在时按串长选算法（32=md5/40=sha1/64=sha256）流式计算本地比对；
+// 云端无 hash（部分驱动 List 不返回摘要）时退化为"尺寸相同即等价"并打 WARN
+// 供审计——仅作用于 size 已相等的冲突，且实际场景绝大多数是"下载后本地 mtime
+// 变化、内容一致"。
+func (r *Reconciler) conflictContentEqual(_ context.Context, root *model.SyncRoot,
+	rel string, cm *cloudMeta) bool {
+
+	want := strings.ToLower(strings.TrimSpace(cm.Hash))
+	if want == "" {
+		r.opts.Logger.Warn("sync.conflict.heal_size_only", "path", rel,
+			"size", cm.Size, "msg", "云端无 hash，按尺寸判等价")
+		return true
+	}
+	var h hash.Hash
+	switch len(want) {
+	case 32:
+		h = md5.New()
+	case 40:
+		h = sha1.New()
+	case 64:
+		h = sha256.New()
+	default:
+		r.opts.Logger.Warn("sync.conflict.heal_size_only", "path", rel,
+			"hash_len", len(want), "msg", "云端 hash 算法未知，按尺寸判等价")
+		return true
+	}
+	f, err := os.Open(localAbs(root.LocalPath, rel))
+	if err != nil {
+		return false // 读不到本地内容 → 保守按冲突处理
+	}
+	defer f.Close()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	if got == want {
+		return true
+	}
+	r.opts.Logger.Info("sync.conflict.content_differs", "path", rel, "local", got, "cloud", want)
+	return false
 }

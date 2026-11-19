@@ -23,9 +23,21 @@ type ExcludeMatcher struct {
 	rules model.ExcludeRules
 }
 
-// NewExcludeMatcher 从规则文本构造匹配器；空文本返回 nil（调用方零开销直通）。
+// BuiltinExcludeRules 是内置默认排除项（用户规则不可取消，P0 十四轮）。
+//
+//   - *.part / *.tmp：传输临时文件（T-18 下载 .part 约定）——曾被当普通文件
+//     同步，污染云端（实测 readme.txt.part → pending_upload）；
+//   - .cloudsync-trash：删除落点目录（SDD §9.5）；
+//   - ~$*：Office 打开锁文件，内容无意义且高频变动。
+const BuiltinExcludeRules = "*.part\n*.tmp\n.cloudsync-trash\n~$*"
+
+// NewExcludeMatcher 从规则文本构造匹配器（内置默认规则恒生效，与用户规则合并）。
 func NewExcludeMatcher(raw string) *ExcludeMatcher {
-	rules := model.ParseExcludeRules(raw)
+	merged := BuiltinExcludeRules
+	if strings.TrimSpace(raw) != "" {
+		merged = merged + "\n" + raw
+	}
+	rules := model.ParseExcludeRules(merged)
 	if rules.IsEmpty() {
 		return nil
 	}
@@ -72,4 +84,25 @@ func matchRule(rule, rel string, segs []string) bool {
 		}
 	}
 	return false
+}
+
+// IsBuiltinTempRel 判断路径是否为内置"临时/垃圾"项（P0 十四轮）：
+// 传输临时文件（*.part / *.tmp）、Office 打开锁（~$*）、删除落点子树
+// （.cloudsync-trash）。这类条目**连状态行都不应产生**（不进 sync_state），
+// 否则 UI 会显示一堆无意义的"待上传"，USN 引擎也可能把它们传给云端。
+func IsBuiltinTempRel(rel string) bool {
+	if rel == "" {
+		return false
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".cloudsync-trash" {
+			return true
+		}
+	}
+	base := rel
+	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
+		base = rel[i+1:]
+	}
+	return strings.HasSuffix(base, ".part") || strings.HasSuffix(base, ".tmp") ||
+		strings.HasPrefix(base, "~$")
 }

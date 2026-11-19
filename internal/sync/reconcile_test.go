@@ -495,3 +495,115 @@ func TestStaleConflictStateSelfHeal(t *testing.T) {
 		t.Fatalf("尺寸不同的悬空冲突应补建记录: %v", gerr)
 	}
 }
+
+// TestPartTempFilesNotSynced 内置排除：*.part/*.tmp/Office 锁文件不产生任务、
+// 不落 pending 状态（P0 十四轮：实测 readme.txt.part 曾进入 pending_upload）。
+func TestPartTempFilesNotSynced(t *testing.T) {
+	rc, _, mock, dir, _ := newReconcileFixture(t, nil)
+	ctx := context.Background()
+	const mtime = 1700000000000
+	writeLocal(t, dir, "book.txt.part", "partial-bytes", mtime)
+	writeLocal(t, dir, "scratch.tmp", "tmp", mtime)
+	writeLocal(t, dir, "~$report.docx", "lock", mtime)
+	writeLocal(t, dir, "normal.txt", "hello", mtime)
+
+	if _, err := rc.Run(ctx, "r1", ModeFull); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if n := mock.count(model.TransferUpload); n != 1 {
+		t.Fatalf("仅 normal.txt 应产生上传任务，实际 %d", n)
+	}
+	for _, rel := range []string{"book.txt.part", "scratch.tmp", "~$report.docx"} {
+		if row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", rel); row != nil {
+			t.Fatalf("%s 不应产生状态行（内置临时项）: %+v", rel, row)
+		}
+	}
+}
+
+// TestConflictSelfHealSameContent 双端同尺寸（内容等价）的既有冲突 → synced 并
+// 重写基线（P0 十四轮：下载后本地 mtime 变化引发的假冲突）。
+func TestConflictSelfHealSameContent(t *testing.T) {
+	rc, fc, _, dir, _ := newReconcileFixture(t, func(o *ReconcilerOptions) {
+		cs, _ := NewConflictService(ConflictServiceOptions{Store: o.Store})
+		o.Conflicts = cs
+	})
+	ctx := context.Background()
+	const mtime = 1700000000000
+	writeLocal(t, dir, "same.bin", "hello", mtime+5000)
+	fc.addFile("", "same.bin", 5, mtime) // 同尺寸、不同 mtime、云端无 hash
+	if err := rc.opts.Store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: "r1", RelPath: "same.bin", SyncState: model.StateConflict,
+		TransferState: model.SubIdle, CacheState: model.CacheCached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := rc.Run(ctx, "r1", ModeFull)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.ConflictHealed != 1 {
+		t.Fatalf("应自愈 1 条: %d", rep.ConflictHealed)
+	}
+	row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "same.bin")
+	if row == nil || row.SyncState != model.StateSynced {
+		t.Fatalf("内容等价应判 synced: %+v", row)
+	}
+	if row.Base.MtimeLocal != mtime+5000 || row.Base.MtimeCloud != mtime {
+		t.Fatalf("基线应重写为本次观测: %+v", row.Base)
+	}
+}
+
+// TestConflictStaysWhenContentDiffers 双端尺寸不同 → 保持冲突并建档（可裁决）。
+func TestConflictStaysWhenContentDiffers(t *testing.T) {
+	rc, fc, _, dir, _ := newReconcileFixture(t, func(o *ReconcilerOptions) {
+		cs, _ := NewConflictService(ConflictServiceOptions{Store: o.Store})
+		o.Conflicts = cs
+	})
+	ctx := context.Background()
+	const mtime = 1700000000000
+	writeLocal(t, dir, "diff3.bin", "local-content", mtime+5000) // 13B
+	fc.addFile("", "diff3.bin", 4, mtime)                        // 4B
+	rep, err := rc.Run(ctx, "r1", ModeFull)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.ConflictHealed != 0 {
+		t.Fatalf("内容不同不应自愈: %d", rep.ConflictHealed)
+	}
+	row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "diff3.bin")
+	if row == nil || row.SyncState != model.StateConflict {
+		t.Fatalf("应保持 conflict: %+v", row)
+	}
+	if _, gerr := rc.opts.Store.Conflicts().GetOpenByPath(ctx, "r1", "diff3.bin"); gerr != nil {
+		t.Fatalf("真冲突应建档可裁决: %v", gerr)
+	}
+}
+
+// TestPermDeniedMarksTerminal PERM_DENIED 的文件转 failed 终态，不再排队下载
+// （P0 十四轮：小王子.txt 版权限制应显示明确失败而非反复 pending_download）。
+func TestPermDeniedMarksTerminal(t *testing.T) {
+	rc, fc, mock, _, _ := newReconcileFixture(t, nil)
+	ctx := context.Background()
+	const mtime = 1700000000000
+	fc.addFile("", "blocked.txt", 100, mtime)
+	if err := rc.opts.Store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: "r1", RelPath: "blocked.txt", SyncState: model.StateCloudOnly,
+		TransferState: model.SubIdle, CacheState: model.CacheUncached,
+		ErrorCode: string(model.CodePermDenied), ErrorDetail: "版权限制", UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.Run(ctx, "r1", ModeFull); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "blocked.txt")
+	if row == nil || row.SyncState != model.StateFailed {
+		t.Fatalf("PERM_DENIED 应转 failed 终态: %+v", row)
+	}
+	if row.ErrorCode != string(model.CodePermDenied) {
+		t.Fatalf("应保留错误码: %+v", row)
+	}
+	if n := mock.count(model.TransferDownload); n != 0 {
+		t.Fatalf("终态文件不得再排队下载: %d", n)
+	}
+}
