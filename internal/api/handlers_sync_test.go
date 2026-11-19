@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -589,5 +590,45 @@ func TestSyncRootDeleteUnbind(t *testing.T) {
 	}
 	if rec := a.do(http.MethodDelete, "/api/v1/sync-roots/"+root.ID, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("重复解绑状态码 = %d", rec.Code)
+	}
+}
+
+// TestResolveConflictEndpoint 冲突裁决端点（P0 十一轮）：open 冲突可经
+// POST /sync-roots/{id}/conflicts/resolve 解决，无需解绑重绑。
+func TestResolveConflictEndpoint(t *testing.T) {
+	h := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+	store := h.svc.Store()
+	// 同步盘行（直接落库即可；端点只做冲突裁决，不触发绑定校验）。
+	rootID := "conf-root"
+	if err := store.SyncRoots().Create(ctx, &model.SyncRoot{
+		ID: rootID, AccountID: h.accID, CloudRelPath: "docs",
+		LocalPath: t.TempDir(), Direction: model.DirBidir, State: model.SyncRootActive,
+	}); err != nil {
+		t.Fatalf("建同步盘: %v", err)
+	}
+	rec := &model.ConflictRecord{
+		SyncRootID: rootID, RelPath: "a.txt", GroupID: "g1",
+		LocalMtime: 1, LocalSize: 3, CloudMtime: 2, CloudSize: 4,
+		State: model.ConflictOpen,
+	}
+	if err := store.Conflicts().Create(ctx, rec); err != nil {
+		t.Fatalf("种冲突: %v", err)
+	}
+	post := func() *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"relPath": "a.txt", "resolution": "cloud_win"})
+		req := httptest.NewRequest("POST",
+			"/api/v1/sync-roots/"+rootID+"/conflicts/resolve", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSD-Request", "1")
+		rec := httptest.NewRecorder()
+		h.h.ServeHTTP(rec, req)
+		return rec
+	}
+	if resp := post(); resp.Code != http.StatusOK {
+		t.Fatalf("裁决失败: %d %s", resp.Code, resp.Body.String())
+	}
+	if resp := post(); resp.Code == http.StatusOK {
+		t.Fatal("已裁决冲突不应重复成功（应 409）")
 	}
 }

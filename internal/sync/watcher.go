@@ -147,6 +147,14 @@ func (w *Watcher) Run(ctx context.Context) error {
 		w.mu.Unlock()
 
 		if len(batch.Records) > 0 {
+			w.mu.Lock()
+			first := w.records == 0
+			w.mu.Unlock()
+			if first {
+				// 一次性诊断（P0 十一轮）：证明 USN 读取真的在工作。
+				w.opts.Logger.Info("sync.watcher.first_batch",
+					"records", len(batch.Records), "cursor", w.cursor, "next", batch.NextUsn)
+			}
 			if w.opts.Intake != nil {
 				if err := w.opts.Intake.Feed(batch.Records); err != nil {
 					w.opts.Logger.Warn("sync.watcher.feed_failed", "err", err)

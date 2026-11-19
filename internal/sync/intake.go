@@ -20,6 +20,7 @@ package sync
 
 import (
 	"context"
+	"log/slog"
 	"path/filepath"
 	stdsync "sync"
 	"time"
@@ -445,6 +446,13 @@ func (in *Intake) processRawLocked(ev RawEvent) {
 	}
 	rootID, rel, ok := in.norm.Resolve(ev.VolumeID, ev.FRN)
 	if !ok {
+		// 一次性诊断（P0 十一轮）：未解析事件是"本地改了不同步"的直接线索
+		// （FRN 索引缺祖先/根 FRN 不匹配/事件不属于本盘）。前 5 条 INFO 可见。
+		if in.metrics.eventsDropped < 5 {
+			slog.Default().Info("sync.intake.unresolved",
+				"frn", ev.FRN, "parent_frn", ev.ParentFRN, "name", ev.Name,
+				"volume", ev.VolumeID, "dropped_total", in.metrics.eventsDropped+1)
+		}
 		in.metrics.eventsDropped++
 		return
 	}

@@ -46,6 +46,10 @@ func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
 	mux.HandleFunc("DELETE "+prefix+base+"/{id}", s.handleDeleteSyncRoot)
 	mux.HandleFunc("GET "+prefix+base+"/{id}/states", s.handleListSyncStates)
 	mux.HandleFunc("POST "+prefix+base+"/{id}/confirm", s.handleConfirmSyncRoot)
+	// 冲突裁决（P0 十一轮）：按 (relPath, resolution) 解决 open 冲突。
+	// 既有 ConflictService.Resolve 已实现四类裁决，此处只是把它接出 API
+	//（此前用户只能解绑重绑才能摆脱 conflict 行）。
+	mux.HandleFunc("POST "+prefix+base+"/{id}/conflicts/resolve", s.handleResolveConflict)
 }
 
 // ---- 驱动适配层：sync 包窄接口 ← service 层 ----
@@ -700,4 +704,57 @@ func (s *Server) handleConfirmSyncRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteOK(w, r, map[string]any{"status": "done"})
+}
+
+// conflictResolveBody 是 POST /sync-roots/{id}/conflicts/resolve 的请求体。
+type conflictResolveBody struct {
+	// RelPath 是冲突条目的相对路径（与 states 列表的 relPath 一致）。
+	RelPath string `json:"relPath"`
+	// Resolution：local_win（保留本地）/ cloud_win（保留云端）/ keep_both（双保留）/ ignore。
+	Resolution model.ConflictResolution `json:"resolution"`
+}
+
+// handleResolveConflict 实现 POST /sync-roots/{id}/conflicts/resolve。
+//
+// 语义复用 sync.ConflictService.Resolve（含副本生成/上传/下载任务落地）。
+// 未找到 open 冲突 → 409 SYS_CONFLICT_GONE；非法裁决 → 400。
+func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
+	var body conflictResolveBody
+	if err := decodeJSON(w, r, &body); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	id := pathParam(r, "id")
+	ctx := r.Context()
+	if body.RelPath == "" {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "缺少 relPath"))
+		return
+	}
+	root, err := s.svc.Store().SyncRoots().Get(ctx, id)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	rec, cerr := s.svc.Store().Conflicts().GetOpenByPath(ctx, id, body.RelPath)
+	if cerr != nil || rec == nil {
+		WriteError(w, r, model.E(model.CodeSysConflictGone,
+			"未找到 open 冲突: %s", body.RelPath))
+		return
+	}
+	svc, serr := sync.NewConflictService(sync.ConflictServiceOptions{
+		Store:      s.svc.Store(),
+		Transfers:  s.svc.SyncTransfers(),
+		CloudTrash: cloudSupportsTrash(ctx, s.svc, root.AccountID),
+		Logger:     s.opt.Logger,
+	})
+	if serr != nil {
+		WriteError(w, r, serr)
+		return
+	}
+	if rerr := svc.Resolve(ctx, rec.ID, body.Resolution); rerr != nil {
+		WriteError(w, r, rerr)
+		return
+	}
+	WriteOK(w, r, map[string]any{"resolved": true, "relPath": body.RelPath,
+		"resolution": body.Resolution})
 }
