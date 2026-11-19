@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	localpkg "github.com/cloudsync/drive/internal/fs/local"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/store"
 )
@@ -132,6 +133,26 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 	}
 	m.mu.Unlock()
 
+	// FRN 解析（P0 十一轮）：USN 归一化靠"FRN 上溯到同步盘根"，根的 FRN 必须
+	// 真实；历史绑定数据 VolumeID/RootFRN 均为 0（绑定时未采集）→ 现算并填充。
+	volID := root.VolumeID
+	if volID == 0 {
+		volID = 1 // Feed 自打卷号（仅要求与 Roots 一致），真实卷身份由 FRN 保证
+	}
+	rootFRN := root.RootFRN
+	if rootFRN == 0 {
+		rootFRN = frnOfPath(root.LocalPath)
+	}
+	if rootFRN == 0 {
+		m.opts.Logger.Warn("sync.watch.unavailable",
+			"root", root.ID, "path", root.LocalPath,
+			"err", "无法获取根目录 FRN（非 NTFS 或权限不足）→ 降级依赖周期对账")
+		return
+	}
+	// 索引预热：把既有目录树的 FRN 写入 usn_frn_index（事件上溯需要祖先行；
+	// 新建目录/文件的事件行由 intake 自己维护）。后台执行，不阻塞启动。
+	go m.primeIndex(root.ID, volID, rootFRN, root.LocalPath)
+
 	reader, closer, err := m.opts.NewReader(root.LocalPath)
 	if err != nil {
 		// 降级：USN 不可用不影响周期对账（不让同步停摆）。
@@ -141,7 +162,7 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 	}
 
 	intake, ierr := New(Options{
-		Roots:    []RootInfo{{ID: root.ID, VolumeID: root.VolumeID, RootFRN: root.RootFRN, LocalPath: root.LocalPath}},
+		Roots:    []RootInfo{{ID: root.ID, VolumeID: volID, RootFRN: rootFRN, LocalPath: root.LocalPath}},
 		Sink:     m.opts.Sink,
 		Store:    m.opts.Store,
 		Now:      m.opts.Now,
@@ -231,4 +252,63 @@ func (m *WatchManager) Watching() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.roots)
+}
+
+// primeIndex 预热 FRN 索引：遍历目录树（仅目录），写入 (volume, frn, parent, name)。
+// 不阻塞监听启动；失败只告警（事件上溯在索引缺行时会丢弃该批，下一轮对账兜底）。
+func (m *WatchManager) primeIndex(rootID string, volID, rootFRN uint64, localPath string) {
+	if m.opts.Store == nil || m.opts.Store.USNIndex() == nil {
+		return
+	}
+	frnByRel := map[string]uint64{"": rootFRN}
+	entries := make([]model.USNFrnEntry, 0, 256)
+	start := time.Now()
+	err := localpkg.Walk(context.Background(), localPath, localpkg.WalkOptions{
+		WithFRN: true,
+		Exclude: func(rel string) bool {
+			return rel == ".cloudsync-trash" // SDD §9.5 唯一定义点
+		},
+	}, func(e localpkg.Entry) error {
+		if !e.IsDir || e.FRN == 0 {
+			return nil
+		}
+		parentRel := ""
+		if i := lastIndexByte(e.RelPath, '/'); i >= 0 {
+			parentRel = e.RelPath[:i]
+		}
+		parentFRN, ok := frnByRel[parentRel]
+		if !ok {
+			parentFRN = rootFRN
+		}
+		frnByRel[e.RelPath] = e.FRN
+		entries = append(entries, model.USNFrnEntry{
+			FRN: e.FRN, VolumeID: volID, ParentFRN: parentFRN,
+			Name: e.Name, IsDir: true,
+		})
+		if len(entries) >= 500 {
+			_ = m.opts.Store.USNIndex().Upsert(context.Background(), entries)
+			entries = entries[:0]
+		}
+		return nil
+	})
+	if len(entries) > 0 {
+		_ = m.opts.Store.USNIndex().Upsert(context.Background(), entries)
+	}
+	if err != nil {
+		m.opts.Logger.Warn("sync.watch.prime_index_failed", "root", rootID, "err", err.Error())
+		return
+	}
+	m.opts.Logger.Info("sync.watch.index_primed",
+		"root", rootID, "dirs", len(frnByRel)-1,
+		"duration_ms", time.Since(start).Milliseconds())
+}
+
+// lastIndexByte 是 strings.LastIndexByte 的最小内联替代（避免额外 import 面）。
+func lastIndexByte(s string, c byte) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
 }
