@@ -124,6 +124,9 @@ type ReconcilerOptions struct {
 // Reconciler 实现首次与增量对账。
 type Reconciler struct {
 	opts ReconcilerOptions
+	// 活动任务判活缓存（P0 十轮陈旧活动态自愈；单账号键集 2s TTL）。
+	actMu    stdsync.Mutex
+	actCache map[string]activeKeyEntry
 }
 
 // NewReconciler 构造对账器。
@@ -820,7 +823,7 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 
 		// pending 任务预提交（行内直接标记 queued，避免万级单条回写）。
 		transfer := in.Task
-		if task := r.taskFor(root, rel, res, existing, in, cm); task != nil {
+		if task := r.taskFor(ctx, root, rel, res, existing, in, cm); task != nil {
 			pendings = append(pendings, pendingTask{task: task, rel: rel})
 			transfer = model.SubQueued
 			rep.TasksSubmitted++
@@ -955,11 +958,15 @@ type pendingTask struct {
 }
 
 // taskFor 按状态生成传输任务（pending_upload / pending_download）。
-func (r *Reconciler) taskFor(root *model.SyncRoot, rel string, res StateResult,
+func (r *Reconciler) taskFor(ctx context.Context, root *model.SyncRoot, rel string, res StateResult,
 	existing *model.SyncStateRow, in StateInput, cm *cloudMeta) *model.TransferTask {
 
 	if existing != nil && existing.TransferState.IsActivity() {
-		return nil // 已有活动，不重复入队（与 engine 幂等口径一致）
+		if r.hasActiveTransfer(ctx, root, rel) {
+			return nil // 任务确在队列中：不重复入队（与 engine 幂等口径一致）
+		}
+		// 陈旧活动态自愈（P0 十轮）：行标 queued/running 但队列无任务（典型：
+		// 一次提交/执行失败后终态未回写）→ 视为可重提交，否则该文件永远不再传。
 	}
 	cloudRel := joinCloudPath(root.CloudRelPath, rel)
 	var node *model.Node
@@ -981,6 +988,37 @@ func (r *Reconciler) taskFor(root *model.SyncRoot, rel string, res StateResult,
 			cloudRel, localAbs(root.LocalPath, rel), in.SizeCloud)
 	}
 	return nil
+}
+
+// hasActiveTransfer 判断该文件是否有真正活跃的传输任务。
+// 提交器未实现 ActiveKeySource（测试 fake）→ 保守 true（旧语义：活动态跳过）。
+// 单账号结果缓存 2s：一轮对账成百上千条目只查一次队列。
+func (r *Reconciler) hasActiveTransfer(ctx context.Context, root *model.SyncRoot, rel string) bool {
+	src, ok := r.opts.Transfers.(ActiveKeySource)
+	if !ok {
+		return true
+	}
+	now := r.opts.Now()
+	r.actMu.Lock()
+	defer r.actMu.Unlock()
+	if ent, hit := r.actCache[root.AccountID]; hit && now-ent.atMs < 2000 {
+		return ent.keys[root.ID+":"+rel]
+	}
+	keys, err := src.ActiveFileKeys(ctx, root.AccountID)
+	if err != nil || keys == nil {
+		return true
+	}
+	if r.actCache == nil {
+		r.actCache = make(map[string]activeKeyEntry, 2)
+	}
+	r.actCache[root.AccountID] = activeKeyEntry{keys: keys, atMs: now}
+	return keys[root.ID+":"+rel]
+}
+
+// activeKeyEntry 是单账号活动任务键缓存项。
+type activeKeyEntry struct {
+	keys map[string]bool
+	atMs int64
 }
 
 // classify 按状态累加四类差异计数。
@@ -1181,7 +1219,7 @@ func (r *Reconciler) pollFileEntry(ctx context.Context, root *model.SyncRoot,
 		r.opts.Now()); err != nil {
 		return err
 	}
-	if task := r.taskFor(root, rel, res, existing, in, cloudNodeMeta(node)); task != nil &&
+	if task := r.taskFor(ctx, root, rel, res, existing, in, cloudNodeMeta(node)); task != nil &&
 		r.opts.Transfers != nil {
 		if err := r.opts.Transfers.Submit(ctx, task); err != nil {
 			return model.Wrap(model.CodeSysInternal, err, "提交任务失败: %s", rel)
