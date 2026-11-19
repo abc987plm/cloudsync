@@ -24,6 +24,7 @@ import (
 	"github.com/cloudsync/drive/internal/model"
 	alistdriver "github.com/cloudsync/drive/third_party/alist/core/driver"
 	cloud189pc "github.com/cloudsync/drive/third_party/alist/drivers/189pc"
+	base "github.com/cloudsync/drive/third_party/alist/drivers/base"
 )
 
 // qrTokenCfg 构造扫码 token 账号配置（驼峰 Credentials，与 PollAuth 产物一致）。
@@ -121,5 +122,38 @@ func TestAdapterInit189pcQRTokens(t *testing.T) {
 	}
 	if gotSignature == "" {
 		t.Fatal("HMAC Signature 头缺失")
+	}
+}
+
+// TestAdapterInitInitializesBaseClients Adapter.Init 必须初始化 vendored base 的
+// 全局 HTTP 客户端（189pc 直传 put() 用 base.HttpClient；nil 会 panic，P0 十轮）。
+func TestAdapterInitInitializesBaseClients(t *testing.T) {
+	FreezeConf(t.TempDir(), true)
+	var userInfoHits atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/getUserInfo.action", func(w http.ResponseWriter, r *http.Request) {
+		userInfoHits.Add(1)
+		_, _ = w.Write([]byte(`{"loginName":"u","sessionKey":"SK-QR-1","sessionSecret":"SS-QR-1"}`))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	oldAPI := cloud189pc.API_URL
+	cloud189pc.API_URL = srv.URL
+	t.Cleanup(func() { cloud189pc.API_URL = oldAPI })
+
+	a := New(Options{
+		Meta:     driver.Meta{ID: "189pc", Name: "189CloudPC"},
+		Caps:     model.Capability{},
+		NewAlist: func() alistdriver.Driver { return &cloud189pc.Cloud189PC{} },
+	})
+	if err := a.Init(context.Background(), qrTokenCfg()); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close() })
+	if base.HttpClient == nil {
+		t.Fatal("base.HttpClient 未初始化（上传直传将 nil panic）")
+	}
+	if base.RestyClient == nil || base.NoRedirectClient == nil {
+		t.Fatal("base 全局 resty 客户端未初始化")
 	}
 }

@@ -26,6 +26,7 @@ import (
 	alistdriver "github.com/cloudsync/drive/third_party/alist/core/driver"
 	alisterrs "github.com/cloudsync/drive/third_party/alist/core/errs"
 	alistmodel "github.com/cloudsync/drive/third_party/alist/core/model"
+	"github.com/cloudsync/drive/third_party/alist/drivers/base"
 )
 
 // probeTTL 是能力探测结果的内存缓存时长（上层另有 24h 落盘缓存）。
@@ -68,6 +69,9 @@ type Adapter struct {
 	rootID string
 }
 
+// baseClientOnce 保证 vendored base 全局客户端只初始化一次。
+var baseClientOnce sync.Once
+
 // New 创建未初始化的适配器。
 func New(opts Options) *Adapter {
 	return &Adapter{opts: opts, now: time.Now}
@@ -97,6 +101,11 @@ func (a *Adapter) alistDriverName() string {
 // drv.Init 内部会做登录/会话建立（轻量请求），失败即账号不可用。
 func (a *Adapter) Init(ctx context.Context, cfg model.AccountConfig) error {
 	FreezeConf(a.opts.TempDir, a.opts.TLSInsecure)
+	// [P0 十轮] 初始化 vendored base 的全局 HTTP 客户端（HttpClient/RestyClient/
+	// NoRedirectClient）。上游由 alist 主程序启动时调 base.InitClient；本产品
+	// 必须在此补上——否则 189pc 的 put()（上传直传通道）拿到 nil *http.Client
+	// 直接 panic（实测：上传 readme.txt 崩溃）。conf 已 Freeze，可安全初始化。
+	baseClientOnce.Do(func() { base.InitClient() })
 	if len(a.opts.SettingItems) > 0 {
 		InjectSettingItems(a.opts.SettingItems)
 	}
