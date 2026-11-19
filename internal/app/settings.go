@@ -4,20 +4,24 @@ package app
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/cloudsync/drive/internal/api"
 	"github.com/cloudsync/drive/internal/config"
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/store"
 )
 
 // settingsBackend 是占位面设置的 app 侧实现（api 不依赖 config 的依赖倒置）。
 type settingsBackend struct {
 	ctl *PlaceholderController
+	// store 用于持久化 KV 类设置（如 L1 阈值预下载，P0 十三轮）。
+	store store.Store
 }
 
 // newSettingsBackend 构造。
-func newSettingsBackend(ctl *PlaceholderController) *settingsBackend {
-	return &settingsBackend{ctl: ctl}
+func newSettingsBackend(ctl *PlaceholderController, st store.Store) *settingsBackend {
+	return &settingsBackend{ctl: ctl, store: st}
 }
 
 // Items 返回全量设置项（T-19 占位面）。
@@ -46,6 +50,14 @@ func (s *settingsBackend) Items(_ context.Context) ([]api.SettingItem, error) {
 			Value:       s.ctl.Effective(),
 			Type:        "string",
 			Description: "当前实际生效路径（auto 模式下由最近探测决定）。",
+			Scope:       "global",
+		},
+		{
+			Key:         api.SettingKeyInlineDownloadMaxMB,
+			Value:       s.inlineMaxMB(context.Background()),
+			Type:        "int",
+			Default:     api.DefaultInlineDownloadMaxMB,
+			Description: "L1 占位模式下按大小阈值预下载：≤ 该值（MB）的云端文件对账后直接下载（双击即可打开）；更大文件保持占位并需手动下载。0 = 全部占位。",
 			Scope:       "global",
 		},
 		{
@@ -79,6 +91,20 @@ func (s *settingsBackend) Patch(ctx context.Context, patch map[string]any) (
 				return nil, nil, err
 			}
 			applied[k] = eff // 回显生效引擎（切换即时生效）
+		case api.SettingKeyInlineDownloadMaxMB:
+			// JSON 数字解码为 float64；接受正整数（MB），0 = 关闭阈值预下载。
+			n, ok := toIntValue(v)
+			if !ok || n < 0 || n > 1024*1024 {
+				return nil, nil, model.E(model.CodeParamInvalid,
+					"%s 必须是 0~1048576 的整数（MB）", k)
+			}
+			if s.store == nil || s.store.Settings() == nil {
+				return nil, nil, model.E(model.CodeSysInternal, "settings 存储未装配")
+			}
+			if err := s.store.Settings().Set(ctx, k, "global", strconv.Itoa(n)); err != nil {
+				return nil, nil, err
+			}
+			applied[k] = n
 		case api.SettingKeyPlaceholderRetry:
 			b, ok := v.(bool)
 			if !ok || !b {
@@ -91,4 +117,40 @@ func (s *settingsBackend) Patch(ctx context.Context, patch map[string]any) (
 	}
 	// 占位面切换即时生效（仅影响新会话路径选择），无重启项。
 	return applied, []string{}, nil
+}
+
+// inlineMaxMB 读取阈值设置（未设置返回默认值）。
+func (s *settingsBackend) inlineMaxMB(ctx context.Context) int {
+	if s.store == nil || s.store.Settings() == nil {
+		return api.DefaultInlineDownloadMaxMB
+	}
+	v, err := s.store.Settings().Get(ctx, api.SettingKeyInlineDownloadMaxMB, "global")
+	if err != nil || v == "" {
+		return api.DefaultInlineDownloadMaxMB
+	}
+	n, perr := strconv.Atoi(v)
+	if perr != nil || n < 0 {
+		return api.DefaultInlineDownloadMaxMB
+	}
+	return n
+}
+
+// toIntValue 把 JSON 数字/字符串统一成 int（PATCH body 来自任意客户端）。
+func toIntValue(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n != float64(int64(n)) {
+			return 0, false
+		}
+		return int(n), true
+	case int:
+		return n, true
+	case string:
+		i, err := strconv.Atoi(n)
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	}
+	return 0, false
 }

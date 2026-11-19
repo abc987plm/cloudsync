@@ -162,3 +162,59 @@ func TestOfflinePlaceholderStaysCloudOnly(t *testing.T) {
 		t.Fatalf("真实内容应触发上传: state=%s", row.SyncState)
 	}
 }
+
+// TestInlineDownloadThreshold L1 阈值预下载（P0 十三轮）：
+// ≤ 阈值的云端文件 → 直接 pending_download（不建占位，双击可开）；
+// > 阈值的保持稀疏占位；阈值 0（关闭）恢复一律占位。
+func TestInlineDownloadThreshold(t *testing.T) {
+	fc := newFakeCreator()
+	const mb = int64(1024 * 1024)
+	rc, cloud, mock, _, _ := newReconcileFixture(t, func(o *ReconcilerOptions) {
+		o.PlaceholderCreator = fc
+		o.InlineDownloadMaxBytes = 20 * mb // 20MB 阈值
+	})
+	cloud.addFile("", "small.txt", 100, 1700000100000) // 100B → 直接下载
+	cloud.addFile("", "big.bin", 50*mb, 1700000200000) // 50MB → 占位
+	rep, err := rc.Run(context.Background(), "r1", ModeFull)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if rep.InlineDownloads != 1 {
+		t.Fatalf("阈值内文件数应为 1: %d", rep.InlineDownloads)
+	}
+	// small.txt：提交下载任务、不建占位。
+	if fc.files["small.txt"][0] != 0 {
+		t.Fatal("阈值内文件不应建占位")
+	}
+	var smallTask, bigTask bool
+	for _, tk := range mock.tasks {
+		switch tk.Kind {
+		case model.TransferDownload:
+			smallTask = true
+		case model.TransferUpload:
+			bigTask = true
+		}
+	}
+	if !smallTask {
+		t.Fatalf("阈值内文件应提交下载任务: %+v", mock.tasks)
+	}
+	_ = bigTask
+	// big.bin：仍建占位、状态 cloud_only。
+	if got := fc.files["big.bin"]; got[0] != 50*mb {
+		t.Fatalf("超阈值文件应建占位: %v", got)
+	}
+
+	// 阈值 0 = 关闭：big 之外的小文件也走占位。
+	fc2 := newFakeCreator()
+	rc2, cloud2, _, _, _ := newReconcileFixture(t, func(o *ReconcilerOptions) {
+		o.PlaceholderCreator = fc2
+		o.InlineDownloadMaxBytes = 0
+	})
+	cloud2.addFile("", "small2.txt", 100, 1700000100000)
+	if _, err := rc2.Run(context.Background(), "r1", ModeFull); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if fc2.files["small2.txt"][0] != 100 {
+		t.Fatal("阈值关闭时应回到一律占位")
+	}
+}

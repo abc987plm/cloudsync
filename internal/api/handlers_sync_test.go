@@ -352,7 +352,7 @@ func TestSyncRootDirectionSwitch(t *testing.T) {
 			if err := a.svc.Store().SyncRoots().UpdateDirection(ctx, rootID, tc.direction); err != nil {
 				t.Fatal(err)
 			}
-			rc, err := a.s.syncReconciler()
+			rc, err := a.s.syncReconciler(context.Background())
 			if err != nil {
 				t.Fatal(err)
 			}

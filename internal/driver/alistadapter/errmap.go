@@ -47,6 +47,10 @@ var bizRules = []bizRule{
 	{substr: "验证码", code: model.CodeAuthCaptchaRequired},
 	{substr: "verify code", code: model.CodeAuthCaptchaRequired},
 	{substr: "captcha", code: model.CodeAuthCaptchaRequired},
+	// ---- 天翼（189pc）云端拒发下载链接（P0 十三轮实测：小王子.txt）----
+	// "由于版权限制，该文件暂时无法下载"：云端明确拒绝，属永久性（重试无益）。
+	{substr: "版权限制", code: model.CodePermDenied},
+	{substr: "downloadfilemd5errorcode", code: model.CodePermDenied},
 	// ---- 限流与配额 ----
 	{substr: "too many requests", code: model.CodeLimitRate429},
 	{substr: "请求过于频繁", code: model.CodeLimitRate429},

@@ -421,3 +421,62 @@ func mustFirstBytes(t *testing.T, path string, n int64) []byte {
 	}
 	return buf[:read]
 }
+
+// TestDownloadOverSparsePlaceholder 覆盖已存在的稀疏占位（P0 十三轮验收）：
+// 目标先被建成"逻辑大小=N、内容全 0"的稀疏文件，下载后必须是真实内容
+// （首字节非 0 且哈希与源一致），不得残留 .part。
+func TestDownloadOverSparsePlaceholder(t *testing.T) {
+	env := newEnv(t)
+	src, want := env.writeFile(t, "book.bin", 512<<10)
+
+	up := env.newTask(model.TransferUpload, src, "/mock/acc1/经典阅读/book.bin")
+	if got := env.submit(t, up, 30*time.Second); got.State != model.TransferDone {
+		t.Fatalf("上传失败: %s %s", got.State, got.ErrorDetail)
+	}
+
+	// 模拟 L1 稀疏占位：同尺寸、内容全 0、mtime 设为云端 mtime。
+	dst := filepath.Join(env.dir, "经典阅读", "book.bin")
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ph, err := os.Create(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ph.Truncate(512 << 10); err != nil {
+		t.Fatal(err)
+	}
+	_ = ph.Close()
+	old := time.Unix(1700000000, 0)
+	_ = os.Chtimes(dst, old, old)
+
+	down := env.newTask(model.TransferDownload, "/mock/acc1/经典阅读/book.bin", dst)
+	if got := env.submit(t, down, 30*time.Second); got.State != model.TransferDone {
+		t.Fatalf("覆盖占位下载失败: %s %s", got.State, got.ErrorDetail)
+	}
+	if h := fileHash(t, dst); h != want {
+		t.Fatalf("占位覆盖后内容不一致: want %s got %s", want, h)
+	}
+	data, _ := os.ReadFile(dst)
+	if len(data) == 0 || data[0] == 0 {
+		t.Fatal("占位覆盖后首字节仍为 0（稀疏区未落数据）")
+	}
+	if _, serr := os.Stat(dst + partSuffix); !os.IsNotExist(serr) {
+		t.Fatal("应无 .part 残留")
+	}
+}
+
+// TestDownloadFailureCleansPart 下载失败（云端拒发链接等）不得残留 0 字节 .part
+// （P0 十三轮：实测天翼"版权限制"曾在用户目录留下小王子.txt.part）。
+func TestDownloadFailureCleansPart(t *testing.T) {
+	env := newEnv(t)
+	dst := filepath.Join(env.dir, "no-such.bin")
+	down := env.newTask(model.TransferDownload, "/mock/acc1/no-such.bin", dst)
+	got := env.submit(t, down, 20*time.Second)
+	if got.State != model.TransferFailed {
+		t.Fatalf("不存在的云端文件应失败: %s", got.State)
+	}
+	if _, err := os.Stat(dst + partSuffix); !os.IsNotExist(err) {
+		t.Fatalf("失败后不得残留 .part（err=%v）", err)
+	}
+}

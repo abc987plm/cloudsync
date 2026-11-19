@@ -78,6 +78,8 @@ type Report struct {
 	ListRequests int64
 	// TasksSubmitted 本轮提交的传输任务数。
 	TasksSubmitted int64
+	// InlineDownloads 是按阈值（L1 小文件预下载）升级为下载的条目数（P0 十三轮）。
+	InlineDownloads int64
 	// PlaceholdersCreated 本轮创建的占位数（文件+目录；T-19）。
 	PlaceholdersCreated int64
 	// PlaceholderFailed 占位创建失败数（单条失败不中断对账）。
@@ -120,6 +122,10 @@ type ReconcilerOptions struct {
 	// 记录行（含策略执行）。此前对账完全没接它 → sync_state 标 conflict 但
 	// conflicts 表无行，用户无法裁决（悬空冲突）。
 	Conflicts *ConflictService
+	// InlineDownloadMaxBytes 是 L1 阈值预下载上限（P0 十三轮）：
+	// cloud_only 文件 size ≤ 本值时**直接排队下载**（不建占位，双击即可打开）；
+	// 超过则保持稀疏占位。0 = 关闭（旧行为：一律占位）。默认由设置项注入 20MB。
+	InlineDownloadMaxBytes int64
 	// PlaceholderCreator 为仅云端条目建本地占位（T-19）：
 	// l1.Creator（降级 L1 稀疏）或 cfapi.Creator（原生）；nil = M2 形态（本地不出现）。
 	PlaceholderCreator PlaceholderCreator
@@ -817,6 +823,15 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		// 占位引擎启用（T-19）：首同步仅云端文件建占位而非排队整文件下载。
 		in.PlaceholderFirstSync = r.opts.PlaceholderCreator != nil
 		res := Compute(in)
+		// L1 阈值预下载（P0 十三轮）：小文件不做占位、直接下载（双击可开）。
+		// 仅作用于"纯云端"条目；已有占位文件重扫时同样命中（转为补下载）。
+		if res.State == model.StateCloudOnly && cm != nil &&
+			r.opts.InlineDownloadMaxBytes > 0 && cm.Size <= r.opts.InlineDownloadMaxBytes &&
+			root.Direction.AllowsDownload() {
+			res = StateResult{State: model.StatePendingDownload}
+			in.Task = model.SubIdle
+			rep.InlineDownloads++
+		}
 		r.classify(rep, res.State)
 
 		// 悬空冲突自愈（P0 十二轮）：**既有状态行已是 conflict** 但 conflicts 表
@@ -846,6 +861,7 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		}
 
 		// 占位创建收集：仅云端文件（含已有占位的重扫）按云端大小/mtime 建占位。
+		// 阈值内的文件已被升级为 pending_download，不会走到这里。
 		if r.opts.PlaceholderCreator != nil && res.State == model.StateCloudOnly && cm != nil {
 			phFiles = append(phFiles, phFile{root: *root, rel: rel, size: cm.Size,
 				mtime: cm.Mtime, hash: cm.Hash})

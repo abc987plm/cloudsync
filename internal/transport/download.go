@@ -27,7 +27,7 @@ const downloadStep = 4 * 1024 * 1024
 const partSuffix = ".part"
 
 // runDownload 执行一次下载尝试（不含重试循环——那是 runTask 的事）。
-func (e *Engine) runDownload(ctx context.Context, t *model.TransferTask) error {
+func (e *Engine) runDownload(ctx context.Context, t *model.TransferTask) (err error) {
 	src, err := model.ParseCloudPath(t.SrcPath)
 	if err != nil {
 		return err
@@ -56,6 +56,16 @@ func (e *Engine) runDownload(ctx context.Context, t *model.TransferTask) error {
 		return mapLocalErr(err, "创建目标目录")
 	}
 	tmp := t.DstPath + partSuffix
+	// [P0 十三轮] 失败且未写入任何字节 → 清理 .part。此前云端拒发链接（如天翼
+	// 版权限制）会在用户目录留下 0 字节幽灵碎片（实测小王子.txt.part）。
+	defer func() {
+		if err == nil {
+			return
+		}
+		if fi, serr := os.Stat(tmp); serr == nil && fi.Size() == 0 {
+			_ = os.Remove(tmp)
+		}
+	}()
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return mapLocalErr(err, "创建临时下载文件")

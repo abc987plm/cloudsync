@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,7 +95,7 @@ func cloudSupportsTrash(ctx context.Context, svc *service.Service, accountID str
 }
 
 // syncReconciler 构造对账器（生产注入：真库 + 驱动列举 + 传输引擎提交 + 占位钩子）。
-func (s *Server) syncReconciler() (*sync.Reconciler, error) {
+func (s *Server) syncReconciler(ctx context.Context) (*sync.Reconciler, error) {
 	opts := sync.ReconcilerOptions{
 		Store:  s.svc.Store(),
 		Lister: cloudListerAdapter{s.svc},
@@ -112,6 +113,28 @@ func (s *Server) syncReconciler() (*sync.Reconciler, error) {
 	// sync_state 标 conflict 但 conflicts 表无行（悬空、不可裁决）。
 	opts.Conflicts = s.conflictService()
 	return sync.NewReconciler(opts)
+}
+
+// inlineDownloadMaxBytes 读取 L1 阈值预下载上限（MB → 字节）。
+// 未设置/解析失败 → 默认 20MB；显式 0 → 关闭（恢复"一律占位"）。
+func (s *Server) inlineDownloadMaxBytes(ctx context.Context) int64 {
+	const scope = "global"
+	raw := ""
+	if st := s.svc.Store(); st != nil && st.Settings() != nil {
+		if v, err := st.Settings().Get(ctx, SettingKeyInlineDownloadMaxMB, scope); err == nil {
+			raw = strings.TrimSpace(v)
+		}
+	}
+	mb := DefaultInlineDownloadMaxMB
+	if raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			mb = n
+		}
+	}
+	if mb <= 0 {
+		return 0 // 关闭
+	}
+	return int64(mb) * 1024 * 1024
 }
 
 // conflictService 构造冲突服务（对账/引擎共用；采集失败返回 nil 表示降级）。
@@ -486,7 +509,7 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 影响面预览（验收③：与实际对账同一判定管线）。
-	rc, err := s.syncReconciler()
+	rc, err := s.syncReconciler(r.Context())
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -554,7 +577,7 @@ func (s *Server) handleDirectionPreview(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	rc, err := s.syncReconciler()
+	rc, err := s.syncReconciler(r.Context())
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -618,7 +641,7 @@ func reconcileReportKey(rootID string) string { return "reconcile_report:" + roo
 // 失败不重试（后续增量对账与手动 reconcile 兜底），只记日志。
 func (s *Server) runFirstReconcile(rootID string) {
 	ctx := context.Background()
-	rc, err := s.syncReconciler()
+	rc, err := s.syncReconciler(ctx)
 	if err != nil {
 		s.opt.Logger.Error("sync.first_reconcile_setup_failed", "root", rootID, "err", err.Error())
 		return
@@ -685,15 +708,52 @@ func (s *Server) handleListSyncStates(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, model.E(model.CodeParamInvalid, "非法状态筛选: %s", status))
 		return
 	}
+	root, rerr := s.svc.Store().SyncRoots().Get(ctx, id)
+	if rerr != nil {
+		WriteError(w, r, rerr)
+		return
+	}
 	rows, next, err := s.svc.Store().SyncStates().ListPage(ctx, id, status,
 		queryParam(r, "cursor"), queryInt(r, "limit", 100, 1000))
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
+	// L1 显式下载入口（P0 十三轮）：cloud_only（占位、内容未落地）条目附带
+	// needsDownload + 提示 + 目标绝对路径，UI 据此显示"未下载（XX）+ [下载]"
+	// 并调 POST /transfers {kind:download, path, dstPath}。
+	entries := make([]syncStateEntry, 0, len(rows))
+	for i := range rows {
+		e := syncStateEntry{SyncStateRow: rows[i]}
+		if rows[i].SyncState == model.StateCloudOnly {
+			e.NeedsDownload = true
+			e.DownloadHint = "未下载（点击下载）"
+			e.DownloadDstPath = localAbsOf(root.LocalPath, rows[i].RelPath)
+		}
+		entries = append(entries, e)
+	}
 	WriteOK(w, r, map[string]any{
-		"entries": rows, "nextCursor": next, "hasMore": next != "",
+		"entries": entries, "nextCursor": next, "hasMore": next != "",
 	})
+}
+
+// syncStateEntry 是同步盘状态条目（在状态行之上附加"待下载"展示字段）。
+type syncStateEntry struct {
+	model.SyncStateRow
+	// NeedsDownload 表示本地是稀疏占位、内容未落地（用户需显式下载）。
+	NeedsDownload bool `json:"needsDownload"`
+	// DownloadHint 是 UI 文案："未下载（点击下载）"。
+	DownloadHint string `json:"downloadHint,omitempty"`
+	// DownloadDstPath 是建议的本地落地路径（可直接用于 POST /transfers）。
+	DownloadDstPath string `json:"downloadDstPath,omitempty"`
+}
+
+// localAbsOf 拼接本地绝对路径（rel 用 / 分隔）。
+func localAbsOf(localRoot, rel string) string {
+	if rel == "" {
+		return localRoot
+	}
+	return filepath.Join(localRoot, filepath.FromSlash(rel))
 }
 
 // syncRootConfirmBody 是 POST /sync-roots/{id}/confirm 的请求体。
@@ -849,7 +909,7 @@ func (s *Server) handleReconcileNow(w http.ResponseWriter, r *http.Request) {
 		}
 		defer locks.Unlock(id)
 	}
-	rc, err := s.syncReconciler()
+	rc, err := s.syncReconciler(r.Context())
 	if err != nil {
 		WriteError(w, r, err)
 		return

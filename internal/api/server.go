@@ -316,7 +316,7 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 			Logger: s.opt.Logger,
 			Locks:  locks,
 			Factory: func(c context.Context) (cloudsync.RootReconciler, error) {
-				rec, rerr := s.syncReconciler()
+				rec, rerr := s.syncReconciler(c)
 				if rerr != nil {
 					return nil, rerr
 				}
@@ -338,7 +338,7 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 				return r, r, nil // *usn.Reader 同时具备 Close()
 			},
 			ReconcileFactory: func(c context.Context) (cloudsync.RootReconciler, error) {
-				rec, rerr := s.syncReconciler()
+				rec, rerr := s.syncReconciler(c)
 				if rerr != nil {
 					return nil, rerr
 				}
