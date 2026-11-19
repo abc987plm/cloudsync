@@ -105,6 +105,46 @@ func (s *Server) syncReconciler() (*sync.Reconciler, error) {
 	return sync.NewReconciler(opts)
 }
 
+// startWatching 为新同步盘启动 USN 监听（未装配/非 active 时静默跳过）。
+func (s *Server) startWatching(ctx context.Context, root *model.SyncRoot) {
+	s.mu.Lock()
+	mgr := s.watchMgr
+	s.mu.Unlock()
+	if mgr == nil {
+		return
+	}
+	mgr.StartRoot(ctx, root)
+}
+
+// stopWatching 停止某同步盘监听（解绑/暂停）。
+func (s *Server) stopWatching(rootID string) {
+	s.mu.Lock()
+	mgr := s.watchMgr
+	s.mu.Unlock()
+	if mgr != nil {
+		mgr.StopRoot(rootID)
+	}
+}
+
+// syncStateEngine 构造实时管线的状态引擎（intake 的 ChangeSink）。
+// 与对账器同源装配：Store + service 提交器（完整虚拟路径补全）。
+func (s *Server) syncStateEngine() sync.ChangeSink {
+	if s.svc == nil || s.svc.Store() == nil {
+		return nil
+	}
+	eng, err := sync.NewStateEngine(sync.StateEngineOptions{
+		Store:     s.svc.Store(),
+		Transfers: s.svc.SyncTransfers(),
+		Now:       func() int64 { return time.Now().UnixMilli() },
+		Logger:    s.opt.Logger,
+	})
+	if err != nil {
+		s.opt.Logger.Error("sync.state_engine_init_failed", "err", err.Error())
+		return nil
+	}
+	return eng
+}
+
 // ---- 校验：五类非法绑定（验收①，SDD §12.2 #48 + 负向用例组） ----
 
 // BindingProbes 抽象绑定校验的外部探测点，测试可全本地化替换。
@@ -438,6 +478,9 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 	// 首次对账异步触发（验收②：创建到对账开始 ≤3s——本进程内起 goroutine
 	// 无调度延迟；报告落 settings KV 供观测）。
 	go s.runFirstReconcile(draft.ID)
+	// USN 实时监听（P0 十一轮）：新盘立即开始监听本地变更（失败降级 WARN，
+	// 周期对账兜底）。
+	s.startWatching(r.Context(), draft)
 
 	writeJSONStatus(w, r, http.StatusCreated, map[string]any{
 		"root": draft, "impact": preview,
@@ -589,6 +632,8 @@ func (s *Server) handleDeleteSyncRoot(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
+	// 停止 USN 监听（P0 十一轮）：解绑即释放卷句柄，避免泄漏/幽灵事件。
+	s.stopWatching(id)
 	// openapi 契约：200 + removed 标志（非 204）。
 	WriteOK(w, r, map[string]any{"removed": true})
 }

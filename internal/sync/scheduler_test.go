@@ -116,3 +116,32 @@ func TestSchedulerFactoryErrorSkips(t *testing.T) {
 	})
 	sched.TickOnce(context.Background()) // 不 panic 即通过
 }
+
+// TestSchedulerSkipsWhenRootLocked 单盘互斥：盘被占用时周期对账跳过（不阻塞、
+// 不记已跑，下个 tick 重试）；释放后正常执行。P0 十一轮。
+func TestSchedulerSkipsWhenRootLocked(t *testing.T) {
+	roots := []model.SyncRoot{{ID: "r1", State: model.SyncRootActive, PollInterval: 1}}
+	fake := &fakeRootReconciler{}
+	locks := NewRootLocks()
+	now := time.Unix(1700000000, 0)
+	sched := NewScheduler(SchedulerOptions{
+		Store:   &schedStore{roots: roots},
+		Factory: func(context.Context) (RootReconciler, error) { return fake, nil },
+		Now:     func() time.Time { return now },
+		Locks:   locks,
+	})
+	// 占用 r1（模拟 watcher 正在对账）。
+	if !locks.TryLock("r1") {
+		t.Fatal("占锁失败")
+	}
+	sched.TickOnce(context.Background())
+	if len(fake.ran) != 0 {
+		t.Fatalf("占用期间不得并发对账: %v", fake.ran)
+	}
+	// 释放后仍能调度（被跳过不算"已跑"，无需等下一个 interval）。
+	locks.Unlock("r1")
+	sched.TickOnce(context.Background())
+	if len(fake.ran) != 1 {
+		t.Fatalf("释放后应立即调度: %v", fake.ran)
+	}
+}

@@ -34,6 +34,8 @@ type SchedulerOptions struct {
 	Now func() time.Time
 	// Tick 是调度检查间隔（0 = 1s）。
 	Tick time.Duration
+	// Locks 是与 USN watcher 共享的单盘互斥（nil 则不互斥；P0 十一轮）。
+	Locks *RootLocks
 }
 
 // Scheduler 是周期对账调度器（单 goroutine，进程生命周期内常驻）。
@@ -94,18 +96,29 @@ func (s *Scheduler) TickOnce(ctx context.Context) {
 		if last, ok := s.lastRun[root.ID]; ok && now.Sub(last) < interval {
 			continue
 		}
-		s.lastRun[root.ID] = now
-		s.reconcileOne(ctx, root, now)
+		if s.reconcileOne(ctx, root, now) {
+			s.lastRun[root.ID] = now // 被占用跳过不记为已跑（下个 tick 重试）
+		}
 	}
 }
 
 // reconcileOne 跑一个同步盘的全树对账（云端变化收敛通道）。
-func (s *Scheduler) reconcileOne(ctx context.Context, root *model.SyncRoot, now time.Time) {
+//
+// 单盘互斥（P0 十一轮）：watcher 溢出自愈对账与周期对账共享 RootLocks——
+// 同盘并发会让两轮对账互相覆盖状态；被占则跳过本轮（下一个 tick 再试）。
+func (s *Scheduler) reconcileOne(ctx context.Context, root *model.SyncRoot, now time.Time) bool {
+	if s.opts.Locks != nil {
+		if !s.opts.Locks.TryLock(root.ID) {
+			s.opts.Logger.DebugContext(ctx, "sync.reconcile.periodic_skip_busy", "root", root.ID)
+			return false
+		}
+		defer s.opts.Locks.Unlock(root.ID)
+	}
 	rec, err := s.opts.Factory(ctx)
 	if err != nil {
 		s.opts.Logger.WarnContext(ctx, "sync.reconcile.periodic_init_failed",
 			"root", root.ID, "err", err.Error())
-		return
+		return true
 	}
 	start := now
 	rep, rerr := rec.Run(ctx, root.ID, ModeFull)
@@ -113,10 +126,10 @@ func (s *Scheduler) reconcileOne(ctx context.Context, root *model.SyncRoot, now 
 		// 失败不静默：周期对账失败 = 云端变化不再收敛，必须可见。
 		s.opts.Logger.WarnContext(ctx, "sync.reconcile.periodic_failed",
 			"root", root.ID, "err", rerr.Error())
-		return
+		return true
 	}
 	if rep == nil {
-		return
+		return true
 	}
 	s.opts.Logger.InfoContext(ctx, "sync.reconcile.periodic",
 		"root", root.ID,
@@ -129,6 +142,7 @@ func (s *Scheduler) reconcileOne(ctx context.Context, root *model.SyncRoot, now 
 		"tasks", rep.TasksSubmitted,
 		"errors", rep.Errors,
 		"list_requests", rep.ListRequests)
+	return true
 }
 
 // Interval 返回调度检查间隔（诊断用）。

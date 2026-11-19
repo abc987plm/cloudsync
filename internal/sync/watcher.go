@@ -20,13 +20,22 @@ import (
 	stdsync "sync"
 	"time"
 
+	"github.com/cloudsync/drive/internal/winapi"
 	"github.com/cloudsync/drive/internal/winfs/usn"
 )
+
+// RecordSource 是 USN 卷读取能力（*usn.Reader 满足；测试注入 fake，P0 十一轮）。
+type RecordSource interface {
+	// Ensure 确保 journal 就绪并返回其状态（JournalID/NextUsn）。
+	Ensure() (winapi.JournalInfo, error)
+	// ReadBatch 读取游标之后的一批记录。
+	ReadBatch(startUsn int64) (usn.Batch, error)
+}
 
 // WatcherOptions 是消费循环的构造参数。
 type WatcherOptions struct {
 	// Reader 是 USN 游标读取器（必填）。
-	Reader *usn.Reader
+	Reader RecordSource
 	// Intake 是 T-12 管线入口（Feed 原始记录）；可为 nil（仅测试溢出路径）。
 	Intake *Intake
 	// Reconcile 是全量对账触发回调（必填；生产 = Reconciler.Run(ctx, rootID, ModeFull)）。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	cloudsync "github.com/cloudsync/drive/internal/sync"
 	"github.com/cloudsync/drive/internal/version"
 	"github.com/cloudsync/drive/internal/webui"
+	"github.com/cloudsync/drive/internal/winfs/usn"
 )
 
 // APIVersion 是 API 版本前缀（BasePath = /api/v1，SDD §12.1）。
@@ -88,6 +90,9 @@ type Server struct {
 	port   int
 	mu     sync.Mutex
 	closed bool
+	// 实时同步装配（P0 十一轮）：单盘互斥 + USN 监听管理器。
+	syncLocks *cloudsync.RootLocks
+	watchMgr  *cloudsync.WatchManager
 }
 
 // New 构造服务（不启动监听）。
@@ -305,9 +310,11 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	// 让"云端新建目录/文件"在一个周期内收敛到本地（占位/下载任务）。
 	// 挂 Server 生命周期：ctx 取消即退出；服务层未装配时不启动。
 	if s.svc != nil {
+		locks := cloudsync.NewRootLocks()
 		sched := cloudsync.NewScheduler(cloudsync.SchedulerOptions{
 			Store:  s.svc.Store(),
 			Logger: s.opt.Logger,
+			Locks:  locks,
 			Factory: func(c context.Context) (cloudsync.RootReconciler, error) {
 				rec, rerr := s.syncReconciler()
 				if rerr != nil {
@@ -317,6 +324,34 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 			},
 		})
 		go sched.Run(ctx)
+		// USN 实时监听装配（P0 十一轮根因）：本地变更 → intake（去抖 800ms/
+		// 写入完成判定）→ StateEngine → 传输任务（端到端 ≤2s）。此前该管线
+		// 从未被装配，本地新建文件只能等 300s 周期对账。
+		watchMgr := cloudsync.NewWatchManager(cloudsync.WatchManagerOptions{
+			Store: s.svc.Store(),
+			Sink:  s.syncStateEngine(),
+			NewReader: func(dir string) (cloudsync.RecordSource, io.Closer, error) {
+				r, rerr := usn.NewReaderForDir(dir)
+				if rerr != nil {
+					return nil, nil, rerr
+				}
+				return r, r, nil // *usn.Reader 同时具备 Close()
+			},
+			ReconcileFactory: func(c context.Context) (cloudsync.RootReconciler, error) {
+				rec, rerr := s.syncReconciler()
+				if rerr != nil {
+					return nil, rerr
+				}
+				return rec, nil
+			},
+			Locks:  locks,
+			Logger: s.opt.Logger,
+		})
+		s.mu.Lock()
+		s.syncLocks = locks
+		s.watchMgr = watchMgr
+		s.mu.Unlock()
+		go watchMgr.Start(ctx)
 	}
 	s.opt.Logger.InfoContext(ctx, "api.started", "addr", ln.Addr().String(), "port", port)
 	return port, nil
@@ -351,6 +386,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	srv := s.srv
 	s.mu.Unlock()
 
+	// 停止 USN 监听（P0 十一轮）：释放卷句柄，避免退出时残留。
+	s.mu.Lock()
+	mgr := s.watchMgr
+	s.mu.Unlock()
+	if mgr != nil {
+		mgr.StopAll()
+	}
 	shutCtx, cancel := context.WithTimeout(ctx, shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(shutCtx); err != nil {
