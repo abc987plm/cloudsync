@@ -21,6 +21,11 @@ type taskSubmitter interface {
 	Submit(ctx context.Context, t *model.TransferTask) error
 }
 
+// activeKeySource 对应 sync.ActiveKeySource（陈旧活动态自愈的判活能力）。
+type activeKeySource interface {
+	ActiveFileKeys(ctx context.Context, accountID string) (map[string]bool, error)
+}
+
 // syncTransferSubmitter 把同步任务的账号内相对路径补全为完整虚拟路径。
 type syncTransferSubmitter struct {
 	inner taskSubmitter
@@ -66,4 +71,13 @@ func (p *syncTransferSubmitter) Submit(ctx context.Context, t *model.TransferTas
 		}
 	}
 	return p.inner.Submit(ctx, t)
+}
+
+// ActiveFileKeys 透传内层引擎的判活能力（P0 十轮：包装器必须转发可选接口，
+// 否则 sync.ActiveKeySource 断言失败 → 陈旧 queued 行永远自愈不了）。
+func (p *syncTransferSubmitter) ActiveFileKeys(ctx context.Context, accountID string) (map[string]bool, error) {
+	if src, ok := p.inner.(activeKeySource); ok {
+		return src.ActiveFileKeys(ctx, accountID)
+	}
+	return nil, nil
 }
