@@ -301,6 +301,23 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 			s.opt.Logger.ErrorContext(ctx, "api.serve_failed", "err", serveErr.Error())
 		}
 	}()
+	// 周期对账（P0 十轮 Bug 2）：每个活跃同步盘按 pollInterval 跑全树对账，
+	// 让"云端新建目录/文件"在一个周期内收敛到本地（占位/下载任务）。
+	// 挂 Server 生命周期：ctx 取消即退出；服务层未装配时不启动。
+	if s.svc != nil {
+		sched := cloudsync.NewScheduler(cloudsync.SchedulerOptions{
+			Store:  s.svc.Store(),
+			Logger: s.opt.Logger,
+			Factory: func(c context.Context) (cloudsync.RootReconciler, error) {
+				rec, rerr := s.syncReconciler()
+				if rerr != nil {
+					return nil, rerr
+				}
+				return rec, nil
+			},
+		})
+		go sched.Run(ctx)
+	}
 	s.opt.Logger.InfoContext(ctx, "api.started", "addr", ln.Addr().String(), "port", port)
 	return port, nil
 }

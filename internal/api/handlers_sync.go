@@ -90,9 +90,11 @@ func cloudSupportsTrash(ctx context.Context, svc *service.Service, accountID str
 // syncReconciler 构造对账器（生产注入：真库 + 驱动列举 + 传输引擎提交 + 占位钩子）。
 func (s *Server) syncReconciler() (*sync.Reconciler, error) {
 	opts := sync.ReconcilerOptions{
-		Store:     s.svc.Store(),
-		Lister:    cloudListerAdapter{s.svc},
-		Transfers: s.svc.Engine(), // nil = 只算状态不提交（引擎未装配时）
+		Store:  s.svc.Store(),
+		Lister: cloudListerAdapter{s.svc},
+		// P0 十轮 Bug 1：经 service 提交器补全完整虚拟路径（/driveId/alias/rel）；
+		// nil = 引擎未装配（只算状态不提交）。
+		Transfers: s.svc.SyncTransfers(),
 	}
 	// T-19 运行时自适应：占位引擎注入（l1 稀疏 / cfapi 原生 / nil = M2 形态）。
 	if s.opt.PlaceholderDecider != nil {

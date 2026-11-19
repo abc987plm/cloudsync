@@ -12,6 +12,7 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	stdsync "sync"
 	"time"
 
@@ -79,9 +80,17 @@ func (c *PlaceholderController) Resolve(ctx context.Context) string {
 	case config.PlaceholderModeWinFspJunction:
 		return c.apply(config.PlaceholderModeWinFspJunction)
 	case config.PlaceholderModeCFAPI:
-		// 强制 cfapi：决策不受探测影响，但探测结果仍展示供诊断（SDD ②）。
-		c.probeAndPersist(ctx)
-		return c.apply(config.PlaceholderModeCFAPI)
+		// 强制 cfapi：仍探测确认可用性——不可用则自动降级 L1 并告警（P0 十轮改进 3）。
+		// 不再"配置即信任"：强制一个被系统拒绝的引擎只会让每个文件 ph_file_failed
+		// 刷屏、用户看到"文件夹有、文件没有"却无解释。降级让功能可用且可见。
+		res := c.probeAndPersist(ctx)
+		if res.Available {
+			return c.apply(config.PlaceholderModeCFAPI)
+		}
+		slog.Default().Warn("placeholder.forced_cfapi_unavailable",
+			"reason", res.Reason, "hresult", res.HResult)
+		c.emitDowngrade(ctx, res)
+		return c.apply(config.PlaceholderModeL1)
 	default: // auto
 		res := c.probeAndPersist(ctx)
 		if res.Available {
@@ -183,7 +192,15 @@ func (c *PlaceholderController) Reprobe(ctx context.Context) config.ProbeState {
 	case config.PlaceholderModeL1, config.PlaceholderModeWinFspJunction:
 		// force_l1 跳过探测（T-19 验收：force_l1 不探测直接 L1）。
 	case config.PlaceholderModeCFAPI:
-		c.probeAndPersist(ctx)
+		res := c.probeAndPersist(ctx)
+		if res.Available {
+			c.apply(config.PlaceholderModeCFAPI)
+		} else {
+			slog.Default().Warn("placeholder.forced_cfapi_unavailable",
+				"reason", res.Reason, "hresult", res.HResult)
+			c.emitDowngrade(ctx, res)
+			c.apply(config.PlaceholderModeL1)
+		}
 	default: // auto
 		res := c.probeAndPersist(ctx)
 		if res.Available {

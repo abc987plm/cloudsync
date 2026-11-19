@@ -114,18 +114,39 @@ func TestForceL1SkipsProbe(t *testing.T) {
 	}
 }
 
-// TestForcedCFAPIProbesForDiagnostics 强制 cfapi：决策不受探测影响，但探测供诊断。
+// TestForcedCFAPIProbesForDiagnostics 强制 cfapi（P0 十轮改进 3 语义）：
+// 探测可用 → 生效 cfapi；探测不可用 → 自动降级 l1 并告警（不再每文件刷错误）。
 func TestForcedCFAPIProbesForDiagnostics(t *testing.T) {
+	// 可用 → cfapi。
 	ctl, _, _ := newPhFixture(t, config.PlaceholderModeCFAPI)
 	ctl.SetProbeFunc(func() cfapi.ProbeResult {
+		return cfapi.ProbeResult{Available: true, Reason: cfapi.ReasonAvailable}
+	})
+	if eff := ctl.Resolve(context.Background()); eff != config.PlaceholderModeCFAPI {
+		t.Fatalf("探测可用应生效 cfapi: %s", eff)
+	}
+
+	// 不可用 → 降级 l1 + 降级事件。
+	ctl2, sink, _ := newPhFixture(t, config.PlaceholderModeCFAPI)
+	ctl2.SetProbeFunc(func() cfapi.ProbeResult {
 		return cfapi.ProbeResult{Available: false,
 			HResult: cfapi.HRCloudFileAccessDenied, Reason: cfapi.ReasonAccessDenied}
 	})
-	eff := ctl.Resolve(context.Background())
-	if eff != config.PlaceholderModeCFAPI {
-		t.Fatalf("强制 cfapi 不受探测影响: %s", eff)
+	eff := ctl2.Resolve(context.Background())
+	if eff != config.PlaceholderModeL1 {
+		t.Fatalf("配置强制但探测不可用必须自动降级 l1（否则文件静默缺失）: %s", eff)
 	}
-	if ctl.Snapshot().Probe.Available {
+	kinds := sink.kinds()
+	found := false
+	for _, k := range kinds {
+		if k == notify.KindPlaceholderDowngrade {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("降级必须发告警事件: %v", kinds)
+	}
+	if ctl2.Snapshot().Probe.Available {
 		t.Fatal("探测失败但快照应如实记录")
 	}
 }

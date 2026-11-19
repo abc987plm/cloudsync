@@ -897,13 +897,21 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 	// 占位创建（T-19）：先目录后文件（文件占位依赖父目录树已就位）。
 	// 单条失败只计数不中断（与 walk/submit 同口径）；已存在的目标由实现幂等跳过。
 	if r.opts.PlaceholderCreator != nil {
+		// 失败聚合（P0 十轮改进 3）：同一根因（如 CfAPI 被系统拒绝）不得每个
+		// 文件刷一条 WARN——逐条降到 DEBUG，轮末汇总一条 WARN + 示例路径。
+		var phFail int
+		var phFirstErr, phFirstPath string
 		for _, d := range phDirs {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if err := r.opts.PlaceholderCreator.CreateDirPlaceholder(d.root, d.rel); err != nil {
 				rep.PlaceholderFailed++
-				r.opts.Logger.Warn("sync.reconcile.ph_dir_failed", "path", d.rel, "err", err.Error())
+				phFail++
+				if phFirstErr == "" {
+					phFirstErr, phFirstPath = err.Error(), d.rel
+				}
+				r.opts.Logger.Debug("sync.reconcile.ph_dir_failed", "path", d.rel, "err", err.Error())
 				continue
 			}
 			rep.PlaceholdersCreated++
@@ -914,7 +922,11 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			}
 			if err := r.opts.PlaceholderCreator.CreateFilePlaceholder(f.root, f.rel, f.size, f.mtime); err != nil {
 				rep.PlaceholderFailed++
-				r.opts.Logger.Warn("sync.reconcile.ph_file_failed", "path", f.rel, "err", err.Error())
+				phFail++
+				if phFirstErr == "" {
+					phFirstErr, phFirstPath = err.Error(), f.rel
+				}
+				r.opts.Logger.Debug("sync.reconcile.ph_file_failed", "path", f.rel, "err", err.Error())
 				continue
 			}
 			rep.PlaceholdersCreated++
@@ -926,6 +938,11 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 					r.opts.Logger.Warn("sync.reconcile.ph_base_failed", "path", f.rel, "err", uerr.Error())
 				}
 			}
+		}
+		if phFail > 0 {
+			r.opts.Logger.Warn("sync.reconcile.placeholder_failed_summary",
+				"failed", phFail, "created", rep.PlaceholdersCreated,
+				"first_path", phFirstPath, "first_err", phFirstErr)
 		}
 	}
 	return nil
