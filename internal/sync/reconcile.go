@@ -855,10 +855,12 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 				res = StateResult{State: model.StateSynced}
 			default:
 				// 真冲突：只建档不执行策略（对账无副作用，保证"预估=实际"），
-				// 用户经 resolve 端点裁决。
-				if _, derr := r.opts.Conflicts.EnsureRecord(ctx, root, rel, in); derr != nil {
-					r.opts.Logger.Warn("sync.reconcile.conflict_detect_failed",
-						"path", rel, "err", derr.Error())
+				// 用户经 resolve 端点裁决。dry（Estimate）**不得写库**。
+				if !dry {
+					if _, derr := r.opts.Conflicts.EnsureRecord(ctx, root, rel, in); derr != nil {
+						r.opts.Logger.Warn("sync.reconcile.conflict_detect_failed",
+							"path", rel, "err", derr.Error())
+					}
 				}
 			}
 		}

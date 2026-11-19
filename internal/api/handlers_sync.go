@@ -112,6 +112,8 @@ func (s *Server) syncReconciler(ctx context.Context) (*sync.Reconciler, error) {
 	// 冲突服务（P0 十二轮）：对账检出冲突时建档并执行策略；此前没接 →
 	// sync_state 标 conflict 但 conflicts 表无行（悬空、不可裁决）。
 	opts.Conflicts = s.conflictService()
+	// L1 阈值预下载（P0 十三轮）：设置项 sync.l1.inline_download_max_mb（默认 20MB）。
+	opts.InlineDownloadMaxBytes = s.inlineDownloadMaxBytes(ctx)
 	return sync.NewReconciler(opts)
 }
 
