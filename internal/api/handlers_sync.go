@@ -50,6 +50,8 @@ func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
 	// 既有 ConflictService.Resolve 已实现四类裁决，此处只是把它接出 API
 	//（此前用户只能解绑重绑才能摆脱 conflict 行）。
 	mux.HandleFunc("POST "+prefix+base+"/{id}/conflicts/resolve", s.handleResolveConflict)
+	// 手动对账（P0 十二轮）：立即全树对账并返回影响面（排查/验证反向同步）。
+	mux.HandleFunc("POST "+prefix+base+"/{id}/reconcile", s.handleReconcileNow)
 }
 
 // ---- 驱动适配层：sync 包窄接口 ← service 层 ----
@@ -106,7 +108,24 @@ func (s *Server) syncReconciler() (*sync.Reconciler, error) {
 			opts.PlaceholderCreator = creator
 		}
 	}
+	// 冲突服务（P0 十二轮）：对账检出冲突时建档并执行策略；此前没接 →
+	// sync_state 标 conflict 但 conflicts 表无行（悬空、不可裁决）。
+	opts.Conflicts = s.conflictService()
 	return sync.NewReconciler(opts)
+}
+
+// conflictService 构造冲突服务（对账/引擎共用；采集失败返回 nil 表示降级）。
+func (s *Server) conflictService() *sync.ConflictService {
+	svc, err := sync.NewConflictService(sync.ConflictServiceOptions{
+		Store:     s.svc.Store(),
+		Transfers: s.svc.SyncTransfers(),
+		Logger:    s.opt.Logger,
+	})
+	if err != nil {
+		s.opt.Logger.Warn("sync.conflict_service_init_failed", "err", err.Error())
+		return nil
+	}
+	return svc
 }
 
 // startWatching 为新同步盘启动 USN 监听（未装配/非 active 时静默跳过）。
@@ -139,6 +158,7 @@ func (s *Server) syncStateEngine() sync.ChangeSink {
 	eng, err := sync.NewStateEngine(sync.StateEngineOptions{
 		Store:     s.svc.Store(),
 		Transfers: s.svc.SyncTransfers(),
+		Conflicts: s.conflictService(),
 		Now:       func() int64 { return time.Now().UnixMilli() },
 		Logger:    s.opt.Logger,
 	})
@@ -361,6 +381,8 @@ type syncRootCreateBody struct {
 	DeletePolicy   model.DeletePolicy   `json:"deletePolicy"`
 	// DryRun true = 只做校验 + 影响面预览，不落库不触发对账。
 	DryRun bool `json:"dryRun"`
+	// PollInterval 是周期对账秒数（0 = 默认 300；可传 60 便于验证反向同步）。
+	PollInterval int `json:"pollInterval"`
 }
 
 // handleListSyncRoots 实现 GET /sync-roots。
@@ -431,6 +453,12 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if body.PollInterval != 0 && (body.PollInterval < 10 || body.PollInterval > 3600) {
+		WriteError(w, r, model.E(model.CodeParamInvalid,
+			"pollInterval 需在 10~3600 秒之间: %d", body.PollInterval))
+		return
+	}
+
 	// 草稿 root（M2 约束：engine 固定 hydrate_on_open）。
 	draft := &model.SyncRoot{
 		ID:             uuid.NewString(),
@@ -442,6 +470,7 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 		DeletePolicy:   body.DeletePolicy,
 		State:          model.SyncRootActive,
 		Engine:         model.EngineHydrateOnOpen,
+		PollInterval:   body.PollInterval, // 0 = 调度器取 model.DefaultPollIntervalSec
 	}
 
 	// 五类非法绑定校验（验收①）。
@@ -737,8 +766,15 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, cerr := s.svc.Store().Conflicts().GetOpenByPath(ctx, id, body.RelPath)
 	if cerr != nil || rec == nil {
-		WriteError(w, r, model.E(model.CodeSysConflictGone,
-			"未找到 open 冲突: %s", body.RelPath))
+		// 悬空 conflict 自愈（P0 十二轮）：sync_state 标 conflict 但 conflicts
+		// 表无 open 行（历史数据：对账当时未接冲突服务）——不再报 CONFLICT_GONE，
+		// 直接按本次裁决把状态行推进到对应 pending 态，下一轮对账/引擎立即执行。
+		if herr := s.healDanglingConflict(ctx, root, body.RelPath, body.Resolution); herr != nil {
+			WriteError(w, r, herr)
+			return
+		}
+		WriteOK(w, r, map[string]any{"resolved": true, "relPath": body.RelPath,
+			"resolution": body.Resolution, "selfHealed": true})
 		return
 	}
 	svc, serr := sync.NewConflictService(sync.ConflictServiceOptions{
@@ -757,4 +793,79 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 	}
 	WriteOK(w, r, map[string]any{"resolved": true, "relPath": body.RelPath,
 		"resolution": body.Resolution})
+}
+
+// healDanglingConflict 处理"状态行 conflict、冲突表无行"的悬空态（P0 十二轮）。
+//
+// 语义：local_win → pending_upload（本地覆盖云端）；cloud_win → pending_download
+// （云端覆盖本地）；keep_both 无行可挂靠 → 400 指引。Base 清空避免旧基线干扰。
+func (s *Server) healDanglingConflict(ctx context.Context, root *model.SyncRoot,
+	relPath string, res model.ConflictResolution) error {
+
+	row, gerr := s.svc.Store().SyncStates().Get(ctx, root.ID, relPath)
+	if gerr != nil || row == nil || row.SyncState != model.StateConflict {
+		return model.E(model.CodeSysConflictGone, "未找到 open 冲突: %s", relPath)
+	}
+	var target model.SyncState
+	switch res {
+	case model.ResolveLocalWin:
+		target = model.StatePendingUpload
+	case model.ResolveCloudWin:
+		target = model.StatePendingDownload
+	default:
+		return model.E(model.CodeParamInvalid,
+			"该条目为历史遗留冲突（无冲突记录）：仅支持 local_win / cloud_win")
+	}
+	row.SyncState = target
+	row.TransferState = model.SubIdle
+	row.Progress = 0
+	row.Base = model.BaseVersion{} // 清基线：按用户裁决强制单向覆盖
+	row.UpdatedAt = time.Now().UnixMilli()
+	if uerr := s.svc.Store().SyncStates().Upsert(ctx, row); uerr != nil {
+		return uerr
+	}
+	s.opt.Logger.Info("sync.conflict.dangling_healed",
+		"root", root.ID, "path", relPath, "resolution", res, "state", target)
+	return nil
+}
+
+// handleReconcileNow 实现 POST /sync-roots/{id}/reconcile（P0 十二轮）：
+// 立即触发一次该盘全树对账并返回影响面（排查/验证反向同步用）。
+// 单盘互斥：与周期对账、USN 溢出自愈共锁；被占用返回 409 BUSY。
+func (s *Server) handleReconcileNow(w http.ResponseWriter, r *http.Request) {
+	id := pathParam(r, "id")
+	ctx := r.Context()
+	if _, err := s.svc.Store().SyncRoots().Get(ctx, id); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	s.mu.Lock()
+	locks := s.syncLocks
+	s.mu.Unlock()
+	if locks != nil {
+		if !locks.TryLock(id) {
+			WriteError(w, r, model.E(model.CodeSysBusy, "该同步盘正在对账，请稍后重试"))
+			return
+		}
+		defer locks.Unlock(id)
+	}
+	rc, err := s.syncReconciler()
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	rep, rerr := rc.Run(ctx, id, sync.ModeFull)
+	if rerr != nil {
+		WriteError(w, r, rerr)
+		return
+	}
+	WriteOK(w, r, map[string]any{
+		"mode": "full",
+		"impact": map[string]any{
+			"onlyLocal": rep.OnlyLocal, "onlyCloud": rep.OnlyCloud,
+			"bothDiffer": rep.BothDiffer, "bothSame": rep.BothSame,
+			"pendingDelete": rep.PendingDelete, "conflict": rep.Conflict,
+			"tasksSubmitted": rep.TasksSubmitted, "errors": rep.Errors,
+		},
+	})
 }

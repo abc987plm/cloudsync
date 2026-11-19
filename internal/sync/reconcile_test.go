@@ -442,3 +442,56 @@ func seedTree(t *testing.T, fc *fakeCloud, dir string, n int, mtime int64) {
 		writeLocal(t, dir, rel+"/f2.txt", strings.Repeat("x", 20), mtime)
 	}
 }
+
+// TestStaleConflictStateSelfHeal 悬空 conflict 自愈（P0 十二轮）：
+// sync_state 标 conflict 但 conflicts 表无 open 行 → 对账不得保留悬空态：
+// 双端同尺寸 → synced；尺寸不同 → 补建 conflict 记录（可裁决）。
+func TestStaleConflictStateSelfHeal(t *testing.T) {
+	ctx := context.Background()
+	rc, fc, _, dir, _ := newReconcileFixture(t, func(o *ReconcilerOptions) {
+		cs, err := NewConflictService(ConflictServiceOptions{Store: o.Store})
+		if err != nil {
+			t.Fatalf("冲突服务: %v", err)
+		}
+		o.Conflicts = cs
+	})
+	const mtime = 1700000000000
+
+	// 情形 A：同尺寸（本地 5 字节 / 云端 5 字节）→ 应自愈为 synced。
+	writeLocal(t, dir, "same.txt", "hello", mtime+500)
+	fc.addFile("", "same.txt", 5, mtime)
+	if err := rc.opts.Store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: "r1", RelPath: "same.txt", SyncState: model.StateConflict,
+		TransferState: model.SubIdle, CacheState: model.CacheCached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatalf("种悬空行: %v", err)
+	}
+
+	rep, err := rc.Run(ctx, "r1", ModeFull)
+	if err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "same.txt")
+	if row == nil || row.SyncState != model.StateSynced {
+		t.Fatalf("同尺寸悬空冲突应自愈 synced: %+v（report conflict=%d）", row, rep.Conflict)
+	}
+	if _, gerr := rc.opts.Store.Conflicts().GetOpenByPath(ctx, "r1", "same.txt"); gerr == nil {
+		t.Fatal("自愈为 synced 不应留下冲突记录")
+	}
+
+	// 情形 B：尺寸不同 → 补建 conflict 记录（用户可裁决）。
+	writeLocal(t, dir, "diff2.txt", "local-content-11", mtime+500)
+	fc.addFile("", "diff2.txt", 3, mtime)
+	if err := rc.opts.Store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: "r1", RelPath: "diff2.txt", SyncState: model.StateConflict,
+		TransferState: model.SubIdle, CacheState: model.CacheCached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.Run(ctx, "r1", ModeFull); err != nil {
+		t.Fatalf("对账失败: %v", err)
+	}
+	if _, gerr := rc.opts.Store.Conflicts().GetOpenByPath(ctx, "r1", "diff2.txt"); gerr != nil {
+		t.Fatalf("尺寸不同的悬空冲突应补建记录: %v", gerr)
+	}
+}

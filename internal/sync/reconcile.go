@@ -116,6 +116,10 @@ type ReconcilerOptions struct {
 	Logger *slog.Logger
 	// Progress 可选进度回调（phase ∈ {scan_cloud, scan_local, done}）。
 	Progress func(phase string, done int64)
+	// Conflicts 是冲突服务（T-15，P0 十二轮）：对账检出的冲突在此建 conflict
+	// 记录行（含策略执行）。此前对账完全没接它 → sync_state 标 conflict 但
+	// conflicts 表无行，用户无法裁决（悬空冲突）。
+	Conflicts *ConflictService
 	// PlaceholderCreator 为仅云端条目建本地占位（T-19）：
 	// l1.Creator（降级 L1 稀疏）或 cfapi.Creator（原生）；nil = M2 形态（本地不出现）。
 	PlaceholderCreator PlaceholderCreator
@@ -814,6 +818,21 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		in.PlaceholderFirstSync = r.opts.PlaceholderCreator != nil
 		res := Compute(in)
 		r.classify(rep, res.State)
+
+		// 悬空冲突自愈（P0 十二轮）：**既有状态行已是 conflict** 但 conflicts 表
+		// 无 open 行（历史遗留：对账当时未接冲突服务）→ 用户无法裁决、状态永卡。
+		// 处理：双端同尺寸 → 判 synced（同内容高置信）；否则补建档（Detect），
+		// 让裁决端点可用。新检出的冲突（无既有行）保持原语义（引擎侧建档）。
+		if res.State == model.StateConflict && existing != nil &&
+			existing.SyncState == model.StateConflict && r.opts.Conflicts != nil &&
+			!r.opts.Conflicts.IsOpen(ctx, root.ID, rel) {
+			if localExists && cm != nil && size == cm.Size {
+				res = StateResult{State: model.StateSynced}
+			} else if _, derr := r.opts.Conflicts.Detect(ctx, root, rel, in); derr != nil {
+				r.opts.Logger.Warn("sync.reconcile.conflict_detect_failed",
+					"path", rel, "err", derr.Error())
+			}
+		}
 
 		// 占位创建收集：仅云端文件（含已有占位的重扫）按云端大小/mtime 建占位。
 		if r.opts.PlaceholderCreator != nil && res.State == model.StateCloudOnly && cm != nil {

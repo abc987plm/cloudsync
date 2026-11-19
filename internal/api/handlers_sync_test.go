@@ -632,3 +632,83 @@ func TestResolveConflictEndpoint(t *testing.T) {
 		t.Fatal("已裁决冲突不应重复成功（应 409）")
 	}
 }
+
+// TestResolveWhenConflictRowMissing 悬空 conflict（状态行 conflict、冲突表无行）
+// 裁决端点不得报 CONFLICT_GONE，直接按裁决推进状态（P0 十二轮）。
+func TestResolveWhenConflictRowMissing(t *testing.T) {
+	h := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+	store := h.svc.Store()
+	rootID := "dangling-root"
+	if err := store.SyncRoots().Create(ctx, &model.SyncRoot{
+		ID: rootID, AccountID: h.accID, CloudRelPath: "docs",
+		LocalPath: t.TempDir(), Direction: model.DirBidir, State: model.SyncRootActive,
+	}); err != nil {
+		t.Fatalf("建同步盘: %v", err)
+	}
+	if err := store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: rootID, RelPath: "readme.txt", SyncState: model.StateConflict,
+		TransferState: model.SubIdle, CacheState: model.CacheCached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	post := func(resolution string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"relPath": "readme.txt", "resolution": resolution})
+		req := httptest.NewRequest("POST",
+			"/api/v1/sync-roots/"+rootID+"/conflicts/resolve", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSD-Request", "1")
+		rec := httptest.NewRecorder()
+		h.h.ServeHTTP(rec, req)
+		return rec
+	}
+	resp := post("cloud_win")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("悬空冲突裁决应成功（selfHealed）: %d %s", resp.Code, resp.Body.String())
+	}
+	if !strings.Contains(resp.Body.String(), "selfHealed") {
+		t.Fatalf("应标记 selfHealed: %s", resp.Body.String())
+	}
+	row, _ := store.SyncStates().Get(ctx, rootID, "readme.txt")
+	if row == nil || row.SyncState != model.StatePendingDownload {
+		t.Fatalf("cloud_win 应推进 pending_download: %+v", row)
+	}
+	// keep_both 无行可挂靠 → 400 指引（重新造一条悬空 conflict 行）。
+	if err := store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: rootID, RelPath: "readme.txt", SyncState: model.StateConflict,
+		TransferState: model.SubIdle, CacheState: model.CacheCached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if resp := post("keep_both"); resp.Code != http.StatusBadRequest {
+		t.Fatalf("keep_both 悬空应 400: %d", resp.Code)
+	}
+}
+
+// TestReconcileNowEndpoint 手动对账端点（P0 十二轮）：立即全树对账并返回影响面。
+func TestReconcileNowEndpoint(t *testing.T) {
+	h := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+	rootID := "manual-root"
+	localDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(localDir, "one.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.svc.Store().SyncRoots().Create(ctx, &model.SyncRoot{
+		ID: rootID, AccountID: h.accID, CloudRelPath: "",
+		LocalPath: localDir, Direction: model.DirBidir, State: model.SyncRootActive,
+	}); err != nil {
+		t.Fatalf("建同步盘: %v", err)
+	}
+	req := httptest.NewRequest("POST", "/api/v1/sync-roots/"+rootID+"/reconcile", nil)
+	req.Header.Set("X-CSD-Request", "1")
+	rec := httptest.NewRecorder()
+	h.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("手动对账失败: %d %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "impact") || !strings.Contains(body, "onlyLocal") {
+		t.Fatalf("应返回影响面: %s", body)
+	}
+}
