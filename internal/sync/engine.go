@@ -56,6 +56,9 @@ type StateEngineOptions struct {
 	Transfers TransferSubmitter
 	// Now 可注入假时钟（Unix ms）；nil 用 time.Now。
 	Now func() int64
+	// InlineDownloadMaxFn 返回 L1 阈值预下载上限（字节；0 = 关闭）。
+	// 由上层注入（读设置项 sync.l1.inline_download_max_mb），实时生效（P0 十三轮）。
+	InlineDownloadMaxFn func() int64
 	// Conflicts 是冲突服务（T-15）；nil = 不做冲突副本生成（dry-run/兼容测试）。
 	// 配置后：recalc 以 conflicts 表的 open 态记录作为 ConflictOpen 输入；
 	// Compute 判出 conflict 且无 open 记录时触发 Detect（副本生成/降级）。
@@ -246,6 +249,19 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 
 	// ---- Compute（纯函数）----
 	res := Compute(in)
+
+	// ---- L1 阈值预下载（P0 十三轮，与对账同口径）----
+	// USN 实时路径同样适用：云端新文件/占位重扫时，≤ 阈值的直接排队完整下载，
+	// 不做稀疏占位（双击即可打开）。永久失败（PERM_DENIED，如版权限制）不重试。
+	if res.State == model.StateCloudOnly && e.opts.InlineDownloadMaxFn != nil {
+		maxBytes := e.opts.InlineDownloadMaxFn()
+		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
+		if maxBytes > 0 && !permFailed && in.SizeCloud <= maxBytes &&
+			root.Direction.AllowsDownload() {
+			res = StateResult{State: model.StatePendingDownload}
+			in.Task = model.SubIdle
+		}
+	}
 
 	// ---- 排除覆盖（FR-71）：排除条目不产生传输任务、不进冲突流程——
 	// pending 与 conflict 档强制落 ignored（pending_delete 保持链上优先，

@@ -176,8 +176,10 @@ func (s *Service) settleSyncRow(ctx context.Context, taskID string, done bool) {
 	if !row.TransferState.IsActivity() {
 		return
 	}
+	// 失败时把错误码写回行（P0 十三轮：PERM_DENIED 永久失败据此不再自动重试，
+	// 避免每轮对账重复撞版权限制等硬墙）。
 	_ = s.opt.Store.SyncStates().UpdateState(ctx, rootID, rel,
-		row.SyncState, model.SubIdle, "", "", time.Now().UnixMilli())
+		row.SyncState, model.SubIdle, t.ErrorCode, t.ErrorDetail, time.Now().UnixMilli())
 }
 
 // markSyncedWithBase 任务成功后写基线：云端 Stat 拿真实 mtime/hash，与本地

@@ -825,7 +825,10 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		res := Compute(in)
 		// L1 阈值预下载（P0 十三轮）：小文件不做占位、直接下载（双击可开）。
 		// 仅作用于"纯云端"条目；已有占位文件重扫时同样命中（转为补下载）。
-		if res.State == model.StateCloudOnly && cm != nil &&
+		// 永久性失败（如天翼版权限制 PERM_DENIED）不再自动重试：保持占位 + UI
+		// 提示，避免每轮周期对账都撞同一堵墙（P0 十三轮：小王子.txt 实测）。
+		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
+		if res.State == model.StateCloudOnly && cm != nil && !permFailed &&
 			r.opts.InlineDownloadMaxBytes > 0 && cm.Size <= r.opts.InlineDownloadMaxBytes &&
 			root.Direction.AllowsDownload() {
 			res = StateResult{State: model.StatePendingDownload}

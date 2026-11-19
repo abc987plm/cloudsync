@@ -182,8 +182,11 @@ func (s *Server) syncStateEngine() sync.ChangeSink {
 		Store:     s.svc.Store(),
 		Transfers: s.svc.SyncTransfers(),
 		Conflicts: s.conflictService(),
-		Now:       func() int64 { return time.Now().UnixMilli() },
-		Logger:    s.opt.Logger,
+		InlineDownloadMaxFn: func() int64 {
+			return s.inlineDownloadMaxBytes(context.Background())
+		},
+		Now:    func() int64 { return time.Now().UnixMilli() },
+		Logger: s.opt.Logger,
 	})
 	if err != nil {
 		s.opt.Logger.Error("sync.state_engine_init_failed", "err", err.Error())
