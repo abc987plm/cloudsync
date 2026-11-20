@@ -53,6 +53,14 @@ func (s *settingsBackend) Items(_ context.Context) ([]api.SettingItem, error) {
 			Scope:       "global",
 		},
 		{
+			Key:         api.SettingKeyUnbindPurgeLocal,
+			Value:       s.unbindPurge(context.Background()),
+			Type:        "bool",
+			Default:     true,
+			Description: "解绑同步盘时清空本地目录：受管文件删除、未跟踪文件移入 .cloudsync-trash、仅删空目录。关闭则解绑只删索引不碰本地。仅解绑触发；网络中断/认证失效/账号删除一律不清理。",
+			Scope:       "global",
+		},
+		{
 			Key:         api.SettingKeyInlineDownloadMaxMB,
 			Value:       s.inlineMaxMB(context.Background()),
 			Type:        "int",
@@ -91,6 +99,18 @@ func (s *settingsBackend) Patch(ctx context.Context, patch map[string]any) (
 				return nil, nil, err
 			}
 			applied[k] = eff // 回显生效引擎（切换即时生效）
+		case api.SettingKeyUnbindPurgeLocal:
+			b, ok := v.(bool)
+			if !ok {
+				return nil, nil, model.E(model.CodeParamInvalid, "%s 必须是布尔值", k)
+			}
+			if s.store == nil || s.store.Settings() == nil {
+				return nil, nil, model.E(model.CodeSysInternal, "settings 存储未装配")
+			}
+			if err := s.store.Settings().Set(ctx, k, "global", strconv.FormatBool(b)); err != nil {
+				return nil, nil, err
+			}
+			applied[k] = b
 		case api.SettingKeyInlineDownloadMaxMB:
 			// JSON 数字解码为 float64；接受正整数（MB），0 = 关闭阈值预下载。
 			n, ok := toIntValue(v)
@@ -153,4 +173,20 @@ func toIntValue(v any) (int, bool) {
 		return i, true
 	}
 	return 0, false
+}
+
+// unbindPurge 读取解绑清理开关（默认 true）。
+func (s *settingsBackend) unbindPurge(ctx context.Context) bool {
+	if s.store == nil || s.store.Settings() == nil {
+		return true
+	}
+	v, err := s.store.Settings().Get(ctx, api.SettingKeyUnbindPurgeLocal, "global")
+	if err != nil || v == "" {
+		return true
+	}
+	b, perr := strconv.ParseBool(v)
+	if perr != nil {
+		return true
+	}
+	return b
 }

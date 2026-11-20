@@ -680,23 +680,17 @@ func (s *Server) handleDeleteSyncRoot(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
-	// 清理顺序：状态行 → 冲突记录 → 根行（失败即中断，不留半解绑状态）。
-	if _, err := s.svc.Store().SyncStates().DeleteByRoot(ctx, id); err != nil {
-		WriteError(w, r, err)
-		return
-	}
-	if _, err := s.svc.Store().Conflicts().DeleteByRoot(ctx, id); err != nil {
-		WriteError(w, r, err)
-		return
-	}
-	if err := s.svc.Store().SyncRoots().Delete(ctx, id); err != nil {
-		WriteError(w, r, err)
-		return
-	}
-	// 停止 USN 监听（P0 十一轮）：解绑即释放卷句柄，避免泄漏/幽灵事件。
+	// 先停 USN 监听（P0 十一轮）：清理期间不再产生事件/任务。
 	s.stopWatching(id)
-	// openapi 契约：200 + removed 标志（非 204）。
-	WriteOK(w, r, map[string]any{"removed": true})
+	// 解绑编排（P0 十五轮，service 层）：收集清单 → 删库 → 按开关清理本地。
+	// 本地清理**只在**此路径发生；账号删除级联、认证失效等绝不触发。
+	cl, err := s.svc.UnbindSyncRoot(ctx, id)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	// openapi 契约：200 + removed + localCleanup（P0 十五轮增量字段）。
+	WriteOK(w, r, map[string]any{"removed": true, "localCleanup": cl})
 }
 
 // handleListSyncStates 实现 GET /sync-roots/{id}/states

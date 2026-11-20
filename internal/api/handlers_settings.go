@@ -44,6 +44,8 @@ const (
 	// SettingKeyInlineDownloadMaxMB 是 L1 阈值预下载上限（MB，默认 20，P0 十三轮）：
 	// cloud_only 文件 ≤ 阈值 → 直接排队下载（不占位，双击可开）；> 阈值 → 保留占位。
 	SettingKeyInlineDownloadMaxMB = "sync.l1.inline_download_max_mb"
+	// SettingKeyUnbindPurgeLocal 是解绑时清空本地目录开关（P0 十五轮，默认 true）。
+	SettingKeyUnbindPurgeLocal = "sync.unbind_purge_local"
 )
 
 // DefaultInlineDownloadMaxMB 是阈值默认值（20MB）。
