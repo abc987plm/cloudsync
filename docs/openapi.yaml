@@ -54,10 +54,10 @@ info:
       补漏行），GET 免 CSRF；④`GET /accounts/{id}/spaces` 响应改 `AccountSpacesView`
       （`AccountSpaceView` 补 mountMode/uploadAllowed）；⑤`POST /sync-roots` 400 面已含
       `PARAM_FAMILY_RO`（P0-02 既有，本次核对无缺口）。
-      **第十五轮回写（2026-11-18）**：`DELETE /sync-roots/{id}` 响应新增 `localCleanup`
+      **第十五轮回写（2026-11-25）**：`DELETE /sync-roots/{id}` 响应新增 `localCleanup`
       `{deleted,trashed,failed,keptRoot,skipped,reason}`（受 `sync.unbind_purge_local` 控制）；
       设置项新增 `sync.unbind_purge_local`（bool，默认 true）。
-      **第十六轮回写（2026-11-18）**：`TransferTask.kind` enum 增内部值 `mkdir`
+      **第十六轮回写（2026-11-25）**：`TransferTask.kind` enum 增内部值 `mkdir`
       （引擎内部产生、不可由客户端创建）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
