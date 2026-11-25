@@ -54,6 +54,11 @@ info:
       补漏行），GET 免 CSRF；④`GET /accounts/{id}/spaces` 响应改 `AccountSpacesView`
       （`AccountSpaceView` 补 mountMode/uploadAllowed）；⑤`POST /sync-roots` 400 面已含
       `PARAM_FAMILY_RO`（P0-02 既有，本次核对无缺口）。
+      **第十五轮回写（2026-11-18）**：`DELETE /sync-roots/{id}` 响应新增 `localCleanup`
+      `{deleted,trashed,failed,keptRoot,skipped,reason}`（受 `sync.unbind_purge_local` 控制）；
+      设置项新增 `sync.unbind_purge_local`（bool，默认 true）。
+      **第十六轮回写（2026-11-18）**：`TransferTask.kind` enum 增内部值 `mkdir`
+      （引擎内部产生、不可由客户端创建）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
       `Capability` 增可选 `supportedDeltaKinds`。
@@ -1499,9 +1504,15 @@ paths:
       tags: [sync]
       summary: 解绑同步盘
       description: |
-        解绑即清理（【T-16 实测口径回写 2026-11-14，主理人批准】）：该根的
+        解绑即清理（【T-16 实测口径回写 2026-11-14】）：该根的
         `sync_state` / `conflicts` / `sync_roots` 行随解绑一并删除；返回
         `{removed: true}`。`mode=purgeCache`（连带清缓存内容）**留 M3 实现**。
+        **【第十五轮回写 2026-11-18】本地清理（`localCleanup`）**：受开关
+        `sync.unbind_purge_local`（默认 true）控制——按清单删除受管文件 →
+        未跟踪文件移入 `<LocalPath>\.cloudsync-trash\unbind-<yyyymmdd-hhmmss>\` →
+        目录自底向上只删空目录 → 根目录仅在已空时删除；删除失败不中断（进 `failed`）。
+        **不清理的场景**：云盘网络中断、认证失效需重新认证、账号级联删除——
+        这三种情况只删索引，不触碰本地文件。安全护栏：空路径 / `.` / 卷根（如 `D:\`）拒绝清理。
       parameters:
         - name: mode
           in: query
@@ -1516,7 +1527,23 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { type: object, properties: { removed: { type: boolean } } }
+                      data:
+                        type: object
+                        properties:
+                          removed: { type: boolean }
+                          localCleanup:
+                            type: object
+                            description: 解绑时的本地清理结果（仅解绑路径执行；认证失效/网络错误/账号级联删除不清理）
+                            properties:
+                              deleted: { type: integer, description: 删除的受管条目数 }
+                              trashed: { type: integer, description: 移入 .cloudsync-trash 的未跟踪文件数 }
+                              failed:
+                                type: array
+                                items: { type: string }
+                                description: 删除/移动失败的路径（已保留原地，不中断整体）
+                              keptRoot: { type: boolean, description: 根目录未删除（非空或失败） }
+                              skipped: { type: boolean, description: 未做本地清理（开关关闭 / 路径不安全） }
+                              reason: { type: string, description: skipped 原因 }
 
   /sync-roots/{syncRootId}/states:
     parameters:
@@ -2402,6 +2429,10 @@ paths:
     get:
       tags: [settings]
       summary: 全量设置（含默认值、取值范围、是否需重启）
+      description: |
+        【第十五轮回写 2026-11-18】`items` 含新增设置项 **`sync.unbind_purge_local`**
+        （`type=bool`、`default=true`、`scope=global`）：解绑同步盘时是否清空本地目录；
+        关闭则只删索引（`DELETE /sync-roots/{id}` 的 `localCleanup.skipped=true`）。
       responses:
         "200":
           description: OK
@@ -3207,7 +3238,13 @@ components:
       type: object
       properties:
         id: { type: string }
-        kind: { type: string, enum: [upload, download, hydrate, preload, relay] }
+        kind:
+          type: string
+          enum: [upload, download, hydrate, preload, relay, mkdir]
+          description: |
+            **`mkdir`（第十六轮回写 2026-11-18）**：同步引擎内部产生的建目录任务
+            （双向盘对账时本地独有目录），`GET /transfers` 会返回该类型；
+            **不可由客户端创建**（本契约无 `POST /transfers` 创建入口，任务只由引擎产生）。
         priority: { type: integer }
         accountId: { type: string }
         name: { type: string }
