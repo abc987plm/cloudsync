@@ -85,6 +85,35 @@ func TestSyncTransferDownloadPrefix(t *testing.T) {
 	}
 }
 
+// TestSyncTransferMkdirPrefix 建目录任务：dst 同样补全为完整虚拟路径
+// （P0 十六轮）。缺这一步 mkdir 会被 ParseCloudPath 判"必须以 / 开头"，
+// 本地新建目录永远同步失败。
+func TestSyncTransferMkdirPrefix(t *testing.T) {
+	inner := &captureSubmitter{}
+	sub := &syncTransferSubmitter{
+		inner: inner,
+		resolve: func(context.Context, string) (string, string, error) {
+			return "189", "ecloud-test", nil
+		},
+	}
+	task := &model.TransferTask{
+		Kind:       model.TransferMkdir,
+		AccountID:  "acc-1",
+		SyncRootID: rootIDPtr(),
+		SrcPath:    `D:\Docs\经典阅读`,
+		DstPath:    "Docs/经典阅读",
+	}
+	if err := sub.Submit(context.Background(), task); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if inner.got.DstPath != "/189/ecloud-test/Docs/经典阅读" {
+		t.Fatalf("mkdir dst 未补全: %q", inner.got.DstPath)
+	}
+	if _, err := model.ParseCloudPath(inner.got.DstPath); err != nil {
+		t.Fatalf("补全后的 mkdir 路径未通过 CloudPath 校验: %v", err)
+	}
+}
+
 // TestSyncTransferManualTaskUntouched 手工任务（无 SyncRootID）不补前缀。
 func TestSyncTransferManualTaskUntouched(t *testing.T) {
 	inner := &captureSubmitter{}

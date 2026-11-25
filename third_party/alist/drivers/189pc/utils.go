@@ -121,6 +121,16 @@ func (y *Cloud189PC) EncryptParams(params Params, isFamily bool) string {
 func (y *Cloud189PC) request(url, method string, callback base.ReqCallback, params Params, resp interface{}, isFamily ...bool) ([]byte, error) {
 	req := y.getClient().R().SetQueryParams(clientSuffix())
 
+	// [CloudSync 本地补丁，P0 十六轮] 请求级超时：resty 默认不设超时，网络黑洞
+	// （休眠唤醒后的半开连接、NAT 掉表）会让单次请求无限等待——实测出现过
+	// 一次 List elapsed≈25.5 小时，整轮对账被一直挂住。
+	// 本函数只承载 JSON 接口（文件流走 dlink/分片接口），120s 足够；调用方
+	// 在 callback 里 SetContext 的（上传/下载链路，带自己的 ctx）会覆盖此处。
+	const apiTimeout = 120 * time.Second
+	tctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+	defer cancel()
+	req.SetContext(tctx)
+
 	// [CloudSync 本地补丁，P0 八轮] sessionSecret 长度守卫：EncryptParams 内部做
 	// sessionSecret[:16]，扫码 token 的 secret 若短于 16 字节会直接 panic。
 	// 这里前置检查并给出可诊断错误（绝不 panic，绝不静默错key）。

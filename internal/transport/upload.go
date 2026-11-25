@@ -101,22 +101,34 @@ func (e *Engine) runUpload(ctx context.Context, t *model.TransferTask) error {
 	}
 	t.SrcFingerprint = fp // 进程内比对用；跨进程指纹由提交方（API/sync 层）写入
 
-	caps := drv.Capability()
-	plan, err := caps.PlanChunks(size)
-	if err != nil {
-		return err
+	doUpload := func() error {
+		caps := drv.Capability()
+		plan, err := caps.PlanChunks(size)
+		if err != nil {
+			return err
+		}
+		// ---- 路径选择 ----
+		pp, canMultipart := drv.(driver.PutParter)
+		if plan.Mode == model.PlanMultipart && (!caps.SupportsMultipart || !canMultipart) {
+			// 能力声明分片但驱动没实现 PutParter：整文件上传兜底（WebDAV 即此形态）。
+			return e.putWhole(ctx, t, drv, dst, f, size, plan)
+		}
+		if plan.Mode == model.PlanSingleShot {
+			return e.putWhole(ctx, t, drv, dst, f, size, plan)
+		}
+		return e.putMultipart(ctx, t, drv, pp, dst, f, size, plan)
 	}
 
-	// ---- 路径选择 ----
-	pp, canMultipart := drv.(driver.PutParter)
-	if plan.Mode == model.PlanMultipart && (!caps.SupportsMultipart || !canMultipart) {
-		// 能力声明分片但驱动没实现 PutParter：整文件上传兜底（WebDAV 即此形态）。
-		return e.putWhole(ctx, t, drv, dst, f, size, plan)
+	// 父目录确保（P0 十六轮）：云端缺目录是 CLOUD_NOT_FOUND 的最常见来源，
+	// 上传前逐级 Mkdir（幂等）；遇 NOT_FOUND 再兜底一次后重试，避免永久失败。
+	e.ensureCloudParents(ctx, t, dst, drv)
+	err = doUpload()
+	if err != nil && model.CodeOf(err) == model.CodeCloudNotFound {
+		e.opts.Logger.Warn("transport.upload_parent_missing_retry", "task", t.ID, "dst", t.DstPath)
+		e.ensureCloudParents(ctx, t, dst, drv)
+		err = doUpload()
 	}
-	if plan.Mode == model.PlanSingleShot {
-		return e.putWhole(ctx, t, drv, dst, f, size, plan)
-	}
-	return e.putMultipart(ctx, t, drv, pp, dst, f, size, plan)
+	return err
 }
 
 // putWhole 整文件上传（single_shot，或驱动无分片实现时的兜底）。

@@ -64,7 +64,10 @@ func (p *syncTransferSubmitter) Submit(ctx context.Context, t *model.TransferTas
 		}
 		prefix := "/" + driveID + "/" + alias
 		switch t.Kind {
-		case model.TransferUpload:
+		case model.TransferUpload, model.TransferMkdir:
+			// mkdir 与 upload 的落点同为云端虚拟路径（P0 十六轮）：对账传入的是
+			// 账号内相对路径（"Docs/经典阅读"），必须补 /drive/alias 前缀，
+			// 否则 ParseCloudPath 直接报"虚拟路径必须以 / 开头"。
 			t.DstPath = prefix + "/" + strings.TrimPrefix(t.DstPath, "/")
 		case model.TransferDownload:
 			t.SrcPath = prefix + "/" + strings.TrimPrefix(t.SrcPath, "/")

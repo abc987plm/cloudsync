@@ -422,6 +422,8 @@ func (e *Engine) execute(ctx context.Context, t *model.TransferTask) error {
 		return e.runUpload(ctx, t)
 	case model.TransferDownload:
 		return e.runDownload(ctx, t)
+	case model.TransferMkdir:
+		return e.runMkdir(ctx, t)
 	default:
 		return model.E(model.CodeDriverUnsupported,
 			"M1 传输引擎只实现 upload/download，任务类型 %s 暂不支持", t.Kind)

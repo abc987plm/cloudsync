@@ -90,6 +90,33 @@ func newEnv(t *testing.T, opts ...func(*mock.Options)) *testEnv {
 	return &testEnv{e: e, db: db, m: m, dir: t.TempDir(), ctx: ctx}
 }
 
+// newEnvWithDriver 用指定驱动实例装配引擎（mkdir 测试注入包装驱动用）。
+// 驱动必须以 "mock" 驱动 + "acc1" 账号初始化，与 newEnv 的约定一致。
+func newEnvWithDriver(t *testing.T, m *mock.Driver, drv driver.Driver) *testEnv {
+	t.Helper()
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(t.TempDir(), "index.db")})
+	if err != nil {
+		t.Fatalf("打开索引库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.UpsertDrive(ctx, "mock", "Mock 驱动", "1.0.0", mock.DefaultCapability()); err != nil {
+		t.Fatalf("写入驱动镜像失败: %v", err)
+	}
+	if err := db.Accounts().Create(ctx, &model.Account{ID: "acc1", DriveID: "mock", Alias: "acc1"}); err != nil {
+		t.Fatalf("创建账号行失败: %v", err)
+	}
+	e, err := New(Options{Store: db, Drivers: fixedDrivers{d: drv}, Now: time.Now})
+	if err != nil {
+		t.Fatalf("构造引擎失败: %v", err)
+	}
+	t.Cleanup(func() { _ = e.Stop(ctx) })
+	if err := e.Start(ctx); err != nil {
+		t.Fatalf("启动引擎失败: %v", err)
+	}
+	return &testEnv{e: e, db: db, m: m, dir: t.TempDir(), ctx: ctx}
+}
+
 // writeFile 在临时目录写一个指定字节数的随机文件，返回路径与 sha256。
 func (env *testEnv) writeFile(t *testing.T, name string, size int64) (string, string) {
 	t.Helper()

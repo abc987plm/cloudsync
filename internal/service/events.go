@@ -168,6 +168,20 @@ func (s *Service) settleSyncRow(ctx context.Context, taskID string, done bool) {
 	if gerr != nil || row == nil {
 		return
 	}
+	// 建目录任务（P0 十六轮）：目录没有"内容基线"，不走 Stat 取 mtime/hash，
+	// 成功即 synced、失败复位 idle 让下一轮对账重新生成任务。
+	if t.Kind == model.TransferMkdir {
+		st := model.StatePendingUpload
+		code, detail := "", ""
+		if done {
+			st = model.StateSynced
+		} else {
+			code, detail = t.ErrorCode, t.ErrorDetail
+		}
+		_ = s.opt.Store.SyncStates().UpdateState(ctx, rootID, rel,
+			st, model.SubIdle, code, detail, time.Now().UnixMilli())
+		return
+	}
 	if done {
 		if merr := s.markSyncedWithBase(ctx, t, row, rel); merr == nil {
 			return

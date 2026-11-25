@@ -32,6 +32,7 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	stdsync "sync"
@@ -791,10 +792,25 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			} else if existing != nil {
 				mtimeLocal = existing.MtimeLocal // 仅云端：保留旧行的本地 mtime
 			}
+			transfer := model.SubIdle
 			switch {
 			case cm == nil:
 				rep.OnlyLocal++
 				st = model.StateLocalOnly
+				// 本地独有目录 → 建目录任务（P0 十六轮）：双向同步的基础能力，
+				// 此前只计数不产任务，用户建的文件夹永远传不到云端。
+				// 已在队列中的不重复入队（与 taskFor 的判活口径一致）。
+				if root.Direction.AllowsUpload() && !r.dirTaskInFlight(ctx, root, rel, existing) {
+					cloudRel := joinCloudPath(root.CloudRelPath, rel)
+					pendings = append(pendings, pendingTask{
+						task: NewSyncTask(model.TransferMkdir, root, rel, cloudRel, nil,
+							localAbs(root.LocalPath, rel), cloudRel, 0),
+						rel: rel,
+					})
+					st = model.StatePendingUpload
+					transfer = model.SubQueued
+					rep.TasksSubmitted++
+				}
 			case le == nil:
 				rep.OnlyCloud++
 				st = model.StateCloudOnly
@@ -806,9 +822,14 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 				rep.BothSame++
 			}
 			row := buildStateRow(root.ID, rel, true, StateResult{State: st},
-				model.SubIdle, existing, mtimeLocal, now)
-			row.ErrorCode = existingError(existing)
-			row.ErrorDetail = existingDetail(existing)
+				transfer, existing, mtimeLocal, now)
+			if transfer == model.SubQueued {
+				// 刚入队 → 清掉上一轮的错误面（陈旧 CLOUD_NOT_FOUND 会误导 UI）。
+				row.ErrorCode, row.ErrorDetail = "", ""
+			} else {
+				row.ErrorCode = existingError(existing)
+				row.ErrorDetail = existingDetail(existing)
+			}
 			rows = append(rows, *row)
 			if len(rows) >= 500 {
 				return flush()
@@ -834,6 +855,17 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		// 占位引擎启用（T-19）：首同步仅云端文件建占位而非排队整文件下载。
 		in.PlaceholderFirstSync = r.opts.PlaceholderCreator != nil
 		res := Compute(in)
+		// failed(CLOUD_NOT_FOUND) 自愈重排（P0 十六轮）：父目录缺失是可修复的
+		// 环境问题（上传前会逐级 Mkdir 兜底）；PERM_DENIED 等永久错误保持终态。
+		requeued := false
+		if res.State == model.StateFailed && existing != nil &&
+			existing.ErrorCode == string(model.CodeCloudNotFound) &&
+			localExists && cm == nil && root.Direction.AllowsUpload() {
+			res = StateResult{State: model.StatePendingUpload}
+			in.Task = model.SubIdle
+			requeued = true
+		}
+
 		// 永久性失败终态（P0 十四轮）：PERM_DENIED（如天翼版权限制）是云端永久
 		// 拒绝 → 转 failed 终态（UI 显示明确原因），不再留在下载队列反复重试。
 		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
@@ -919,6 +951,11 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			row.ErrorCode = existingError(existing)
 			row.ErrorDetail = existingDetail(existing)
 		}
+		if requeued {
+			// 重排为待上传 → 清掉上一轮的 CLOUD_NOT_FOUND（陈旧错误面会误导 UI，
+			// 也会让"永久失败不重排"的判断在下一轮误命中）。
+			row.ErrorCode, row.ErrorDetail = "", ""
+		}
 		if localExists {
 			// 本地有真实内容 → 缓存态为 cached（删除场景判定依赖此语义：
 			// uncached = 占位（云端文件、内容未落地），cached = 内容在本盘）。
@@ -968,6 +1005,21 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 	// 内置临时项陈旧行清理（P0 十四轮）：历史版本曾把 *.part 等当普通文件写入
 	// sync_state；本轮起不再产生，但旧行需删除，否则 UI 永远残留"待上传"。
 	r.purgeBuiltinRows(ctx, root)
+
+	// 提交顺序（P0 十六轮）：按路径深度升序——父目录（mkdir 任务）先于子项，
+	// 同深度内 mkdir 优先于 upload，避免"父不存在 → CLOUD_NOT_FOUND"。
+	sort.SliceStable(pendings, func(i, j int) bool {
+		di, dj := strings.Count(pendings[i].rel, "/"), strings.Count(pendings[j].rel, "/")
+		if di != dj {
+			return di < dj
+		}
+		mi := pendings[i].task.Kind == model.TransferMkdir
+		mj := pendings[j].task.Kind == model.TransferMkdir
+		if mi != mj {
+			return mi
+		}
+		return pendings[i].rel < pendings[j].rel
+	})
 
 	// 批量落库完成后统一提交任务（Submit 失败只计数，不回滚状态）。
 	for i := range pendings {
@@ -1048,6 +1100,19 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 type pendingTask struct {
 	task *model.TransferTask
 	rel  string
+}
+
+// dirTaskInFlight 判断该目录是否已有在途的建目录任务（避免每轮对账重复入队）。
+//
+// 目录轮不落 activity 语义的任务类型区分：只要行处于活动态且队列里确有该
+// FileKey，就认为在途——与 taskFor 的判活口径完全一致。
+func (r *Reconciler) dirTaskInFlight(ctx context.Context, root *model.SyncRoot, rel string,
+	existing *model.SyncStateRow) bool {
+
+	if existing == nil || !existing.TransferState.IsActivity() {
+		return false
+	}
+	return r.hasActiveTransfer(ctx, root, rel)
 }
 
 // taskFor 按状态生成传输任务（pending_upload / pending_download）。

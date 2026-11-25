@@ -73,6 +73,8 @@ const (
 	TransferPreload TransferKind = "preload"
 	// TransferRelay 跨账号中转。
 	TransferRelay TransferKind = "relay"
+	// TransferMkdir 建云端目录（P0 十六轮：本地独有目录上传的基础能力）。
+	TransferMkdir TransferKind = "mkdir"
 )
 
 // TransferState 是传输任务状态（DDL transfer_tasks.state，openapi TransferTask.state）。
