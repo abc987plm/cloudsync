@@ -432,13 +432,24 @@ func (e *StateEngine) maybeSubmit(ctx context.Context, root *model.SyncRoot, rel
 	}
 
 	var task *model.TransferTask
+	localDir := false
 	switch res.State {
 	case model.StatePendingUpload:
 		if !root.Direction.AllowsUpload() {
 			return nil
 		}
+		src := localAbs(root.LocalPath, relPath)
+		// 目录走建目录任务（P0 十六轮）：USN/复核路径此前把新建目录当文件上传，
+		// 驱动只能回 PARAM_CLOUD_NOT_DIR，行落 failed——用户看到"本地新建文件夹
+		// 同步失败"，实时通道比"不同步"更误导。对账侧走同口径（TransferMkdir）。
+		if isLocalDir(src) {
+			localDir = true
+			task = NewSyncTask(model.TransferMkdir, root, relPath, cloudRel, node,
+				src, cloudRel, 0)
+			break
+		}
 		task = NewSyncTask(model.TransferUpload, root, relPath, cloudRel, node,
-			localAbs(root.LocalPath, relPath), cloudRel, in.SizeLocal)
+			src, cloudRel, in.SizeLocal)
 
 	case model.StatePendingDownload:
 		if !root.Direction.AllowsDownload() {
@@ -457,8 +468,38 @@ func (e *StateEngine) maybeSubmit(ctx context.Context, root *model.SyncRoot, rel
 	e.tasksSubmitted++
 
 	// 任务已入队 → 条目传输子状态推进为 queued（仍走状态面入口）。
-	return e.opts.Store.SyncStates().UpdateState(ctx, root.ID, relPath,
-		res.State, model.SubQueued, "", "", e.opts.Now())
+	if err := e.opts.Store.SyncStates().UpdateState(ctx, root.ID, relPath,
+		res.State, model.SubQueued, "", "", e.opts.Now()); err != nil {
+		return err
+	}
+	if localDir && (existing == nil || !existing.IsDir) {
+		// UpdateState 不写 is_dir 列：目录行需显式补标，否则 UI 把文件夹画成文件
+		//（首建时行由 UpdateState 插入，is_dir 默认 false）。
+		row := model.SyncStateRow{
+			SyncRootID: root.ID, RelPath: relPath, IsDir: true,
+			SyncState: res.State, TransferState: model.SubQueued,
+			MtimeLocal: in.MtimeLocal, CacheState: model.CacheCached,
+			UpdatedAt: e.opts.Now(),
+		}
+		if existing != nil {
+			row = *existing
+			row.IsDir = true
+			row.TransferState = model.SubQueued
+			row.SyncState = res.State
+			row.UpdatedAt = e.opts.Now()
+		}
+		if uerr := e.opts.Store.SyncStates().Upsert(ctx, &row); uerr != nil {
+			e.opts.Logger.Warn("sync.engine.dir_row_upsert_failed",
+				"path", relPath, "err", uerr.Error())
+		}
+	}
+	return nil
+}
+
+// isLocalDir 判断本地路径是否为目录（不存在/读不到 → false，按文件处理）。
+func isLocalDir(abs string) bool {
+	st, err := os.Stat(abs)
+	return err == nil && st.IsDir()
 }
 
 // hasActiveTask 判断该 FileKey 是否有真正活跃（queued/running）的传输任务。

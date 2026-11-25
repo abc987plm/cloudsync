@@ -260,6 +260,49 @@ func TestEngineDeletePropagation(t *testing.T) {
 	}
 }
 
+// TestEngineLocalNewDirSubmitsMkdir 本地新建**目录**的实时事件必须产出
+// mkdir 任务（P0 十六轮）：此前被当文件上传，驱动回 PARAM_CLOUD_NOT_DIR，
+// 行落 failed，用户看到"新建文件夹同步失败"。
+func TestEngineLocalNewDirSubmitsMkdir(t *testing.T) {
+	engine, db, mock, dir, _ := newEngineFixture(t, nil)
+	ctx := context.Background()
+
+	// 真目录（isLocalDir 以 stat 为准）+ 目录级提示事件。
+	if err := os.MkdirAll(filepath.Join(dir, "新文件夹", "子目录"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cs := ChangeSet{SyncRootID: "r1", Changes: []StableChange{
+		{SyncRootID: "r1", Kind: ChangeSubtree, RelPath: "新文件夹"},
+		{SyncRootID: "r1", Kind: ChangeSubtree, RelPath: "新文件夹/子目录"},
+	}}
+	if err := engine.Submit(ctx, cs); err != nil {
+		t.Fatalf("Submit 失败: %v", err)
+	}
+
+	if n := mock.count(model.TransferMkdir); n != 2 {
+		t.Fatalf("应提交 2 个建目录任务，实际 %d（上传 %d）", n, mock.count(model.TransferUpload))
+	}
+	if n := mock.count(model.TransferUpload); n != 0 {
+		t.Fatalf("目录不得走上传任务，实际 %d", n)
+	}
+	for _, task := range mock.tasks {
+		// 对账/引擎产出的是账号内相对路径（提交器负责补 /drive/alias 前缀）。
+		if task.DstPath != "新文件夹" && task.DstPath != "新文件夹/子目录" {
+			t.Fatalf("mkdir 任务的 DstPath 口径错误: %q", task.DstPath)
+		}
+	}
+	row, err := db.SyncStates().Get(ctx, "r1", "新文件夹")
+	if err != nil || row == nil {
+		t.Fatalf("目录状态行缺失: %v", err)
+	}
+	if !row.IsDir {
+		t.Fatal("目录行的 is_dir 必须为 true（否则 UI 画成文件）")
+	}
+	if row.SyncState != model.StatePendingUpload || row.TransferState != model.SubQueued {
+		t.Fatalf("目录行应 pending_upload/queued: %s/%s", row.SyncState, row.TransferState)
+	}
+}
+
 // TestEngineCloudNewTriggersDownload 云端新增（索引有、本地无）→ pending_download + 下载任务。
 func TestEngineCloudNewTriggersDownload(t *testing.T) {
 	engine, db, mock, dir, _ := newEngineFixture(t, nil)
