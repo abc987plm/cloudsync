@@ -805,13 +805,22 @@ func TestSyncRootCreateWatchUsesServiceContext(t *testing.T) {
 	}
 }
 
-// TestReconcileNowReleasesRootLockOnCanceledCtx P1 十七轮关联面：
-// handleReconcileNow 用 r.Context() 跑全树 Walk；客户端中断若让 Walk 挂死，
-// `defer locks.Unlock(id)` 永不执行 → RootLock 永久占用 → 该盘此后每轮
-// periodic_skip_busy（用户表现"云端变化再也不下来"）。
+// TestReconcileNowWithCanceledCtxReturnsPromptly P0 十九轮更名：这条用例**不是**
+// Walk 死锁的锚点，只是"API 层在已取消 ctx 下快速返回且不残留 RootLock"的守卫。
 //
-// 断言：取消的 ctx 下请求必须在有限时间内返回，且锁已释放。
-func TestReconcileNowReleasesRootLockOnCanceledCtx(t *testing.T) {
+// 为什么它不是锚点（原来的名字骗了人）：`cancel()` 在发请求**之前**就调了，
+// 请求进来时 `SyncRoots().Get` 第一步就拿到 context canceled 并直接 500 返回，
+// 根本走不到 `local.Walk`。所以回退 `internal/fs/local/local.go` 的两处修复，
+// 这条用例照样 PASS（变异测试实测）。
+//
+// 真正的锚点是：
+//   - `internal/fs/local/qa_walk_ctx_test.go` 的
+//     TestQAWalkReturnsWhenCtxAlreadyCanceled / TestQAWalkCancelMidWalkReturns
+//     —— 直接对 Walk 的 ctx 取消语义做断言（死锁会挂在那里）。
+//
+// 本用例仍然有价值：它锁住"取消的请求不阻塞、不泄漏单盘锁"，并验证取消之后
+// 该盘还能正常手动对账（锁真的可复用）。
+func TestReconcileNowWithCanceledCtxReturnsPromptly(t *testing.T) {
 	a := newHarness(t, harnessOptions{})
 	ctx := context.Background()
 
@@ -858,6 +867,11 @@ func TestReconcileNowReleasesRootLockOnCanceledCtx(t *testing.T) {
 		t.Fatal("请求结束后 RootLock 未释放（该盘会被 periodic_skip_busy 永久跳过）")
 	}
 	locks.Unlock(rootID)
+
+	// 取消之后该盘仍可正常对账（锁真的可复用，没有僵尸占用）。
+	// 这条是"取消的请求不许污染正常路径"的实义断言。
+	okRec := a.do(http.MethodPost, "/api/v1/sync-roots/"+rootID+"/reconcile", nil)
+	a.mustStatus(okRec, http.StatusOK)
 }
 
 // ---- P0 十七轮：重绑同一云盘路径自动恢复回收站快照 ----
@@ -1080,5 +1094,282 @@ func TestSyncRootGetByID(t *testing.T) {
 	a.mustStatus(a.do(http.MethodDelete, "/api/v1/sync-roots/"+rootID, nil), http.StatusOK)
 	if rec := a.do(http.MethodGet, "/api/v1/sync-roots/"+rootID, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("解绑后详情状态码 = %d，期望 404（body=%s）", rec.Code, rec.Body.String())
+	}
+}
+
+// ---- P0 十九轮：POST /sync-roots/{id}/direction（危险操作确认流）----
+
+// directionChallengeDTO 是 403 响应 data（ConfirmChallenge）的测试侧结构。
+type directionChallengeDTO struct {
+	ConfirmToken string `json:"confirmToken"`
+	ExpiresAt    int64  `json:"expiresAt"`
+	Impact       struct {
+		Files  int64    `json:"files"`
+		Bytes  int64    `json:"bytes"`
+		Sample []string `json:"sample"`
+	} `json:"impact"`
+	ConfirmWord *string `json:"confirmWord"`
+	Reason      string  `json:"reason"`
+}
+
+// challengeOf 解析 403 响应的 data（ConfirmChallenge）。
+func challengeOf(t *testing.T, a *apiHarness, rec *httptest.ResponseRecorder) directionChallengeDTO {
+	t.Helper()
+	_, data := a.env(rec)
+	var ch directionChallengeDTO
+	if err := json.Unmarshal(data, &ch); err != nil {
+		t.Fatalf("挑战对象解析失败: %v（body=%s）", err, rec.Body.String())
+	}
+	return ch
+}
+
+// switchRoot 建一个 bidir 同步盘，等首跑落定后**再造**本地独有文件
+// （首跑之后再写，才不会被那一轮对账提前处理掉，影响面才是确定的 N）。
+func switchRoot(t *testing.T, a *apiHarness, name string, localFiles []string) string {
+	t.Helper()
+	local := filepath.Join(a.dir, name)
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": name, "localPath": local, "direction": "bidir",
+	})
+	data := a.mustStatus(rec, http.StatusCreated)
+	var created struct {
+		Root model.SyncRoot `json:"root"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatalf("创建响应解析失败: %v", err)
+	}
+	waitReport(a, created.Root.ID, 3*time.Second)
+	for _, f := range localFiles {
+		if err := os.WriteFile(filepath.Join(local, f), []byte("local-only"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return created.Root.ID
+}
+
+// TestSetDirectionConfirmFlow 危险操作确认流全链路：
+//
+//	① 切 down_only 缺 localOnlyStrategy → 400 PARAM_INVALID（不签发挑战）
+//	② 不带 token → 403 SYS_CONFIRM_REQUIRED + data=ConfirmChallenge（files/sample/expiresAt）
+//	③ 伪造 token → 409 SYS_CONFIRM_STALE
+//	④ 带正确 token → 200 + direction 落库 + estimatedChanged
+//	⑤ 同一 token 再用一次 → 409（单次有效）
+func TestSetDirectionConfirmFlow(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	rootID := switchRoot(t, a, "dir-switch", []string{"a.txt", "b.txt", "c.txt"})
+	path := "/api/v1/sync-roots/" + rootID + "/direction"
+
+	// ① 切到仅下载：localOnlyStrategy 必填。
+	rec := a.do(http.MethodPost, path, map[string]any{"direction": "down_only"})
+	if code, _ := a.env(rec); rec.Code != http.StatusBadRequest || code != string(model.CodeParamInvalid) {
+		t.Fatalf("缺 localOnlyStrategy 未拦截: %d %v %s", rec.Code, code, rec.Body.String())
+	}
+	// 非法策略值同样 400。
+	rec = a.do(http.MethodPost, path, map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "nuke",
+	})
+	if code, _ := a.env(rec); rec.Code != http.StatusBadRequest || code != string(model.CodeParamInvalid) {
+		t.Fatalf("非法 localOnlyStrategy 未拦截: %d %v", rec.Code, code)
+	}
+
+	// ② 不带 token → 403 + 挑战。
+	rec = a.do(http.MethodPost, path, map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "keep_both",
+	})
+	if code, _ := a.env(rec); rec.Code != http.StatusForbidden || code != string(model.CodeSysConfirmRequired) {
+		t.Fatalf("首次调用应 403 SYS_CONFIRM_REQUIRED: %d %v %s", rec.Code, code, rec.Body.String())
+	}
+	var ch directionChallengeDTO
+	if err := json.Unmarshal(a.mustStatus(rec, http.StatusForbidden), &ch); err != nil {
+		t.Fatalf("挑战对象解析失败: %v", err)
+	}
+	if ch.ConfirmToken == "" {
+		t.Fatal("挑战缺 confirmToken")
+	}
+	if len(ch.ConfirmToken) != 32 {
+		t.Fatalf("token 应为 sha256 前 32 hex，实际 %q", ch.ConfirmToken)
+	}
+	if ch.Impact.Files != 3 {
+		t.Fatalf("impact.files = %d，期望 3（a/b/c.txt 三个本地独有文件）", ch.Impact.Files)
+	}
+	if ch.Impact.Bytes != 0 {
+		t.Fatalf("impact.bytes 应为 0（M3 才做真实字节聚合），实际 %d", ch.Impact.Bytes)
+	}
+	if len(ch.Impact.Sample) == 0 || len(ch.Impact.Sample) > 5 {
+		t.Fatalf("impact.sample 应为 1~5 条，实际 %v", ch.Impact.Sample)
+	}
+	nowMs := time.Now().UnixMilli()
+	if ch.ExpiresAt < nowMs+9*60*1000 || ch.ExpiresAt > nowMs+11*60*1000 {
+		t.Fatalf("expiresAt 应在 10 分钟量级，实际 %d（now=%d）", ch.ExpiresAt, nowMs)
+	}
+	if ch.ConfirmWord != nil {
+		t.Fatalf("方向切换不下发 confirmWord，实际 %q", *ch.ConfirmWord)
+	}
+	if ch.Reason == "" {
+		t.Fatal("挑战缺 reason（前端禁止自造文案）")
+	}
+
+	// ③ 伪造 token → 409 STALE。
+	rec = a.do(http.MethodPost, path, map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "keep_both",
+		"confirmToken": "deadbeefdeadbeefdeadbeefdeadbeef",
+	})
+	if code, _ := a.env(rec); rec.Code != http.StatusConflict || code != string(model.CodeSysConfirmStale) {
+		t.Fatalf("伪造 token 应 409 SYS_CONFIRM_STALE: %d %v", rec.Code, code)
+	}
+
+	// ④ 带正确 token → 200 + 落库。
+	rec = a.do(http.MethodPost, path, map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "keep_both",
+		"confirmToken": ch.ConfirmToken,
+	})
+	data := a.mustStatus(rec, http.StatusOK)
+	var okData struct {
+		EstimatedChanged *int64 `json:"estimatedChanged"`
+	}
+	if err := json.Unmarshal(data, &okData); err != nil || okData.EstimatedChanged == nil {
+		t.Fatalf("200 响应应含 estimatedChanged: %v %s", err, data)
+	}
+	if *okData.EstimatedChanged != 3 {
+		t.Fatalf("estimatedChanged = %d，期望 3", *okData.EstimatedChanged)
+	}
+	// 落库校验：GET 详情 direction 已是 down_only。
+	root, err := a.svc.Store().SyncRoots().Get(context.Background(), rootID)
+	if err != nil {
+		t.Fatalf("读同步盘失败: %v", err)
+	}
+	if root.Direction != model.DirDownOnly {
+		t.Fatalf("direction 未落库: %s", root.Direction)
+	}
+	// keep_both 不删文件、不改行状态。
+	if _, serr := os.Stat(filepath.Join(a.dir, "dir-switch", "a.txt")); serr != nil {
+		t.Fatalf("keep_both 不该动本地文件: %v", serr)
+	}
+
+	// ⑤ 同一 token 重放 → 409（单次有效）。
+	rec = a.do(http.MethodPost, path, map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "keep_both",
+		"confirmToken": ch.ConfirmToken,
+	})
+	if code, _ := a.env(rec); rec.Code != http.StatusConflict || code != string(model.CodeSysConfirmStale) {
+		t.Fatalf("token 应单次有效（重放 409）: %d %v", rec.Code, code)
+	}
+}
+
+// TestSetDirectionDiscardIgnoresLocalOnly discard 策略把 local_only 行置 ignored，
+// 且**绝不删本地文件**。
+func TestSetDirectionDiscardIgnoresLocalOnly(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+	rootID := switchRoot(t, a, "dir-discard", []string{"keep1.txt", "keep2.txt"})
+	path := "/api/v1/sync-roots/" + rootID + "/direction"
+
+	rec := a.do(http.MethodPost, path, map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "discard",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("首次调用应 403: %d %s", rec.Code, rec.Body.String())
+	}
+	var ch directionChallengeDTO
+	if err := json.Unmarshal(a.mustStatus(rec, http.StatusForbidden), &ch); err != nil {
+		t.Fatalf("挑战解析失败: %v", err)
+	}
+	rec = a.do(http.MethodPost, path, map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "discard", "confirmToken": ch.ConfirmToken,
+	})
+	a.mustStatus(rec, http.StatusOK)
+
+	// 本地文件必须还在（discard 只改状态，语义是"不再参与同步"）。
+	for _, f := range []string{"keep1.txt", "keep2.txt"} {
+		if _, serr := os.Stat(filepath.Join(a.dir, "dir-discard", f)); serr != nil {
+			t.Fatalf("discard 绝不允许删本地文件: %s %v", f, serr)
+		}
+	}
+	// 状态行：若存在则必须是 ignored（新写入的文件可能还没落行，故用"存在即 ignored"断言）。
+	rows, err := a.svc.Store().SyncStates().ListByState(ctx, rootID, model.StateIgnored, 500)
+	if err != nil {
+		t.Fatalf("读状态行失败: %v", err)
+	}
+	for _, row := range rows {
+		if row.SyncState != model.StateIgnored {
+			t.Fatalf("discard 后状态应为 ignored: %+v", row)
+		}
+	}
+}
+
+// TestSetDirectionFamilyRODenied 家庭云只读盘切 bidir → 400 PARAM_FAMILY_RO，
+// 且**不签发挑战**（data 里没有 confirmToken）——契约要求只读空间不进确认流。
+func TestSetDirectionFamilyRODenied(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+	now := time.Now().UnixMilli()
+	for _, sp := range []model.AccountSpace{
+		{AccountID: a.accID, SpaceID: "personal", Kind: model.SpacePersonal,
+			DisplayName: "个人云", PathSegment: "personal", State: model.SpaceStateOK,
+			CreatedAt: now, UpdatedAt: now},
+		{AccountID: a.accID, SpaceID: "family", Kind: model.SpaceFamily,
+			DisplayName: "家庭云", PathSegment: "family", Readonly: true,
+			State: model.SpaceStateReadonly, CreatedAt: now, UpdatedAt: now},
+	} {
+		if err := a.svc.Store().Spaces().Upsert(ctx, &sp); err != nil {
+			t.Fatalf("预置空间行失败: %v", err)
+		}
+	}
+	// 直写一行只读空间的同步盘（down_only 是只读空间的合法方向）。
+	local := filepath.Join(a.dir, "family-ro")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootID := "family-root"
+	if err := a.svc.Store().SyncRoots().Create(ctx, &model.SyncRoot{
+		ID: rootID, AccountID: a.accID, CloudRelPath: "family/docs", LocalPath: local,
+		Direction: model.DirDownOnly, State: model.SyncRootActive,
+	}); err != nil {
+		t.Fatalf("建盘失败: %v", err)
+	}
+
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots/"+rootID+"/direction",
+		map[string]any{"direction": "bidir"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("家庭云切 bidir 状态码 = %d：%s", rec.Code, rec.Body.String())
+	}
+	code, data := a.env(rec)
+	if code != string(model.CodeParamFamilyRO) {
+		t.Fatalf("code = %v，期望 %s", code, model.CodeParamFamilyRO)
+	}
+	if len(data) != 0 && strings.Contains(string(data), "confirmToken") {
+		t.Fatalf("只读空间不得签发挑战: %s", data)
+	}
+}
+
+// TestSetDirectionBusyWhenRootLocked RootLock 被占（对账中）→ 409 SYS_BUSY，
+// 且不落库、不签发挑战。
+func TestSetDirectionBusyWhenRootLocked(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	rootID := switchRoot(t, a, "dir-busy", []string{"x.txt"})
+	locks := sync.NewRootLocks()
+	a.s.mu.Lock()
+	a.s.syncLocks = locks
+	a.s.mu.Unlock()
+	if !locks.TryLock(rootID) {
+		t.Fatal("测试准备失败：无法占住 RootLock")
+	}
+	defer locks.Unlock(rootID)
+
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots/"+rootID+"/direction", map[string]any{
+		"direction": "down_only", "localOnlyStrategy": "keep_both",
+	})
+	if code, _ := a.env(rec); rec.Code != http.StatusConflict || code != string(model.CodeSysBusy) {
+		t.Fatalf("锁被占应 409 SYS_BUSY: %d %v %s", rec.Code, code, rec.Body.String())
+	}
+	root, err := a.svc.Store().SyncRoots().Get(context.Background(), rootID)
+	if err != nil {
+		t.Fatalf("读同步盘失败: %v", err)
+	}
+	if root.Direction != model.DirBidir {
+		t.Fatalf("BUSY 时不得改方向，实际 %s", root.Direction)
 	}
 }

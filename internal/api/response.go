@@ -48,6 +48,17 @@ func writeJSONStatus(w http.ResponseWriter, r *http.Request, status int, data an
 
 // WriteError 把任意错误归一为 Envelope 并写出（错误不许裸抛到 API 层）。
 func WriteError(w http.ResponseWriter, r *http.Request, err error) {
+	WriteErrorWithData(w, r, err, nil)
+}
+
+// WriteErrorWithData 是 WriteError 的带 data 版本（危险操作确认流专用）。
+//
+// 契约（openapi `ConfirmChallenge`）：403 `SYS_CONFIRM_REQUIRED` / 409
+// `SYS_CONFIRM_STALE` 的 `data` 必须内嵌挑战对象或影响面摘要，前端才能渲染
+// 二次确认框并带回 `confirmToken`。WriteError 不写 data，故单开一个入口；
+// 两个函数共用同一套错误归一与 Envelope 形态（data 为 nil 时被 omitempty 略去，
+// 所以 WriteError 的线上行为零变化）。
+func WriteErrorWithData(w http.ResponseWriter, r *http.Request, err error, data any) {
 	appErr, _ := model.AsAppError(err)
 	status := appErr.HTTPStatus
 	if status == 0 {
@@ -57,6 +68,7 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		Code:    string(appErr.Code),
 		Message: appErr.Msg,
 		TraceID: traceIDOf(r),
+		Data:    data,
 	})
 }
 

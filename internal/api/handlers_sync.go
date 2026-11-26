@@ -23,6 +23,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -63,6 +64,10 @@ func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
 	mux.HandleFunc("POST "+prefix+base+"/{id}/conflicts/resolve", s.handleResolveConflict)
 	// 手动对账（P0 十二轮）：立即全树对账并返回影响面（排查/验证反向同步）。
 	mux.HandleFunc("POST "+prefix+base+"/{id}/reconcile", s.handleReconcileNow)
+	// 方向切换（P0 十九轮）：危险操作确认流（403 SYS_CONFIRM_REQUIRED 下发
+	// ConfirmChallenge → 带 confirmToken 重放）。家庭云只读盘在确认流**之前**
+	// 就 400 PARAM_FAMILY_RO，不签发挑战（契约明确只读空间不进确认流）。
+	mux.HandleFunc("POST "+prefix+base+"/{id}/direction", s.handleSetDirection)
 }
 
 // ---- 驱动适配层：sync 包窄接口 ← service 层 ----
@@ -712,6 +717,302 @@ func (s *Server) handleDirectionPreview(w http.ResponseWriter, r *http.Request, 
 	WriteOK(w, r, map[string]any{"dryRun": true, "impact": toPreview(rep)})
 }
 
+// ---- 方向切换：危险操作确认流（P0 十九轮）----
+
+// localOnlyStrategy 是"切到仅下载后，本地独有文件怎么处理"的策略
+// （openapi POST /sync-roots/{id}/direction 的内联枚举）。
+type localOnlyStrategy string
+
+// 三个策略取值（与 openapi 枚举逐字一致，新增值必须同步契约）。
+const (
+	// strategyUpload：先在**旧方向**下跑一次全量对账，把本地独有文件传上去
+	// （用户意图：这些文件我要留在云端）。
+	strategyUpload localOnlyStrategy = "upload"
+	// strategyDiscard：把本地独有条目置 ignored（**绝不删本地文件**）。
+	strategyDiscard localOnlyStrategy = "discard"
+	// strategyKeepBoth：什么都不做，状态行原样保留（切回 bidir 可续传）。
+	strategyKeepBoth localOnlyStrategy = "keep_both"
+)
+
+// directionDiscardBatch 是 discard 策略单次扫描的行数上限。
+//
+// SDD 长事务禁令：逐行 UpdateState、每类状态一次 ≤500 行的批，绝不
+// "一个事务全表 UPDATE"（大同步盘会锁库数秒，UI 与对账全卡住）。
+const directionDiscardBatch = 500
+
+// discardMaxPages 是 discard 分页扫描的页数上限（500 × 200 = 10 万行）。
+//
+// 不是业务上限，而是**防呆阀**：每轮都会把命中行改成 ignored，因此下一轮
+// 必不返回同一批（有进展）；设上限只为在 store 出现异常时不死循环——
+// 触顶时说明远超任何合理同步盘规模，只 WARN 不静默。
+const discardMaxPages = 200
+
+// setDirectionBody 是 POST /sync-roots/{id}/direction 的请求体。
+type setDirectionBody struct {
+	// Direction 是目标方向（bidir/up_only/down_only，必填）。
+	Direction model.Direction `json:"direction"`
+	// LocalOnlyStrategy 是本地独有文件处理策略；切到 down_only 时必填。
+	LocalOnlyStrategy localOnlyStrategy `json:"localOnlyStrategy"`
+	// ConfirmToken 取自 403 响应里的 ConfirmChallenge.confirmToken；
+	// 首次调用不带（服务端签发挑战）。
+	ConfirmToken string `json:"confirmToken"`
+}
+
+// handleSetDirection 实现 POST /sync-roots/{id}/direction（P0 十九轮）。
+//
+// 两段式（openapi `ConfirmChallenge`）：
+//  1. 不带 confirmToken → 算影响面 + 签发挑战，返回 **403 SYS_CONFIRM_REQUIRED**
+//     且 data = ConfirmChallenge；
+//  2. 带 confirmToken → 校验（未知/过期/影响面变化一律 **409 SYS_CONFIRM_STALE**）
+//     → 执行本地独有文件策略 → 落库 → 200 `{estimatedChanged}`。
+//
+// 只读空间（家庭云）在 ①之前就 400 PARAM_FAMILY_RO：其可用方向只有 down_only，
+// 切成别的方向语义不成立，"确认"也就无从谈起（契约明确不进确认流）。
+//
+// 并发：RootLock 包住 Estimate 与落库（与手动对账/周期对账同一把锁）。否则两次
+// Estimate 之间方向被周期对账改掉，签发的 token 就失去"绑定影响面"的意义。
+func (s *Server) handleSetDirection(w http.ResponseWriter, r *http.Request) {
+	var body setDirectionBody
+	if err := decodeJSON(w, r, &body); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	ctx := r.Context()
+	id := pathParam(r, "id")
+	root, err := s.svc.Store().SyncRoots().Get(ctx, id)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if !body.Direction.IsValid() {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "非法同步方向: %s", body.Direction))
+		return
+	}
+	// 强制点④：只读空间直接 400，且**不签发挑战**。
+	// 空间面未知（CLOUD_NOT_FOUND）时放行——与 handleDirectionPreview 同款，
+	// 避免探测失败误伤可用驱动（真写入会由驱动层 GuardWrite 兜底）。
+	if derr := s.svc.ValidateDirectionForCloudPath(ctx, root.AccountID,
+		root.CloudRelPath, body.Direction); derr != nil {
+		if model.CodeOf(derr) != model.CodeCloudNotFound {
+			WriteError(w, r, derr)
+			return
+		}
+	}
+	strategy, serr := resolveLocalOnlyStrategy(root.Direction, body.Direction, body.LocalOnlyStrategy)
+	if serr != nil {
+		WriteError(w, r, serr)
+		return
+	}
+	// 单盘互斥（同 handleReconcileNow）。
+	s.mu.Lock()
+	locks := s.syncLocks
+	s.mu.Unlock()
+	if locks != nil {
+		if !locks.TryLock(id) {
+			WriteError(w, r, model.E(model.CodeSysBusy, "该同步盘正在对账，请稍后重试"))
+			return
+		}
+		defer locks.Unlock(id)
+	}
+	// 对账挂服务级 ctx：请求断开只影响响应，不该半途放弃已开始的估算/上传
+	//（P0 十六轮同源根因：把长任务绑在请求 ctx 上会被"响应写完"杀死）。
+	sctx := s.serviceContext()
+	rc, rerr := s.syncReconciler(sctx)
+	if rerr != nil {
+		WriteError(w, r, rerr)
+		return
+	}
+	newRoot := *root
+	newRoot.Direction = body.Direction
+	rep, eerr := rc.Estimate(sctx, &newRoot)
+	if eerr != nil {
+		WriteError(w, r, eerr)
+		return
+	}
+	impact := s.directionImpact(sctx, id, rep)
+	token := directionTokenOf(id, body.Direction, strategy, rep)
+
+	if strings.TrimSpace(body.ConfirmToken) == "" {
+		ch := s.issueChallenge(id, token, impact,
+			directionConfirmReason(body.Direction, strategy, impact.Files))
+		WriteErrorWithData(w, r, model.E(model.CodeSysConfirmRequired,
+			"切换同步方向会改变 %d 个本地独有文件的处理方式，请确认后重放", impact.Files), ch)
+		return
+	}
+	if cerr := s.consumeChallenge(id, strings.TrimSpace(body.ConfirmToken), token); cerr != nil {
+		WriteError(w, r, cerr)
+		return
+	}
+	ignored := s.applyLocalOnlyStrategy(sctx, root, strategy, rc)
+	if uerr := s.svc.Store().SyncRoots().UpdateDirection(sctx, id, body.Direction); uerr != nil {
+		WriteError(w, r, uerr)
+		return
+	}
+	s.opt.Logger.Info("sync.direction.changed",
+		"root", id, "from", string(root.Direction), "to", string(body.Direction),
+		"strategy", string(strategy), "files", rep.OnlyLocal, "ignored", ignored)
+	WriteOK(w, r, map[string]any{"estimatedChanged": rep.OnlyLocal})
+}
+
+// resolveLocalOnlyStrategy 决定本地独有文件的处理策略。
+//
+// 只有"能上传 → 不能上传"（切到 down_only）这一个迁移需要用户明示：其它迁移
+// 不会让本地独有文件失去上传机会，缺失时默认 keep_both（零副作用、可续传），
+// 这样老客户端只传 direction 也仍然可用。
+func resolveLocalOnlyStrategy(from, to model.Direction, raw localOnlyStrategy) (localOnlyStrategy, error) {
+	needChoice := from.AllowsUpload() && !to.AllowsUpload()
+	switch raw {
+	case "":
+		if needChoice {
+			return "", model.E(model.CodeParamInvalid,
+				"切换到仅下载（down_only）时 localOnlyStrategy 必填：upload/discard/keep_both")
+		}
+		return strategyKeepBoth, nil
+	case strategyUpload, strategyDiscard, strategyKeepBoth:
+		return raw, nil
+	default:
+		return "", model.E(model.CodeParamInvalid,
+			"非法 localOnlyStrategy: %s（仅支持 upload/discard/keep_both）", string(raw))
+	}
+}
+
+// directionImpact 组装影响面（`ConfirmImpact`）。
+//
+// 文件数与样本都取自**同一轮预估**（`rep.OnlyLocal` / `rep.OnlyLocalSample`）：
+// 预估值与实际执行 discard 的范围同口径，且不受状态表是否已有行影响。
+//
+// 为什么不直接查 sync_state：本地独有条目在表里可能是 `local_only`、
+// `pending_upload`，甚至**还没有行**（文件刚落地、本轮对账未跑）。早期实现
+// 只查 `local_only`，实测"影响面 3 个文件、样本 0 条"——用户被迫盲签，
+// 而这恰恰是确认流存在的意义。DB 查询保留为兜底（旧调用方只给 rep 的计数时）。
+//
+// bytes 恒 0 见 confirm.go 的说明（M3 补真实聚合）。
+func (s *Server) directionImpact(ctx context.Context, rootID string, rep *sync.Report) confirmImpact {
+	imp := confirmImpact{Files: rep.OnlyLocal, Bytes: 0, Sample: []string{}}
+	if n := len(rep.OnlyLocalSample); n > 0 {
+		limit := n
+		if limit > challengeSampleLimit {
+			limit = challengeSampleLimit
+		}
+		imp.Sample = append(imp.Sample, rep.OnlyLocalSample[:limit]...)
+		return imp
+	}
+	// 兜底：预估未给样本时按状态表抽样。`local_only` 与 `pending_upload` 都属
+	// "仅本地"口径（与 sync 包 classify 的 OnlyLocal 定义一致），单查前者会漏。
+	for _, st := range []model.SyncState{model.StateLocalOnly, model.StatePendingUpload} {
+		if len(imp.Sample) >= challengeSampleLimit {
+			break
+		}
+		rows, err := s.svc.Store().SyncStates().ListByState(ctx, rootID, st,
+			challengeSampleLimit-len(imp.Sample))
+		if err != nil {
+			// 抽样只是 UI 展示用，失败不影响签发挑战（数还是准的）。
+			s.opt.Logger.Warn("sync.direction.sample_failed", "root", rootID,
+				"state", string(st), "err", err.Error())
+			continue
+		}
+		for _, row := range rows {
+			if len(imp.Sample) >= challengeSampleLimit {
+				break
+			}
+			imp.Sample = append(imp.Sample, row.RelPath)
+		}
+	}
+	return imp
+}
+
+// applyLocalOnlyStrategy 执行"切到仅下载前"的本地独有文件处置，返回置 ignored 的行数。
+//
+//   - upload：**在旧方向下**（库里 direction 尚未改）跑一次全量对账，把本地独有
+//     文件传上去；失败只 WARN——方向切换本身不该被上传失败阻塞（用户仍可切，
+//     失败的文件下一轮对账重试/或按失败原因排查）。
+//   - discard：local_only + pending_upload 行置 ignored。**绝不删本地文件**，
+//     每类状态一次 ≤500 行、逐行 UpdateState。
+//   - keep_both：什么都不做。
+func (s *Server) applyLocalOnlyStrategy(ctx context.Context, root *model.SyncRoot,
+	strategy localOnlyStrategy, rc *sync.Reconciler) int64 {
+
+	switch strategy {
+	case strategyUpload:
+		if rc == nil {
+			return 0
+		}
+		if _, err := rc.Run(ctx, root.ID, sync.ModeFull); err != nil {
+			s.opt.Logger.Warn("sync.direction.preupload_failed",
+				"root", root.ID, "err", err.Error())
+		}
+		return 0
+	case strategyDiscard:
+		var ignored int64
+		for _, from := range []model.SyncState{model.StateLocalOnly, model.StatePendingUpload} {
+			// 分页直到取尽：单批 ≤500 行是**每批**的上限（SDD 长事务禁令），
+			// 不是总量上限。只跑一批会让 >500 条的盘静默漏改——那些行留在
+			// pending_upload 里，而新方向已不允许上传，UI 会永远显示"待上传"。
+			capped := true
+			for page := 0; page < discardMaxPages; page++ {
+				rows, err := s.svc.Store().SyncStates().ListByState(ctx, root.ID, from, directionDiscardBatch)
+				if err != nil {
+					s.opt.Logger.Warn("sync.direction.discard_list_failed",
+						"root", root.ID, "state", string(from), "err", err.Error())
+					capped = false
+					break
+				}
+				if len(rows) == 0 {
+					capped = false
+					break
+				}
+				now := time.Now().UnixMilli()
+				for i := range rows {
+					if uerr := s.svc.Store().SyncStates().UpdateState(ctx, root.ID, rows[i].RelPath,
+						model.StateIgnored, model.SubIdle, "", "", now); uerr != nil {
+						s.opt.Logger.Warn("sync.direction.discard_row_failed",
+							"root", root.ID, "path", rows[i].RelPath, "err", uerr.Error())
+						continue
+					}
+					ignored++
+				}
+				// 状态已改成 ignored 的行不会再被 ListByState(from) 返回，
+				// 因此本轮必有进展；不足一批即说明取尽。
+				if len(rows) < directionDiscardBatch {
+					capped = false
+					break
+				}
+			}
+			if capped {
+				// 触顶不是正常态：要么同步盘规模远超预期，要么 store 的
+				// ListByState 没把已改行排除（那是 bug，不能被静默掩盖）。
+				s.opt.Logger.Warn("sync.direction.discard_capped",
+					"root", root.ID, "state", string(from),
+					"pages", discardMaxPages, "batch", directionDiscardBatch, "ignored", ignored)
+			}
+		}
+		return ignored
+	default: // strategyKeepBoth
+		return 0
+	}
+}
+
+// directionConfirmReason 生成确认框副标题（前端原样展示，禁止自造文案）。
+func directionConfirmReason(d model.Direction, strategy localOnlyStrategy, files int64) string {
+	dirLabel := "双向同步"
+	switch d {
+	case model.DirUpOnly:
+		dirLabel = "仅上传"
+	case model.DirDownOnly:
+		dirLabel = "仅下载"
+	}
+	var tail string
+	switch strategy {
+	case strategyUpload:
+		tail = "本地独有文件会先上传到云端再切换"
+	case strategyDiscard:
+		tail = "本地独有文件将不再参与同步（仅改状态为 ignored，不删除本地文件）"
+	default:
+		tail = "本地独有文件保持原状，切回双向同步后可继续上传"
+	}
+	return fmt.Sprintf("切换到「%s」后，%d 个本地独有文件：%s", dirLabel, files, tail)
+}
+
 // validateBinding 组装生产探测点并调用 ValidateSyncRootBinding。
 func (s *Server) validateBinding(ctx context.Context, accountID, cloudRel, localPath string,
 	existing []model.SyncRoot) error {
@@ -1008,10 +1309,14 @@ func (s *Server) healDanglingConflict(ctx context.Context, root *model.SyncRoot,
 // handleReconcileNow 实现 POST /sync-roots/{id}/reconcile（P0 十二轮）：
 // 立即触发一次该盘全树对账并返回影响面（排查/验证反向同步用）。
 // 单盘互斥：与周期对账、USN 溢出自愈共锁；被占用返回 409 BUSY。
+//
+// 对账本身挂在**服务级 ctx**（s.serviceContext）上：请求取消只该影响这次响应，
+// 不该把已经开始的整树对账半途掐死（P0 十九轮修正，同 P0 十六轮同源根因）。
+// 之前用 r.Context() 的后果是"客户端一断开就停"，配合 `defer locks.Unlock`
+// 还要靠对账及时返回才放锁，语义上很难自洽。
 func (s *Server) handleReconcileNow(w http.ResponseWriter, r *http.Request) {
 	id := pathParam(r, "id")
-	ctx := r.Context()
-	if _, err := s.svc.Store().SyncRoots().Get(ctx, id); err != nil {
+	if _, err := s.svc.Store().SyncRoots().Get(r.Context(), id); err != nil {
 		WriteError(w, r, err)
 		return
 	}
@@ -1025,12 +1330,13 @@ func (s *Server) handleReconcileNow(w http.ResponseWriter, r *http.Request) {
 		}
 		defer locks.Unlock(id)
 	}
-	rc, err := s.syncReconciler(r.Context())
+	sctx := s.serviceContext()
+	rc, err := s.syncReconciler(sctx)
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
-	rep, rerr := rc.Run(ctx, id, sync.ModeFull)
+	rep, rerr := rc.Run(sctx, id, sync.ModeFull)
 	if rerr != nil {
 		WriteError(w, r, rerr)
 		return

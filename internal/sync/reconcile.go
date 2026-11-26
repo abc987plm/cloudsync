@@ -93,6 +93,28 @@ type Report struct {
 	PlaceholdersCreated int64
 	// PlaceholderFailed 占位创建失败数（单条失败不中断对账）。
 	PlaceholderFailed int64
+	// OnlyLocalSample 是至多 onlyLocalSampleSize 条"仅本地"条目的相对路径。
+	//
+	// 用途：方向切换确认流的 `ConfirmChallenge.impact.sample`（用户要看到
+	// "哪些文件将不再同步"，空样本等于让用户在盲签）。与 OnlyLocal **同源同轮**
+	// 采集，因此样本非空时其条数必然 ≤ OnlyLocal；为空表示本轮没有本地独有条目。
+	//
+	// 为什么不查 sync_state：本地独有条目在状态表里可能是 `local_only`、
+	// `pending_upload`，甚至**尚无行**（文件刚落地、本轮对账还没跑过）——
+	// 按 state 查会稳定漏样，实测"影响面 3 个文件、样本 0 条"。见 P0 十九轮。
+	OnlyLocalSample []string
+}
+
+// onlyLocalSampleSize 是 OnlyLocalSample 的条数上限（与 openapi
+// ConfirmChallenge.impact.sample 的呈现上限一致，不宜随对账规模增长）。
+const onlyLocalSampleSize = 5
+
+// noteOnlyLocal 采样一条"仅本地"条目（超限即丢弃，不报错、不计数）。
+func (rep *Report) noteOnlyLocal(rel string) {
+	if len(rep.OnlyLocalSample) >= onlyLocalSampleSize {
+		return
+	}
+	rep.OnlyLocalSample = append(rep.OnlyLocalSample, rel)
 }
 
 // cloudMeta 是云端条目的比对元数据（紧凑布局：9.4 万条 ≈ 8MB）。
@@ -796,6 +818,7 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			switch {
 			case cm == nil:
 				rep.OnlyLocal++
+				rep.noteOnlyLocal(rel)
 				st = model.StateLocalOnly
 				// 本地独有目录 → 建目录任务（P0 十六轮）：双向同步的基础能力，
 				// 此前只计数不产任务，用户建的文件夹永远传不到云端。
@@ -896,6 +919,11 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			rep.InlineDownloads++
 		}
 		r.classify(rep, res.State)
+		// 采样与计数同点同值（classify 的 OnlyLocal 口径 = local_only + pending_upload），
+		// 保证"样本条数 ≤ OnlyLocal"这条不变量在文件分支也成立。
+		if res.State == model.StateLocalOnly || res.State == model.StatePendingUpload {
+			rep.noteOnlyLocal(rel)
+		}
 
 		// 悬空冲突自愈（P0 十二轮）：**既有状态行已是 conflict** 但 conflicts 表
 		// 无 open 行（历史遗留：对账当时未接冲突服务）→ 用户无法裁决、状态永卡。

@@ -114,6 +114,10 @@ type Server struct {
 	// 实时同步装配（P0 十一轮）：单盘互斥 + USN 监听管理器。
 	syncLocks *cloudsync.RootLocks
 	watchMgr  watchManager
+	// 危险操作确认流（P0 十九轮）：方向切换的挑战表。内存态、**单次有效**、
+	// TTL 10 分钟（见 confirm.go）；map 由 issueDirectionChallenge 惰性初始化。
+	chMu       sync.Mutex
+	challenges map[string]challengeEntry
 }
 
 // New 构造服务（不启动监听）。
