@@ -31,6 +31,25 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 // pathParam 取 URL 路径参数（Go 1.22 风格 {id}）。
 func pathParam(r *http.Request, name string) string { return r.PathValue(name) }
 
+// pathInt64 取 int64 型路径参数（如 /sync-entries/{nodeId}/retry 的 nodeId）。
+//
+// 非法/越界一律 PARAM_INVALID（400），不静默当 0：nodeId=0 在库里表示
+// "对账尚未建立关联"，静默降级会让"参数打错"看起来像"这条记录没关联"。
+func pathInt64(r *http.Request, name string) (int64, error) {
+	raw := strings.TrimSpace(pathParam(r, name))
+	if raw == "" {
+		return 0, model.E(model.CodeParamInvalid, "缺少路径参数 %s", name)
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, model.Wrap(model.CodeParamInvalid, err, "路径参数 %s 不是整数: %s", name, raw)
+	}
+	if n <= 0 {
+		return 0, model.E(model.CodeParamInvalid, "路径参数 %s 必须为正整数: %s", name, raw)
+	}
+	return n, nil
+}
+
 // queryParam 取查询参数（去空白）。
 func queryParam(r *http.Request, name string) string {
 	return strings.TrimSpace(r.URL.Query().Get(name))

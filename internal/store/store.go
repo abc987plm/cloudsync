@@ -226,6 +226,17 @@ type SyncStateStore interface {
 	Upsert(ctx context.Context, row *model.SyncStateRow) error
 	// Get 按 (sync_root_id, rel_path) 读取；不存在返回 ErrNodeNotFound。
 	Get(ctx context.Context, syncRootID, relPath string) (*model.SyncStateRow, error)
+	// GetByNodeID 按 nodes.id 读取（`POST /sync-entries/{nodeId}/retry|ignore|unignore`
+	// 的唯一入口：契约路径参数是 node_id，而本表主键是 (sync_root_id, rel_path)）。
+	//
+	// 返回约定：不存在（或 nodeID <= 0，即对账尚未建立关联的行）→ ErrNodeNotFound。
+	// node_id 在库内不唯一（历史上允许 0），实现取最小 id 的那一行以保证确定性。
+	GetByNodeID(ctx context.Context, nodeID int64) (*model.SyncStateRow, error)
+	// CountByState 按 sync_state 分组计数（条目列表的状态徽标 `data.counts`）。
+	//
+	// syncRootID 为空串表示全库（跨盘累加由调用方决定；这里全库一次查完）。
+	// 返回的 map 只包含**出现过**的状态；调用方负责剔除 StateUnset（"")。
+	CountByState(ctx context.Context, syncRootID string) (map[model.SyncState]int64, error)
 	// UpdateState 只更新状态面：sync_state + transfer_state + error 面 + updated_at。
 	//
 	// 这是状态机的唯一落库入口（engine 调用）；行为字段（base_*/cache_*）
@@ -266,6 +277,22 @@ type ConflictStore interface {
 	// ListOpen 列举某同步盘的 open 态冲突（冲突列表 API 的数据源），
 	// 按 created_at ASC（先进先出）。
 	ListOpen(ctx context.Context, syncRootID string) ([]model.ConflictRecord, error)
+	// ListPage 游标分页 + 状态筛选（`GET /conflicts`，T-41 补齐）。
+	//
+	// 与 ListOpen 的分工：ListOpen 是 Reconciler 的"该盘还有哪些待裁决"内部
+	// 查询（硬编码 open + LIMIT 1000），ListPage 是对外的分页面（任意状态、
+	// 可跨盘）。两者互不替代，ListOpen 保留不动。
+	//
+	// 参数：
+	//   - syncRootID 空串 = 全部盘（此时 idx_conflicts_open 的前缀失效、
+	//     退化为全表扫描；冲突总量是个位数~百量级，可接受）；
+	//   - st 空串 = 不过滤状态（调用方通常传 open）；
+	//   - cursor 是上一页最后一个元素的 `createdAt|id`（见 NextConflictCursor）；
+	//   - limit <= 0 用 100，上限 1000。
+	//
+	// 排序固定 (created_at ASC, id ASC)，游标即基于这两个键，保证翻页不重不漏。
+	ListPage(ctx context.Context, syncRootID string, st model.ConflictState,
+		cursor string, limit int) ([]model.ConflictRecord, string, error)
 	// CountRecent 统计某条目在 [since, now] 窗口内产生的冲突记录数
 	//（24h 冲突降级的计数口径，SRS §7.1 补充规则）。
 	CountRecent(ctx context.Context, syncRootID, relPath string, sinceMs, nowMs int64) (int64, error)

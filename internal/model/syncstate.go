@@ -96,6 +96,16 @@ type SyncStateRow struct {
 	ErrorDetail string `json:"errorDetail,omitempty"`
 
 	// RetryCount 是当前重试计数。
-	RetryCount int   `json:"retryCount,omitempty"`
-	UpdatedAt  int64 `json:"-"`
+	RetryCount int `json:"retryCount,omitempty"`
+	// NextRetryAt 是下一次可重试时刻（Unix ms；0 = 无排期）。
+	//
+	// 只读字段：本行结构承载它供 `GET /sync-entries` 回显，写入由状态机
+	// （next_retry_at 列）负责，Upsert/UpdateState 不覆盖它。
+	NextRetryAt int64 `json:"nextRetryAt,omitempty"`
+	// PinExpireAt 是缓存钉住到期时刻（0 = 未钉住，-1 = 永久钉住）。
+	// 只读，来源是 `cache_entries.pin_expire_at` 的同名列（本表冗余列）。
+	PinExpireAt int64 `json:"pinExpireAt,omitempty"`
+	// ExcludedBy 是排除原因（被 exclude 规则/用户忽略命中时的标签）。
+	ExcludedBy string `json:"-"`
+	UpdatedAt  int64  `json:"-"`
 }

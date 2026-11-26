@@ -16,11 +16,15 @@ import (
 )
 
 // syncStateColumns 是 sync_state 的列顺序（scanSyncState 与 Upsert 共用）。
+//
+// 末尾四列（next_retry_at / excluded_by / pin_expire_at）是**只读投影**：
+// 由状态机与缓存子系统写入，Upsert/UpdateState 刻意不覆盖它们
+// （否则一次状态刷新就会把重试排期和钉住信息抹掉）。
 const syncStateColumns = `id, sync_root_id, node_id, rel_path, is_dir, sync_state,
 	transfer_state, progress, cache_state, cached_bytes, mtime_local, hash_local,
 	base_mtime_local, base_mtime_cloud, base_hash, base_cloud_version,
 	version_seq, conflict_group, conflict_count_24h, error_code, error_detail,
-	retry_count, updated_at`
+	retry_count, updated_at, next_retry_at, excluded_by, pin_expire_at`
 
 // syncStateStore 实现 store.SyncStateStore。
 type syncStateStore struct{ db *DB }
@@ -245,6 +249,66 @@ func (s *syncStateStore) Get(ctx context.Context, syncRootID, relPath string) (*
 	return out, nil
 }
 
+// GetByNodeID 实现 store.SyncStateStore（`/sync-entries/{nodeId}/retry|ignore|
+// unignore` 的取行入口）。
+//
+// node_id 在库内不唯一（对账建立关联前允许 0），故 ORDER BY id 取最早那一行，
+// 保证同一 nodeID 反复请求落到同一条状态行（幂等重放安全）。
+func (s *syncStateStore) GetByNodeID(ctx context.Context, nodeID int64) (*model.SyncStateRow, error) {
+	if nodeID <= 0 {
+		// node_id=0 表示"对账尚未建立关联"，不是可定位的条目。
+		return nil, model.Wrap(model.CodeStoreNotFound, store.ErrNodeNotFound,
+			"同步状态不存在 (node_id=%d)", nodeID)
+	}
+	row := s.db.read.QueryRowContext(ctx,
+		"SELECT "+syncStateColumns+" FROM sync_state WHERE node_id = ? ORDER BY id LIMIT 1", nodeID)
+	out, err := scanSyncState(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, model.Wrap(model.CodeStoreNotFound, store.ErrNodeNotFound,
+				"同步状态不存在 (node_id=%d)", nodeID)
+		}
+		return nil, err
+	}
+	return out, nil
+}
+
+// CountByState 实现 store.SyncStateStore（状态徽标 data.counts 的数据源）。
+//
+// 一条 GROUP BY 出全部非零计数；空盘返回空 map（调用方按 11 态补 0 或不补，
+// 契约 additionalProperties: integer，缺键即 0，无需铺满）。
+func (s *syncStateStore) CountByState(ctx context.Context, syncRootID string) (map[model.SyncState]int64, error) {
+	q := "SELECT sync_state, COUNT(*) FROM sync_state"
+	args := make([]any, 0, 1)
+	if syncRootID != "" {
+		q += " WHERE sync_root_id = ?"
+		args = append(args, syncRootID)
+	}
+	q += " GROUP BY sync_state"
+
+	rows, err := s.db.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "统计同步状态计数失败")
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make(map[model.SyncState]int64, 12)
+	for rows.Next() {
+		var (
+			state string
+			n     int64
+		)
+		if err := rows.Scan(&state, &n); err != nil {
+			return nil, model.Wrap(model.CodeStoreIO, err, "读取同步状态计数失败")
+		}
+		out[model.SyncState(state)] += n // 理论上不需累加，保留以容忍未来分表形态
+	}
+	if err := rows.Err(); err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "遍历同步状态计数失败")
+	}
+	return out, nil
+}
+
 // UpdateState 实现 store.SyncStateStore（状态面的唯一落库入口）。
 func (s *syncStateStore) UpdateState(ctx context.Context, syncRootID, relPath string,
 	st model.SyncState, transfer model.TransferSubState,
@@ -323,12 +387,14 @@ func scanSyncState(sc rowScanner) (*model.SyncStateRow, error) {
 		retryCount                            int
 		hashLocal, baseHash, baseVer          sql.NullString
 		conflictGroup, errorCode, errorDetail sql.NullString
+		nextRetryAt, pinExpireAt              sql.NullInt64 // 只读列，可空
+		excludedBy                            sql.NullString
 	)
 	if err := sc.Scan(&id, &r.SyncRootID, &nodeID, &r.RelPath, &isDir, &st,
 		&transfer, &r.Progress, &cache, &r.CachedBytes, &r.MtimeLocal, &hashLocal,
 		&baseMtimeLocal, &baseMtimeCloud, &baseHash, &baseVer,
 		&versionSeq, &conflictGroup, &conflictCount, &errorCode, &errorDetail,
-		&retryCount, &r.UpdatedAt); err != nil {
+		&retryCount, &r.UpdatedAt, &nextRetryAt, &excludedBy, &pinExpireAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, err // 由调用方包装
 		}
@@ -351,6 +417,9 @@ func scanSyncState(sc rowScanner) (*model.SyncStateRow, error) {
 	r.ErrorCode = errorCode.String
 	r.ErrorDetail = errorDetail.String
 	r.RetryCount = retryCount
+	r.NextRetryAt = nextRetryAt.Int64
+	r.PinExpireAt = pinExpireAt.Int64
+	r.ExcludedBy = excludedBy.String
 	return &r, nil
 }
 

@@ -10,6 +10,8 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"strconv"
+	"strings"
 
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/store"
@@ -104,6 +106,93 @@ func (s *conflictStore) ListOpen(ctx context.Context, syncRootID string) ([]mode
 		return nil, model.Wrap(model.CodeStoreIO, err, "遍历冲突失败")
 	}
 	return out, nil
+}
+
+// conflictCursorSep 是冲突游标的分隔符（`createdAt|id`）。
+const conflictCursorSep = "|"
+
+// conflictCursor 把一行编码成下一页游标。
+func conflictCursor(rec model.ConflictRecord) string {
+	return strconv.FormatInt(rec.CreatedAt, 10) + conflictCursorSep + rec.ID
+}
+
+// parseConflictCursor 解析游标；格式非法返回 ok=false（调用方回 400）。
+func parseConflictCursor(raw string) (int64, string, bool) {
+	idx := strings.Index(raw, conflictCursorSep)
+	if idx <= 0 || idx == len(raw)-1 {
+		return 0, "", false
+	}
+	at, err := strconv.ParseInt(raw[:idx], 10, 64)
+	if err != nil {
+		return 0, "", false
+	}
+	return at, raw[idx+1:], true
+}
+
+// ListPage 实现 store.ConflictStore（`GET /conflicts` 的分页面）。
+//
+// 排序键 (created_at, id) 与游标一致：created_at 相同的记录（同一次对账批量
+// 建档，秒级内很常见）靠 id 唯一化，否则翻页会重复或漏行。
+func (s *conflictStore) ListPage(ctx context.Context, syncRootID string, st model.ConflictState,
+	cursor string, limit int) ([]model.ConflictRecord, string, error) {
+
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	q := "SELECT " + conflictColumns + " FROM conflicts"
+	where := make([]string, 0, 4)
+	args := make([]any, 0, 5)
+	if syncRootID != "" {
+		where = append(where, "sync_root_id = ?")
+		args = append(args, syncRootID)
+	}
+	if st != "" {
+		where = append(where, "state = ?")
+		args = append(args, string(st))
+	}
+	if cursor != "" {
+		at, id, ok := parseConflictCursor(cursor)
+		if !ok {
+			return nil, "", model.E(model.CodeParamInvalid, "非法冲突游标: %s", cursor)
+		}
+		where = append(where, "(created_at > ? OR (created_at = ? AND id > ?))")
+		args = append(args, at, at, id)
+	}
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY created_at ASC, id ASC LIMIT ?"
+	args = append(args, limit+1)
+
+	rows, err := s.db.read.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, "", model.Wrap(model.CodeStoreIO, err, "分页查询冲突失败")
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]model.ConflictRecord, 0, limit+1)
+	for rows.Next() {
+		rec, scanErr := scanConflict(rows)
+		if scanErr != nil {
+			return nil, "", scanErr
+		}
+		out = append(out, *rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", model.Wrap(model.CodeStoreIO, err, "遍历冲突失败")
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	next := ""
+	if hasMore && len(out) > 0 {
+		next = conflictCursor(out[len(out)-1])
+	}
+	return out, next, nil
 }
 
 // CountRecent 实现 store.ConflictStore（24h 冲突降级的计数口径）。

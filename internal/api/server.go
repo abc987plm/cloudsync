@@ -155,6 +155,11 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET "+prefix+"/drivers", s.handleListDrivers)
 	// T-40：能力矩阵与合规来源（目录/矩阵/关于页三处源码入口的数据面）。
 	mux.HandleFunc("GET "+prefix+"/drivers/capability-matrix", s.handleCapabilityMatrix)
+	// T-41 P0 补齐：驱动详情与单驱动能力声明。
+	// ServeMux 按具体度排序：`/drivers/capability-matrix` 是字面量段，
+	// 优先于通配 `{driveId}`，不会互相抢路由（handlers_catalog_test.go 锁死）。
+	mux.HandleFunc("GET "+prefix+"/drivers/{driveId}", s.handleGetDriver)
+	mux.HandleFunc("GET "+prefix+"/drivers/{driveId}/capabilities", s.handleGetDriverCapabilities)
 	mux.HandleFunc("GET "+prefix+"/compliance/source", s.handleComplianceSource)
 	mux.HandleFunc("GET "+prefix+"/accounts", s.handleListAccounts)
 	mux.HandleFunc("POST "+prefix+"/accounts", s.handleCreateAccount)
@@ -185,6 +190,17 @@ func (s *Server) routes() {
 	// /syncroots 为派发别名（同一组 handler）。
 	registerSyncRoutes(mux, prefix, "/sync-roots", s)
 	registerSyncRoutes(mux, prefix, "/syncroots", s)
+	// 同步条目与冲突列表（T-41 P0 补齐）：跨盘视图，故不挂在 /sync-roots 下。
+	// /sync-entries 的游标是 `rootId|relPath` 复合键（跨盘分页必须）。
+	mux.HandleFunc("GET "+prefix+"/sync-entries", s.handleListSyncEntries)
+	mux.HandleFunc("POST "+prefix+"/sync-entries/{nodeId}/retry", s.handleRetrySyncEntry)
+	mux.HandleFunc("POST "+prefix+"/sync-entries/{nodeId}/ignore", s.handleIgnoreSyncEntry)
+	mux.HandleFunc("POST "+prefix+"/sync-entries/{nodeId}/unignore", s.handleUnignoreSyncEntry)
+	mux.HandleFunc("GET "+prefix+"/conflicts", s.handleListConflicts)
+	// 全局暂停/恢复（FR-81）：pause-all 把 active 盘置 pausedBy=global，
+	// resume-all **只**恢复 global（用户单停的盘一个都不动）。
+	mux.HandleFunc("POST "+prefix+"/sync/pause-all", s.handlePauseAllSync)
+	mux.HandleFunc("POST "+prefix+"/sync/resume-all", s.handleResumeAllSync)
 	// 内嵌 Web UI（T-10 M1 版）
 	mux.Handle("GET /", webui.Handler())
 }

@@ -13,9 +13,11 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/service"
 )
 
 // handleListDrivers 实现 GET /drivers（驱动目录，服务端分页首屏 ≤50）。
@@ -72,4 +74,81 @@ func (s *Server) handleAccountSpaces(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteOK(w, r, view)
+}
+
+// driverDetailPageSize 是"按 driveId 精确取一条"时的翻页步长。
+//
+// 用目录接口本身翻页查找而不是另建一套驱动元数据查询：目录是**唯一**的驱动
+// 视图装配点（restrictedBadge/throttleVerdict/许可证都在那里预计算），
+// 详情页另起一套必然漂移——哪天目录加了字段，详情页会安静地少一块。
+const driverDetailPageSize = 200 // = service.CatalogMaxLimit
+
+// findCatalogDriver 在驱动目录里按 driveId 精确取一条；不存在返回 (nil, nil)。
+func (s *Server) findCatalogDriver(ctx context.Context, driveID string) (*service.CatalogDriver, error) {
+	if driveID == "" {
+		return nil, model.E(model.CodeParamInvalid, "缺少 driveId")
+	}
+	for offset := 0; ; {
+		page, err := s.svc.DriverCatalog(ctx, "", "", offset, driverDetailPageSize)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Drivers {
+			if page.Drivers[i].ID == driveID {
+				hit := page.Drivers[i]
+				return &hit, nil
+			}
+		}
+		offset += len(page.Drivers)
+		if !page.HasMore || len(page.Drivers) == 0 {
+			return nil, nil
+		}
+	}
+}
+
+// handleGetDriver 实现 GET /drivers/{driveId}（驱动详情）。
+//
+// driveId 是**驱动类型 id**（mock/189pc/aliyun…），不是账号 id——
+// 账号详情走 /accounts/{id}，两者不能混。
+func (s *Server) handleGetDriver(w http.ResponseWriter, r *http.Request) {
+	if s.svc == nil {
+		WriteError(w, r, model.E(model.CodeSysInternal, "服务层未装配"))
+		return
+	}
+	driveID := pathParam(r, "driveId")
+	d, err := s.findCatalogDriver(r.Context(), driveID)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	if d == nil {
+		// CLOUD_NOT_FOUND = 404（与"驱动未知"的既有口径一致）。
+		WriteError(w, r, model.E(model.CodeCloudNotFound, "未知驱动: %s", driveID))
+		return
+	}
+	WriteOK(w, r, d)
+}
+
+// handleGetDriverCapabilities 实现 GET /drivers/{driveId}/capabilities。
+//
+// 数据源就是能力矩阵的单行切片（Registry.Matrix 按 tier → id 稳定序），
+// 返回结构与矩阵项里的 `caps` **完全同形**（model.Capability 直出），
+// 不新造 schema：矩阵页与详情页读同一个对象，UI 才不会出现两种口径。
+func (s *Server) handleGetDriverCapabilities(w http.ResponseWriter, r *http.Request) {
+	if s.svc == nil {
+		WriteError(w, r, model.E(model.CodeSysInternal, "服务层未装配"))
+		return
+	}
+	driveID := pathParam(r, "driveId")
+	if driveID == "" {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "缺少 driveId"))
+		return
+	}
+	for _, row := range s.svc.Registry().Matrix() {
+		if row.ID == driveID {
+			WriteOK(w, r, row.Caps)
+			return
+		}
+	}
+	WriteError(w, r, model.E(model.CodeCloudNotFound, "未知驱动: %s", driveID))
 }

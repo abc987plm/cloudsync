@@ -69,6 +69,15 @@ func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
 	// ConfirmChallenge → 带 confirmToken 重放）。家庭云只读盘在确认流**之前**
 	// 就 400 PARAM_FAMILY_RO，不签发挑战（契约明确只读空间不进确认流）。
 	mux.HandleFunc("POST "+prefix+base+"/{id}/direction", s.handleSetDirection)
+	// 暂停/恢复（T-41 P0 补齐）：单个盘的用户级开关（pausedBy=user）。
+	// 全局开关在 /sync/pause-all、/sync/resume-all（见 routes）。
+	// 生效机制：调度器每轮重读 sync_roots，state != active 直接跳过，
+	// 因此落库即生效，无需额外通知。
+	//
+	// 已知边界（本轮刻意不改）：暂停期间 reconcile / direction 两个端点仍可用
+	// （既有行为）。改成拒绝会牵动方向端点既有用例与前端交互，另立任务处理。
+	mux.HandleFunc("POST "+prefix+base+"/{id}/pause", s.handlePauseSyncRoot)
+	mux.HandleFunc("POST "+prefix+base+"/{id}/resume", s.handleResumeSyncRoot)
 }
 
 // ---- 驱动适配层：sync 包窄接口 ← service 层 ----
