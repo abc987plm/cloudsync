@@ -69,6 +69,13 @@ info:
       ③`pollInterval` 下限 **60 → 10**（`SyncRootCreate` / `SyncRootUpdate` / `SyncRoot` 三处），
       建盘缺省口径改为「取全局设置 `sync.poll_interval_sec`（默认 90）并固化落库」，
       原 `default: 300` 作废（模型层 `model.DefaultPollIntervalSec=300` 仅作 0/非法值的回落）。
+      **第十八轮回写（2026-11-26，代码 `194a7c9`，主理人批准）**：`localRestore.reason`
+      取值域由 7 值扩为 **8 值**，新增 **`different_account`**（快照属于另一个账号 → 零移动；
+      与 `different_cloud_path`＝云端目标路径不同 / 同账号改绑后端 相区分）；`localRestore`
+      补两条行为：**从新到旧取第一个同源快照**、清单升 **v2**（含 `accountId`，v1 旧清单降级为
+      只比驱动类型并 WARN `sync.restore.legacy_manifest`）；同源判定主键由「`driveId`+`cloudRelPath`」
+      更正为「**`accountId`+`cloudRelPath`**」。**非破坏性**：字段集合不变，仅 `reason` 新增一个
+      取值 + 描述细化（严格按原 7 值枚举校验的客户端需放行新值）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
       `Capability` 增可选 `supportedDeltaKinds`。
@@ -1430,9 +1437,12 @@ paths:
         **【第十七轮回写 2026-11-26】重绑恢复回收站快照**：落库成功后、**首次对账与
         实时监听启动之前**同步执行一次 `.cloudsync-trash\unbind-<ts>\` 快照恢复
         （见响应 `localRestore`），恢复出的文件由随后的全量对账按「仅本地」正常上传。
-        仅当快照清单 `.cloudsync-snapshot.json` 的 `driveId` 与 `cloudRelPath`
-        **双匹配**本次重绑时才移动文件，任一不符则**一个文件都不动**
-        （防「旧文件灌进新云盘」的数据污染）；受设置项 `sync.restore_trash_on_rebind`
+        **【第十八轮回写 2026-11-26】同源判定口径**：以快照清单 `.cloudsync-snapshot.json`
+        的 **`accountId` + `cloudRelPath`** 为准（v2 清单，`accountId` 是账号身份）；
+        **v1 旧清单没有账号身份**，退化为 `driveId` + `cloudRelPath` 并打 WARN
+        `sync.restore.legacy_manifest`（仅向后兼容，存在跨账号恢复风险）。任一不符则
+        **一个文件都不动**（防「旧文件灌进新云盘」/「A 账号文件灌进 B 账号」的数据污染）；
+        快照选择为从新到旧取**第一个同源**的快照。受设置项 `sync.restore_trash_on_rebind`
         （默认 true）控制。恢复失败不阻断建盘（降级 WARN，`localRestore.skipped=true`
         + `reason=error`）。
         **【第十七轮回写】周期口径**：`pollInterval` 省略或传 0 → 取全局设置
@@ -1464,10 +1474,21 @@ paths:
                               重绑恢复回收站快照的结果（**【第十七轮回写 2026-11-26】**，与
                               `DELETE /sync-roots/{id}` 的 `localCleanup` **平级**；恒返回，非可选缺省）。
                               触发点：落库成功后、首次对账与实时监听启动**之前**同步执行。
-                              **同源判定**：快照清单 `.cloudsync-snapshot.json` 的 `driveId` 与
-                              `cloudRelPath` 必须**双匹配**本次重绑，任一不符则**零移动**（防第 11 轮
+                              **同源判定（【第十八轮回写 2026-11-26】口径升级）**：快照清单
+                              `.cloudsync-snapshot.json` 的 **`accountId`（账号身份，v2 清单）
+                              与 `cloudRelPath`** 必须匹配本次重绑；v1 旧清单（无 `accountId`）
+                              退化为 `driveId` + `cloudRelPath`。任一不符则**零移动**（防第 11 轮
                               「旧文件灌进新云盘」的数据污染）；清单缺失/不可解析/账号不可用
                               一律按「不同源」保守处理。
+                              **快照选择**：从新到旧遍历回收站下的 `unbind-*` 目录，取**第一个与
+                              当前绑定同源**的快照执行恢复（只取最新的一个会漏恢复：最新快照若属于
+                              另一云盘，同源的旧快照就永远回不来）；若**全部不同源**，`reason` 报
+                              **最新那个**快照的判定结论（诊断上最有信息量）。
+                              **清单版本**：解绑时写 **v2**（`{version:2, at, accountId, driveId,
+                              alias, cloudRelPath, localPath}`）；拿不到账号时降级写 **v1**（避免
+                              「伪 v2」）。**v1 旧清单没有账号身份**，恢复端降级为只比驱动类型并打
+                              `WARN sync.restore.legacy_manifest`——仅向后兼容用，**存在跨账号恢复
+                              风险**。
                               **同名处理**：目标已存在且尺寸相同 → 丢弃快照副本（`skippedSame`）；
                               否则改名落地 `name (restored).ext`（再冲突递增 `name (restored 2).ext`，`renamed`）。
                               **收尾**：只删空目录（`os.Remove` 逐个，**绝不递归删除**）；
@@ -1493,12 +1514,17 @@ paths:
                               reason:
                                 type: string
                                 description: |
-                                  `skipped` 的原因，取值域（闭集）：
+                                  `skipped` 的原因，取值域（闭集，8 值）：
                                   `unsafe_local_root`（本地根为空/`.`/卷根，护栏拒绝）|
                                   `disabled`（设置项 `sync.restore_trash_on_rebind` 已关闭）|
                                   `no_snapshot`（回收站内无 `unbind-*` 快照目录）|
                                   `manifest_missing`（快照清单缺失/不可解析/版本不支持，无法判定同源）|
-                                  `different_cloud_path`（清单 `driveId` 或 `cloudRelPath` 与本次重绑不符）|
+                                  `different_cloud_path`（**云端目标路径不同**：`cloudRelPath` 与本次
+                                  重绑不符；或清单 `accountId` 相同但 `driveId` 变了，即同账号被改绑到
+                                  别的驱动后端）|
+                                  `different_account`（**快照属于另一个账号**：清单 `accountId` 与本次
+                                  重绑账号不同——跨账号恢复会把 A 账号的旧文件灌进 B 账号的新云盘，
+                                  必须拒绝；v1 旧清单无 `accountId` 时退化为比 `driveId`，不符也报本值）|
                                   `account_unavailable`（账号读取失败，无法证明同源）|
                                   `error`（恢复过程异常，已降级 WARN，不影响建盘）。
                                   `skipped=false`（已执行恢复）时为空串 `""`，故本字段**不设 enum**。
