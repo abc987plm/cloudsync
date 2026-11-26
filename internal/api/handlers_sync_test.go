@@ -5,7 +5,7 @@
 //   ① TestValidateSyncRootBinding      五类非法绑定拦截 + 边界放行
 //   ②③ TestSyncRootCreateReconcileE2E  创建→对账 ≤3s；预览与实际误差 0
 //   ④  TestSyncRootDirectionSwitch     三方向切换预估数 = 实际任务数
-//   功能面：状态分页筛选 / ConfirmToken 确认门 / 解绑清理
+//   功能面：状态分页筛选 / ConfirmToken 确认门 / 解绑清理 / 详情补口
 
 package api
 
@@ -984,5 +984,101 @@ func TestSyncRootCreateSkipsRestoreForDifferentCloud(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(local, "leak.txt")); !os.IsNotExist(serr) {
 		t.Fatal("不同云路径绝不能让旧文件出现在新盘根目录（第 11 轮数据污染）")
+	}
+}
+
+// ---- P0 十八轮补口：GET /sync-roots/{id} ----
+
+// TestSyncRootGetByID 三条断言：
+//
+//	① 存在 → 200 + **单个** SyncRoot（与列表项同形，pollInterval 原样）；
+//	② 不存在 → JSON 404（STORE_NOT_FOUND），绝不是 SPA 兜底的 200 + html；
+//	③ 子路径 /{id}/states 仍由 states 路由处理（没被 /{id} 抢走）。
+//
+// 顺带锁住别名前缀 /syncroots/{id}（同一组 handler 挂两条前缀），以及
+// "解绑后详情必须 404"（防止退化成 200 + 空对象）。
+func TestSyncRootGetByID(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	local := filepath.Join(a.dir, "get-detail")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": "get-detail", "localPath": local,
+		"direction": "bidir", "pollInterval": 120,
+	})
+	var created struct {
+		Root model.SyncRoot `json:"root"`
+	}
+	if err := json.Unmarshal(a.mustStatus(rec, http.StatusCreated), &created); err != nil {
+		t.Fatalf("创建响应解析失败: %v", err)
+	}
+	rootID := created.Root.ID
+	if rootID == "" {
+		t.Fatal("创建响应缺 root.id")
+	}
+
+	// ① 存在 → 200 + 单个对象。
+	rec = a.do(http.MethodGet, "/api/v1/sync-roots/"+rootID, nil)
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("详情 Content-Type = %q，期望 JSON", ct)
+	}
+	var got model.SyncRoot
+	if err := json.Unmarshal(a.mustStatus(rec, http.StatusOK), &got); err != nil {
+		t.Fatalf("详情不是单个 SyncRoot 对象: %v（body=%s）", err, rec.Body.String())
+	}
+	if got.ID != rootID {
+		t.Fatalf("详情 id = %q，期望 %q", got.ID, rootID)
+	}
+	if got.CloudRelPath != "get-detail" || got.LocalPath != local {
+		t.Fatalf("详情字段与创建不一致: cloudRel=%q local=%q", got.CloudRelPath, got.LocalPath)
+	}
+	if got.PollInterval != 120 {
+		t.Fatalf("pollInterval = %d，期望原样 120", got.PollInterval)
+	}
+	// 与列表项同形：列表里必须有同一个 id。
+	list := a.mustStatus(a.do(http.MethodGet, "/api/v1/sync-roots", nil), http.StatusOK)
+	if !strings.Contains(string(list), rootID) {
+		t.Fatalf("列表缺该同步盘: %s", list)
+	}
+	// 别名前缀同样可用。
+	a.mustStatus(a.do(http.MethodGet, "/api/v1/syncroots/"+rootID, nil), http.StatusOK)
+
+	// ③ 子路径不被 /{id} 抢：/states 必须回 states 结构（entries 字段），
+	// 而不是详情那个 SyncRoot 对象。
+	rec = a.do(http.MethodGet, "/api/v1/sync-roots/"+rootID+"/states?limit=10", nil)
+	var page struct {
+		Entries []model.SyncStateRow `json:"entries"`
+	}
+	if err := json.Unmarshal(a.mustStatus(rec, http.StatusOK), &page); err != nil {
+		t.Fatalf("/{id}/states 被 /{id} 抢走（响应不是 states 结构）: %v（body=%s）",
+			err, rec.Body.String())
+	}
+
+	// ② 不存在 → JSON 404（不能回落 SPA）。
+	missing := a.do(http.MethodGet, "/api/v1/sync-roots/no-such-root-id", nil)
+	if missing.Code != http.StatusNotFound {
+		t.Fatalf("不存在的 id 状态码 = %d，期望 404（body=%s）", missing.Code, missing.Body.String())
+	}
+	if ct := missing.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("404 Content-Type = %q，期望 JSON（不能回落 SPA）", ct)
+	}
+	if strings.Contains(missing.Body.String(), "<html") {
+		t.Fatalf("404 返回了 HTML（SPA 兜底没被绕开）: %s", missing.Body.String())
+	}
+	var env struct {
+		Code any `json:"code"`
+	}
+	if err := json.Unmarshal(missing.Body.Bytes(), &env); err != nil {
+		t.Fatalf("404 响应不是合法 JSON: %v（body=%s）", err, missing.Body.String())
+	}
+	if env.Code != "STORE_NOT_FOUND" {
+		t.Fatalf("404 code = %v，期望 STORE_NOT_FOUND", env.Code)
+	}
+
+	// 解绑后详情必须 404（不允许退化成 200 + 空对象）。
+	a.mustStatus(a.do(http.MethodDelete, "/api/v1/sync-roots/"+rootID, nil), http.StatusOK)
+	if rec := a.do(http.MethodGet, "/api/v1/sync-roots/"+rootID, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("解绑后详情状态码 = %d，期望 404（body=%s）", rec.Code, rec.Body.String())
 	}
 }

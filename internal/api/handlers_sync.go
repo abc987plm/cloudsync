@@ -1,11 +1,12 @@
 // handlers_sync.go：同步盘组 handler（T-16，SDD §12.2 同步盘与对账组）。
 //
-// M2 落地 5 个端点（路由注册见 server.go；/syncroots 为 /sync-roots 的
+// M2 落地 6 个端点（路由注册见 server.go；/syncroots 为 /sync-roots 的
 // 派发别名，两者挂同一组 handler）：
 //
 //	GET    /sync-roots               同步盘列表
 //	POST   /sync-roots               创建（body.dryRun=true 只做影响面预览；
 //	                                 body.syncRootId 非空 = 切换方向预览）
+//	GET    /sync-roots/{id}          单个同步盘详情（P0 十八轮补口）
 //	DELETE /sync-roots/{id}          解绑（清 sync_state/conflicts/root 行）
 //	GET    /sync-roots/{id}/states   条目状态列表（游标分页 + status 筛选）
 //	POST   /sync-roots/{id}/confirm  执行待确认的批量删除（吃 T-15 ConfirmToken）
@@ -44,6 +45,15 @@ import (
 func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
 	mux.HandleFunc("GET "+prefix+base, s.handleListSyncRoots)
 	mux.HandleFunc("POST "+prefix+base, s.handleCreateSyncRoot)
+	// 详情（P0 十八轮补口）：openapi 自 1.3.0 起就声明了 GET /sync-roots/{id}，
+	// 但这里从未注册 → 请求落到内嵌 Web UI 的 SPA 兜底（200 + text/html），
+	// 调用方"成功拿到一页 HTML"。补上后与其它 {id} 端点同口径（不存在 = 404）。
+	//
+	// 与下面 /{id}/states、/{id}/confirm、/{id}/reconcile 的关系：Go 1.22 的
+	// ServeMux 按**具体度**排序（段数更多/字面量更多者优先），/{id} 只吃
+	// "base 之后恰好一段"的路径，不会抢走子路径——handlers_sync_test.go 的
+	// TestSyncRootGetByID 用真实 mux 锁死了这一点。
+	mux.HandleFunc("GET "+prefix+base+"/{id}", s.handleGetSyncRoot)
 	mux.HandleFunc("DELETE "+prefix+base+"/{id}", s.handleDeleteSyncRoot)
 	mux.HandleFunc("GET "+prefix+base+"/{id}/states", s.handleListSyncStates)
 	mux.HandleFunc("POST "+prefix+base+"/{id}/confirm", s.handleConfirmSyncRoot)
@@ -476,6 +486,21 @@ func (s *Server) handleListSyncRoots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteOK(w, r, roots)
+}
+
+// handleGetSyncRoot 实现 GET /sync-roots/{id}（P0 十八轮补口）。
+//
+// 响应体是**单个** SyncRoot 对象（data 直出，与列表项同形：pollInterval、
+// lastReconcileAt、state 等字段一字不改），前端详情/切换预览都靠它取值。
+// 不存在时透传 store 的错误（model.CodeStoreNotFound → 404 统一错误壳），
+// 与 DELETE/{id}、GET/{id}/states 完全同一口径，不另造错误码。
+func (s *Server) handleGetSyncRoot(w http.ResponseWriter, r *http.Request) {
+	root, err := s.svc.Store().SyncRoots().Get(r.Context(), pathParam(r, "id"))
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, root)
 }
 
 // handleCreateSyncRoot 实现 POST /sync-roots（dryRun 预览 / 创建+首跑）。

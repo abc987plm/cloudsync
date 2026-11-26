@@ -158,13 +158,17 @@ func (s *Service) ResumeProbe(id string) {
 }
 
 // StartProbeLoop 启动后台探测循环（app.Start 调用；ctx 取消即退出）。
+//
+// 经 guardGoroutine 启动（P1 十七轮）：探测循环里的 panic 若无人 recover 会
+// 直接终止整个客户端进程（用户侧表现"客户端莫名消失"）。这里兜住并记
+// ERROR（goroutine=probe_loop + panic 值 + 栈），进程存活。
 func (s *Service) StartProbeLoop(ctx context.Context) {
 	if s.ProbeLoop() == nil {
 		return
 	}
-	go func() {
+	go guardGoroutine("probe_loop", nil, func() {
 		s.ProbeLoop().Run(ctx)
-	}()
+	})
 }
 
 // probeLoopOnce 惰性构造探测循环（单次）。

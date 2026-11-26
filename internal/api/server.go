@@ -185,8 +185,11 @@ func (s *Server) routes() {
 }
 
 // Handler 返回带中间件链的 http.Handler（单测可直接用 httptest）。
+//
+// apiFallback 必须夹在中间件与 mux 之间：既让 trace/日志/panic 兜底覆盖到
+// 404，又能在请求进入 mux（进而回落到 SPA 的 `GET /`）之前拦下未知 /api/*。
 func (s *Server) Handler() http.Handler {
-	return s.withMiddleware(s.mux)
+	return s.withMiddleware(s.apiFallback(s.mux))
 }
 
 // withMiddleware 组装中间件：trace → recover → 日志 → CSRF。

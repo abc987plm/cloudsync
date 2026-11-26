@@ -79,12 +79,15 @@ func errIsExactly(err error, want syscall.Errno) bool {
 //
 // 事件通道仍是单消费者的——本循环是引擎事件的唯一消费者，
 // UI 的实时更新全部经由本循环的扇出，不直接碰引擎 channel。
+//
+// 经 guardGoroutine 启动（P1 十七轮）：这是常驻 goroutine，任何一条事件的
+// 处理 panic（nil 行/驱动返回异常结构等）都不能带走整个进程。
 func (s *Service) EventLoop(ctx context.Context) {
 	if s.engine == nil {
 		return
 	}
 	events := s.engine.Events()
-	go func() {
+	go guardGoroutine("event_loop", nil, func() {
 		for {
 			select {
 			case <-ctx.Done():
@@ -105,7 +108,7 @@ func (s *Service) EventLoop(ctx context.Context) {
 				s.PublishEvent(ev)
 			}
 		}
-	}()
+	})
 }
 
 // cleanupSpool 删除已完成上传任务的暂存源文件。
