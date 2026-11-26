@@ -13,11 +13,14 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	stdsync "sync"
 	"testing"
 
 	"github.com/cloudsync/drive/internal/model"
@@ -193,7 +196,9 @@ func TestQARestoreV1ManifestCompat(t *testing.T) {
 		return snap
 	}
 
-	// ① v1 清单 + 同云路径 + 同驱动 → 恢复（不得报 manifest_missing）。
+	// ① v1 清单 + 同云路径 + 同驱动 → 恢复（不得报 manifest_missing），
+	// 且必须留 WARN `sync.restore.legacy_manifest`（UAT 口径：兼容成功 + 有告警）。
+	logs := qaCaptureSlog(t)
 	svc, root, local, _ := qaRebindFixture(t)
 	seedV1(t, local, "unbind-20251201-000000", root.CloudRelPath, "mock",
 		map[string]string{"legacy.txt": "LEGACY"})
@@ -209,6 +214,10 @@ func TestQARestoreV1ManifestCompat(t *testing.T) {
 	}
 	if got := readAt(t, filepath.Join(local, "legacy.txt")); got != "LEGACY" {
 		t.Fatalf("v1 恢复内容不符: %q", got)
+	}
+	if !strings.Contains(logs.String(), "sync.restore.legacy_manifest") {
+		t.Fatalf("v1 清单必须留 WARN sync.restore.legacy_manifest（无法校验账号身份）:\n%s",
+			logs.String())
 	}
 
 	// ② v1 清单 + 驱动不同 → 视为"不同账号/驱动"（v1 无账号身份可比）。
@@ -349,6 +358,85 @@ func TestQARestoreAllManifestsBroken(t *testing.T) {
 			t.Fatalf("快照 %s 的文件必须原地保留: %v", d, serr)
 		}
 	}
+}
+
+// TestQARestoreV1ManifestSameDriveTwoAccountsKnownRisk **已知限制固化（不是护栏）**：
+// v1 清单没有 accountId，恢复端只能退回比 driveId → **同驱动类型的两个账号**
+// 重绑到同一云端路径时，A 账号的旧文件会被恢复到 B 账号的盘并随首次对账上传。
+//
+// 契约口径（architect 裁决 68d2f62 / 5add5b7）：v1 残留是「有界但**不会自动收敛**」
+// ——新一轮解绑只在 .cloudsync-trash 下**新增** v2 快照，不迁移也不删除旧 v1；
+// 旧 v1 在新快照被消费清理之后仍可能被"从新到旧取第一个同源"选中。
+// 缓解：关 sync.restore_trash_on_rebind / 手工删旧 unbind-<ts> 目录。
+//
+// 本用例显式断言"风险确实存在"（architect 要求按已知限制记录，而不是断言它被拦住）。
+// 若将来护栏收紧到能识别 v1 的账号，本用例会失败 —— 届时把它反转成
+// `reason=different_account` + 零移动即可。
+func TestQARestoreV1ManifestSameDriveTwoAccountsKnownRisk(t *testing.T) {
+	ctx := context.Background()
+	svc, root, local, createAcc := qaRebindFixture(t)
+	createAcc(&model.Account{ID: "acc2", DriveID: "mock", Alias: "a2",
+		Status: model.AccountNormal})
+
+	// v1 清单：无 accountId，只有 driveId=mock（两个账号同属该驱动类型）。
+	snap := filepath.Join(local, unbindTrashDir, "unbind-20251201-000000")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	v1 := `{"version":1,"at":"2025-12-01T00:00:00Z","cloudRelPath":"` +
+		root.CloudRelPath + `","driveId":"mock"}`
+	if err := os.WriteFile(filepath.Join(snap, trashSnapshotManifest), []byte(v1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "acc1-secret.txt"), []byte("A1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	root.AccountID = "acc2" // 另一个同驱动类型账号重绑同一路径
+	rep, err := svc.RestoreTrashSnapshot(ctx, root)
+	if err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+	if rep.Skipped {
+		t.Fatalf("护栏已收紧（reason=%s）：请把本用例反转为断言 different_account + 零移动",
+			rep.Reason)
+	}
+	if rep.Restored != 1 {
+		t.Fatalf("已知限制场景应恢复 1 个文件（v1 退回 driveId 判定）: %+v", rep)
+	}
+	if got := readAt(t, filepath.Join(local, "acc1-secret.txt")); got != "A1" {
+		t.Fatalf("已知限制：A 账号文件被恢复到 B 账号盘，内容 %q", got)
+	}
+	t.Log("已知限制（有界但不会自动收敛）：v1 清单 + 同驱动双账号 → 跨账号恢复成立；" +
+		"随首次对账会上传到 B 账号云端；缓解见 §15.0.G")
+}
+
+// qaLogCapture 是并发安全的 slog 输出缓冲。
+type qaLogCapture struct {
+	mu  stdsync.Mutex
+	buf bytes.Buffer
+}
+
+func (c *qaLogCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *qaLogCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+// qaCaptureSlog 把默认 logger 换成内存捕获（t.Cleanup 自动还原）。
+func qaCaptureSlog(t *testing.T) *qaLogCapture {
+	t.Helper()
+	cap := &qaLogCapture{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(cap, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return cap
 }
 
 // TestQAUnbindDegradesManifestToV1 解绑时读不到账号 → 清单降级写 version=1
