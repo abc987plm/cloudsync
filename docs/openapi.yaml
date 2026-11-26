@@ -109,6 +109,39 @@ info:
       `/files/delete` 批量、`/conflicts/{conflictId}/resolve`）**保留不删**（SRS 有 FR 依据），
       改为标注状态 + 写明当前等价物。**非破坏性**：未删任何 path / 操作 / schema
       （唯一 schema 变更是**新增** `AccountProbe`；`AuthProbeResult`、`SyncRootUpdate` 等保留不动）。
+      **第二十轮回写（2026-11-26，A 组 11 端点落地后回写，代码 `507ccd7`）**：
+      实测 `paths` 81 / `operations` 95 不变，**可达 path 25 → 41**、零注册 path 52 → **40**；
+      `已实现` 操作 39 → **50**、`M3 待实现` 46 → **44**、`等价实现` 1（不变）。
+      ①**清掉 11 个已落地端点上的 M3 标记**（`/sync-entries` 4 条、`/conflicts`、
+      `sync-roots/{id}/pause|resume` 2 条、`sync/pause-all|resume-all` 2 条、
+      `drivers/{driveId}`、`drivers/{driveId}/capabilities`），并删掉图例里「并行实现中暂未打标 9」
+      那段例外说明——例外已清零。**其中 2 条此前带 M3 标记**（`/conflicts`、
+      `/drivers/{driveId}/capabilities`）正是在「打完标记的同一批里被实现」，
+      这条经验直接促成了「图例加 §12.2.1 指针」。
+      ②**修 `GET /conflicts` 的响应形状（实现对、契约错）**：`data` 由裸数组改为
+      `{items[], nextCursor, hasMore}`，补 `cursor`/`limit` 两个 query 参数，
+      并写明 `syncRootId` **可省略**（跨全部盘查询，代价是复合索引前缀失效）。
+      **同时修 `Conflict` schema**：本地/云端元数据由嵌套对象 `local{mtime,size,hash}` /
+      `cloud{...}` 更正为**扁平** `localMtime/localSize/localHash` /
+      `cloudMtime/cloudSize/cloudHash`，并补实现一直在返回的 `baseHash`、`strategy`、
+      `resolution`、`resolvedAt`（嵌套写法从未有任何实现产出过）。
+      ③**补暂停/恢复三端点的实际响应字段**：`POST /sync/pause-all` 增 `paused`（盘数）；
+      `POST /sync/resume-all` 增 `resumed`、`skipped`（**关键语义**：`pausedBy=user`/`driver`
+      的盘**不会被全局恢复**，计入 `skipped`——用户点「恢复全部」不等于所有盘都跑起来）；
+      `sync-roots/{id}/pause|resume` 补 `{state}` 取值与 `pausedBy` 的 user/global 区分、404 面。
+      ④**`GET /sync-entries` 补 `hasMore`**，并写清**跨盘游标格式 `rootId|relPath`**
+      （`|` 在 Windows 文件名里非法，故首次出现处即字段边界，调用方可自行构造下一页）
+      与三种取数形态；三条单条操作补说明：`unignore` **不置 `idle`/`synced`**
+      （11 态里没有 `idle`，`SubIdle` 是传输子态），而是按「方向 + 本地是否有内容」
+      推导到 `pending_upload`/`pending_download`，语义是「等下一轮对账重算」。
+      ⑤**`GET /drivers/{driveId}` 的 `data` 由 `DriverDetail` 更正为 `CatalogDriver`**
+      （与 `GET /drivers` 列表元素同形）：实现直接复用目录查询，`docsUrl`/`riskNote`/
+      `admission{}`/`breakerState`/`panicCount` **当前不由本端点返回**，`DriverDetail` schema
+      保留不删（FR-1J 准入报告是 SRS 已承诺能力）。
+      ⑥**图例新增指向 SDD §12.2.1 的指针**，并写明「标记会过期、排期只看 §12.2.1、两处同批改」。
+      **兼容性说明**：②的 `Conflict` 扁平化与⑤的 `CatalogDriver` 属**契约向实现收敛**，
+      对按旧写法（嵌套 `local{}`、`DriverDetail`）生成的客户端是**破坏性**的；但两处旧写法
+      从未有实现产出，按此实现过的客户端不存在，故实际影响为零（1.x 未发布阶段）。
     - **1.2.0**：ADR-04 改判为「代码复用 + 整体 AGPL-3.0」（用户决定 D1），ADR-05 降级为
       「单进程内置 + 编译期裁剪」，OneDrive 移出 MVP（D3，P0 由 5 驱动降为 4）。
       **删除 3 个 path / 3 个操作**：`/drivers/{driveId}/install`（sidecar 安装语义消失）、
@@ -176,19 +209,18 @@ info:
     | `**实现状态：M3 待实现**` | 契约已定、**当前未注册路由**，调用必得 404（`STORE_NOT_FOUND`，message `接口不存在: <METHOD> <PATH>`） | ❌ 调不通 |
     | `**等价实现：<path>**` | 契约承诺的**形状**未实现，但同等能力经另一条**已实现**端点可用（标记内写明是哪条、请求体怎么填） | ⚠️ 改调等价端点 |
 
-    **计数（脚本实测，勿口算）**：`paths` **81** / `operations` **95** / `schemas` **49**；
-    其中**已实现（无标记）39**、**`等价实现` 1**（`POST /downloads`）、
-    **`M3 待实现` 46**、**并行实现中暂未打标 9**（见下条）。
-    56 个零注册操作里那 4 条「能力确实未实现但有 FR 依据」的（`/uploads`、`/downloads`、
+    **计数（脚本实测，勿口算；§12.6 有复现命令）**：`paths` **81** / `operations` **95** / `schemas` **49**；
+    其中**已实现（无标记）50**、**`等价实现` 1**（`POST /downloads`）、**`M3 待实现` 44**。
+    45 个零注册操作里那 4 条「能力确实未实现但有 FR 依据」的（`/uploads`、`/downloads`、
     `/files/delete` 批量、`/conflicts/{conflictId}/resolve`）**保留契约不删**——删契约等于悄悄
     砍掉 SRS 已承诺的能力；改为逐条写明当前等价物或缺失原因。
 
-    **并行实现中、本次刻意不打标的 9 个操作**：`GET /sync-entries`、
-    `POST /sync-entries/{nodeId}/retry`、`POST /sync-entries/{nodeId}/ignore`、
-    `POST /sync-entries/{nodeId}/unignore`、`POST /sync-roots/{id}/pause`、
-    `POST /sync-roots/{id}/resume`、`POST /sync/pause-all`、`POST /sync/resume-all`、
-    `GET /drivers/{driveId}`。它们**当前同样未注册**，故「无标记」在这 9 条上
-    **不代表可用**；实现落地后统一回写标记（避免文档与代码互相追着改）。
+    **逐条的里程碑、前置条件与排期状态见 SDD §12.2.1「契约 M3 待实现清单」**。
+    这张映射表是**唯一**回答「某条 M3 什么时候能用上」的地方：本文件的标记只说明
+    「现在调不通」，不携带排期；标记会随代码推进而过期（第十九轮就发生过一次——
+    `/drivers/{driveId}/capabilities` 打完 M3 的同一批里被实现），因此**判断能不能调
+    以代码注册为准、判断什么时候能用要看 §12.2.1**。
+    **两处必须同批改**：某端点实现合并后，先删本文件的标记、再删 §12.2.1 对应行。
 
     **⚠️ 响应形状偏离统一 `Envelope` 的端点（客户端最容易踩，按 JSON 解析前先判状态码）：**
     1. **`DELETE /files` → 204 且无响应体**。不是 `200 + {code,message,data}`；
@@ -469,7 +501,12 @@ paths:
       tags: [accounts]
       summary: 指定驱动的默认能力声明
       description: |
-        **实现状态：M3 待实现**
+        返回该驱动的**默认 `Capability`**（数据源就是能力矩阵的单行切片 `Registry.Matrix()`），
+        与 `GET /drivers/capability-matrix` 每行的 `caps` **完全同形**——矩阵页与详情页读
+        同一个对象，UI 才不会出现两种口径。**不新造 schema**，`data` 直出 `Capability`。
+        **注意**：这是**驱动的默认能力**（注册表声明），不是某个账号/空间的实际能力；
+        账号维度的能力（含 `capsStale` 与逐项不支持原因）见 `CapabilityRow` 相关的矩阵/空间端点。
+        未知驱动 → 404 `CLOUD_NOT_FOUND`。
       parameters:
         - $ref: "#/components/parameters/DriveId"
       responses:
@@ -1712,11 +1749,20 @@ paths:
       tags: [sync]
       summary: 暂停全部同步（【评审 P0-03 整改】FR-81 全局开关的契约载体）
       description: |
-        暂停**所有**同步盘（等价于对每个根调用 `POST /sync-roots/{id}/pause`，但为原子操作）。
-        语义：① 不再派发新的同步动作；② 进行中的传输任务按「当前分片完成」后挂起
-        （不丢位图，可续传）；③ `pendingCount` 为**尚未处理的待同步条数**
-        （`sync_state` 中 `pending_upload`/`pending_download`/`uploading`/`downloading` 之和），
-        UI-4 横幅「剩余待处理 N 项」直接读该字段。
+        暂停**所有可暂停的**同步盘。语义：① 不再派发新的同步动作（调度器每轮重读
+        `sync_roots`，遇到 `state != active` 直接跳过，故落库即生效，无需额外通知）；
+        ② 进行中的传输任务按「当前分片完成」后挂起（不丢位图，可续传）；
+        ③ `pendingCount` 为**尚未处理的待同步条数**（`sync_state` 中
+        `pending_upload`/`pending_download`/`uploading`/`downloading` 之和），
+        UI-4 横幅「剩余待处理 N 项」直接读该字段（一次全库 GROUP BY，COUNT 失败按 0 处理、
+        不阻断暂停）。
+
+        **只动 `active` 的盘**：已因**其他原因**暂停的盘（用户单停 `pausedBy=user` /
+        驱动降级 `pausedBy=driver`）保持原有 `pausedBy` 不变，也不计入 `pausedRoots`。
+        把用户暂停改写成 `global` 的后果是 `resume-all` 会把用户明确要停的盘放开，
+        而这类「覆盖用户意图」的错事后从库里也看不出来。
+
+        `pausedRoots` 按 **rootId 升序**返回（`string` 排序，便于 UI 稳定渲染与对账）。
       responses:
         "200":
           description: OK
@@ -1730,18 +1776,32 @@ paths:
                       data:
                         type: object
                         properties:
+                          paused:
+                            type: integer
+                            description: 本次被暂停的盘数（= `pausedRoots.length`，UI 横幅「已暂停 N 个盘」直接读）
                           pausedRoots:
                             type: array
-                            description: 已被暂停的同步盘 ID 列表
+                            description: 本次被暂停的同步盘 ID 列表（升序；不含此前已暂停的盘）
                             items: { type: string }
-                          pendingCount: { type: integer, description: 剩余待处理条数 }
-                          pausedAt: { type: integer, format: int64 }
+                          pendingCount: { type: integer, description: 剩余待处理条数（全库口径） }
+                          pausedAt: { type: integer, format: int64, description: 本次暂停时刻（Unix 毫秒） }
 
   /sync/resume-all:
     post:
       tags: [sync]
-      summary: 恢复全部同步（【评审 P0-03 整改】）
-      description: 与 `POST /sync/pause-all` 对称。只恢复因全局开关而暂停的根；用户单独暂停的根**不**被批量恢复（`pausedBy` 字段区分）。
+      summary: 恢复全部同步（只恢复「被全局暂停」的盘）
+      description: |
+        与 `POST /sync/pause-all` 对称，但恢复范围**严格受限**：**只恢复 `pausedBy=global` 的盘**。
+        `pausedBy=user`（用户单独暂停）与 `pausedBy=driver`（驱动降级暂停）的盘**一个都不动**，
+        一律计入 `skipped`——这是数据取舍级的硬约束：全局开关是「临时歇一下」，
+        不能变成「替用户撤销他自己的暂停」。
+        **这是本端点最容易被误解的地方**：用户点了「恢复全部」并不意味着所有盘都会跑起来。
+        UI 文案请用「恢复因全局暂停的盘」，并展示 `skipped` 数量（如「3 个盘因你单独暂停而保持停止」）。
+
+        `state != paused` 的盘（active / reconciling / error）不参与批量恢复，也**不计入** `skipped`
+        （`skipped` 只统计「处于 paused 但不是 global」的盘）。
+        `pausedAt` 当前**未持久化**「本次暂停时刻」，实现按契约恒返回 `0`；需要精确时间时
+        以 `GET /sync-roots` 各盘的 `pausedBy` + 本地记录为准。
       responses:
         "200":
           description: OK
@@ -1755,11 +1815,21 @@ paths:
                       data:
                         type: object
                         properties:
+                          resumed:
+                            type: integer
+                            description: 本次被恢复的盘数（= `resumedRoots.length`）
+                          skipped:
+                            type: integer
+                            description: |
+                              处于 `paused` 但 `pausedBy != global` 的盘数（**未被恢复**）。
+                              含用户单独暂停（`user`）、驱动降级暂停（`driver`）与来源不明者——
+                              实现一律跳过。UI 必须把这个数字展示出来，否则用户会以为「全恢复了」。
                           resumedRoots:
                             type: array
+                            description: 本次被恢复的同步盘 ID 列表（升序）
                             items: { type: string }
-                          pendingCount: { type: integer }
-                          pausedAt: { type: integer, format: int64, description: 本次恢复对应的暂停时刻，无则为 0 }
+                          pendingCount: { type: integer, description: 剩余待处理条数（全库口径） }
+                          pausedAt: { type: integer, format: int64, description: 恒为 0（本次暂停时刻未持久化） }
 
   /sync-roots:
     get:
@@ -2190,20 +2260,32 @@ paths:
   /sync-roots/{syncRootId}/pause:
     post:
       tags: [sync]
-      summary: 暂停同步
+      summary: 暂停单个同步盘（`pausedBy=user`）
+      description: |
+        落库即生效：`sync_roots.state` 置 `paused` + `pausedBy=user`，调度器下一轮 tick
+        遇到 `state != active` 直接跳过，因此不需要额外通知调度器。
+        与 `POST /sync/pause-all` 的差别就在 `pausedBy`：本端点是**用户单停**，
+        `resume-all` **不会**把它放开（见 `/sync/resume-all` 的 `skipped`）。
+        **不存在的 id 返回 404 而非 200**（静默成功会让前端误以为暂停生效）。
+        暂停**不清错误面**：`errorDetail` 原样保留，恢复正常后由对账/传输重新填充。
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       responses:
         "200": *taskStateResp
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sync-roots/{syncRootId}/resume:
     post:
       tags: [sync]
-      summary: 恢复同步
+      summary: 恢复单个同步盘（`state=active`，`pausedBy=none`）
+      description: |
+        只清暂停态（`state=active` + `pausedBy=none`），**不越权猜测**「上一条错误是否已消失」——
+        错误面由下一轮对账/传输重新填充。因此本端点对 `error` 态的盘也可以用（等于「再试一次」）。
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       responses:
         "200": *taskStateResp
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sync-roots/{syncRootId}/reconcile:
     post:
@@ -2414,16 +2496,37 @@ paths:
     get:
       tags: [sync]
       summary: 条目同步状态列表（含状态计数徽标）
+      description: |
+        **三种取数形态（互斥，按参数具体度）**：
+        1. `path` 非空 → 单条精确取，**必须同时给 `syncRootId`**（否则无法定位，400）；
+           该形态无游标语义，`nextCursor=""`、`hasMore=false`；
+        2. `syncRootId` 非空 → 该盘游标分页（游标是 `rel_path`）；
+        3. 两者都不给 → **跨全部盘**，按 `rootId` 升序合并分页（复合游标，见下）。
+        `counts` 恒为**本次查询作用域内**的状态分布：单盘形态 = 该盘；跨盘形态 = 全库；
+        `path` 形态也回该盘全量计数（便于 UI 同屏渲染徽标）。11 态**全量输出、缺的补 0**，
+        不输出内部态 `StateUnset`（`""`，历史行遗留，出现在枚举外会让 UI 渲染出不存在的徽标）。
+
+        **跨盘游标格式：`rootId|relPath`**（不是不透明串，调用方可自行构造）。
+        分隔符用 `|` 是刻意的：Windows 路径里 `|` 属非法字符，因此**第一次出现的位置即字段边界**，
+        `relPath` 里不会误切。续读语义 = 「从该盘该路径**之后**继续，其余盘从各自头部开始」，
+        盘边界既不重复也不跳盘；`hasMore` 用「多取一行」判定（不做二次 COUNT——COUNT 与分页
+        不同源，并发写入时会给出自相矛盾的 `hasMore`）。
+
+        与 `GET /sync-roots/{id}/states` 的分工（**刻意并存，不合并**）：
+        后者是**按盘**状态页（带 `needsDownload`/`downloadDstPath` 展示字段、游标是 `rel_path`），
+        UI 盘详情页在用；本端点是**跨盘 + 计数徽标**视图。
       parameters:
         - name: syncRootId
           in: query
+          description: 限定单个同步盘；省略 = 跨全部盘
           schema: { type: string }
         - name: state
           in: query
-          description: 按同步状态过滤（11 态，【评审 P3-02 整改】引用 SyncStateEnum）
+          description: 按同步状态过滤（11 态，【评审 P3-02 整改】引用 SyncStateEnum）；非法值 400
           schema: { $ref: "#/components/schemas/SyncStateEnum" }
         - name: path
           in: query
+          description: 单条精确取的同步盘内相对路径；**必须同时给 `syncRootId`**
           schema: { type: string }
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
@@ -2443,13 +2546,35 @@ paths:
                           items: { type: array, items: { $ref: "#/components/schemas/SyncEntry" } }
                           counts:
                             type: object
+                            description: 11 态全量计数（缺的补 0；跨盘形态为全库口径）
                             additionalProperties: { type: integer }
-                          nextCursor: { type: string }
+                          nextCursor:
+                            type: string
+                            description: 下一页游标；空串表示没有下一页。跨盘形态格式为 `rootId|relPath`
+                          hasMore:
+                            type: boolean
+                            description: 等价于 `nextCursor != ""`；显式回显是为了让前端不必猜
+        "400":
+          description: "`PARAM_INVALID`：非法 `state` / `path` 形态缺 `syncRootId` / 非法游标（应为 `rootId|relPath`）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sync-entries/{nodeId}/retry:
     post:
       tags: [sync]
-      summary: 单条重试
+      summary: 单条重试（按「方向 + 本地是否有内容」推导目标任务态）
+      description: |
+        **不是**把状态直接置成 `synced`（那是谎报：内容还没同步）。做法是按两个事实推导：
+        ①同步盘方向是否允许上传/下载；②本地 `os.Stat` 是否真的命中该 `relPath`。
+        结果只会是 `pending_upload` / `pending_download`——随后由状态机与对账算到真实状态。
+        `cloud_only` 且允许下载的条目固定推导为 `pending_download`（与本地是否存在无关）。
+
+        **幂等**：已在待办/在飞/已完成/待删除决定的行（`pending_upload`/`pending_download`/
+        `uploading`/`downloading`/`synced`/`pending_delete`）原样返回当前 `state`，
+        不报错、不重复制造任务。落库时**清空错误面**（`errorCode`/`errorDetail`），
+        否则 UI 会在用户点了「重试」之后继续显示上一次的失败原因。
       parameters:
         - name: nodeId
           in: path
@@ -2457,11 +2582,16 @@ paths:
           schema: { type: integer, format: int64 }
       responses:
         "200": *taskStateResp
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sync-entries/{nodeId}/ignore:
     post:
       tags: [sync]
-      summary: 忽略该条目
+      summary: 忽略该条目（终态，直到用户取消忽略）
+      description: |
+        置 `ignored` 并清错误面。`ignored` 是 11 态里的**现有值**，不新造状态。
+        忽略是终态（直到 `unignore`），对账不再对该条目派发动作。
+        对已是 `ignored` 的行幂等。
       parameters:
         - name: nodeId
           in: path
@@ -2469,11 +2599,20 @@ paths:
           schema: { type: integer, format: int64 }
       responses:
         "200": *taskStateResp
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sync-entries/{nodeId}/unignore:
     post:
       tags: [sync]
-      summary: 取消忽略
+      summary: 取消忽略（按事实重新排一次待办，不是置「已同步」）
+      description: |
+        **不置 `idle`/`synced`**：11 态里没有 `idle`（`SubIdle` 是**传输子态**，不是同步态），
+        而置 `synced` 是谎报。正确做法是**按「方向 + 本地是否有内容」推导到
+        `pending_upload` 或 `pending_download`**，语义是「等下一轮对账把它算到真实状态」——
+        与 `retry` 共用同一套推导（`pending_upload` 条件：方向允许上传且本地命中；
+        否则 `pending_download`；`cloud_only` 且允许下载固定为 `pending_download`）。
+        **幂等**：对非 `ignored` 的行原样返回当前 `state`，不做任何写入
+        （用户重复点「取消忽略」不该把一条 `synced` 行打回待办）。
       parameters:
         - name: nodeId
           in: path
@@ -2481,20 +2620,40 @@ paths:
           schema: { type: integer, format: int64 }
       responses:
         "200": *taskStateResp
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /conflicts:
     get:
       tags: [sync]
-      summary: 冲突列表
+      summary: 冲突列表（游标分页，可跨盘）
       description: |
-        **实现状态：M3 待实现**
+        **第十九轮回写更正（2026-11-26）**：`data` 此前写成裸数组，实际返回
+        `{items, nextCursor, hasMore}` —— **实现对、契约错**。理由：本条最初没有
+        `cursor`/`limit`，而冲突可能积累到需要分页的量；`GET /sync-entries` 早已是 items 包装，
+        两个列表接口**必须同形**，否则前端要写两套取数逻辑。
+
+        **`syncRootId` 可省略**：省略时跨**全部**盘查询（代价是 `idx_conflicts_open`
+        的复合索引前缀失效、走全表扫描——但冲突总量天然小，可接受）；给了则先校验盘存在，
+        不存在返回 **404**（静默空列表会把「ID 打错字」包装成「没有冲突」，排查成本远高于一次 404）。
+
+        元素带 **`syncRootId`**（`model.ConflictRecord` 里该字段标了 `json:"-"`，本端点单独覆盖）——
+        跨盘列表必须带上，否则前端拿到一行 open 冲突却不知道属于哪个盘，裁决请求也无从发起。
+
+        裁决不在这里，仍走 **`POST /sync-roots/{syncRootId}/conflicts/resolve`**
+        （body `{relPath, resolution}`，按盘内相对路径裁决）。
       parameters:
         - name: syncRootId
           in: query
+          description: 限定单个同步盘；**省略 = 跨全部盘**（此时走全表扫描）
           schema: { type: string }
         - name: state
           in: query
+          description: |
+            冲突状态筛选，**缺省 `open`**。非法值返回 400 `PARAM_INVALID`，
+            **绝不静默降级成 open**（那会让「筛 resolved 却看到 open 行」这种数据错乱无从发现）。
           schema: { type: string, enum: [open, resolved, ignored], default: open }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
       responses:
         "200":
           description: OK
@@ -2506,8 +2665,17 @@ paths:
                   - type: object
                     properties:
                       data:
-                        type: array
-                        items: { $ref: "#/components/schemas/Conflict" }
+                        type: object
+                        properties:
+                          items: { type: array, items: { $ref: "#/components/schemas/Conflict" } }
+                          nextCursor: { type: string, description: 空串表示没有下一页 }
+                          hasMore: { type: boolean, description: 等价于 `nextCursor != ""` }
+        "400":
+          description: "`PARAM_INVALID`：非法 `state`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /conflicts/{conflictId}/resolve:
     post:
@@ -2524,7 +2692,9 @@ paths:
         `GET /sync-roots/{id}/states`（`state=conflict`）或 `GET /conflicts`（`syncRootId=…`）
         换出 `relPath` 再调用；M3 落地时两端口径需保持一致（同一 `ConflictResolution` 枚举），
         避免出现「按 id 能裁、按路径不能裁」的双实现。
-        本契约**保留不删**（SRS `FR-35` 冲突检测与解决），`GET /conflicts` 列表端点的 M3 状态见其自身说明。
+        本契约**保留不删**（SRS `FR-35` 冲突检测与解决）。
+        **注**：列表端点 `GET /conflicts` **已实现**（游标分页，元素含 `id` 与 `relPath`），
+        所以本条缺的只是「把 id 直接交给服务端」这一步，取数不受影响。
       parameters:
         - name: conflictId
           in: path
@@ -3212,7 +3382,20 @@ paths:
   /drivers/{driveId}:
     get:
       tags: [accounts]
-      summary: 驱动详情（含来源与许可证、准入结论、分级、风险等级）
+      summary: 驱动详情（**与 `GET /drivers` 的列表元素同形**：`CatalogDriver`）
+      description: |
+        返回该驱动的目录行（`CatalogDriver`）——**与 `GET /drivers` 的 `drivers[]` 元素完全同形**，
+        前端可以复用同一个渲染组件与类型。
+        **第十九轮回写更正（2026-11-26）**：本端点此前声明 `data` 为 `DriverDetail`，
+        而实现返回的是 `CatalogDriver`，两者字段并不等价——`DriverDetail` 独有的
+        `docsUrl`、`riskNote`、`admission{}`（FR-1J 八项准入结论）、
+        `breakerState`、`panicCount` 目前**不由本端点返回**（实现 `handleGetDriver` 直接复用
+        目录查询并按 `driveId` 命中）。按「实现对、契约错」改为 `CatalogDriver`，
+        `DriverDetail` schema **保留不删**（FR-1J 的准入报告是 SRS 已承诺能力，
+        该扩展字段集的落地状态见 SDD §12.2.1 的驱动相关行）。
+        熔断相关状态当前可从 `POST /drivers/{driveId}/reset-breaker` 的响应或
+        `503 DriverPanic` 的 `data` 读到。
+        **未知驱动 → 404 `CLOUD_NOT_FOUND`**（不新造「驱动未知」码，见 §12.1）。
       parameters:
         - $ref: "#/components/parameters/DriveId"
       responses:
@@ -3225,7 +3408,7 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { $ref: "#/components/schemas/DriverDetail" }
+                      data: { $ref: "#/components/schemas/CatalogDriver" }
         "404": { $ref: "#/components/responses/NotFound" }
 
   /drivers/{driveId}/reset-breaker:
@@ -4270,25 +4453,42 @@ components:
 
     Conflict:
       type: object
+      description: |
+        冲突记录（`model.ConflictRecord` 直出 + 单独覆盖的 `syncRootId`）。
+        **第十九轮回写更正（2026-11-26）**：本 schema 此前把本地/云端元数据写成嵌套对象
+        `local:{mtime,size,hash}` / `cloud:{...}`，而实现是**扁平字段**
+        `localMtime/localSize/localHash` 与 `cloudMtime/cloudSize/cloudHash`，另带
+        `baseHash`/`strategy`/`resolution`/`resolvedAt` 四个契约里没有的字段。
+        **实现对、契约错**，本次按实现改为扁平（嵌套写法从未有任何实现产出过）。
+        `localHash`/`cloudHash`/`baseHash`/`keepCopyPath`/`resolution`/`resolvedAt` 为
+        `omitempty`：**无值时不出现该键**，客户端不要假设键恒在。
       properties:
         id: { type: string }
-        syncRootId: { type: string }
-        relPath: { type: string }
-        groupId: { type: string }
-        local:
-          type: object
-          properties:
-            mtime: { type: integer, format: int64 }
-            size: { type: integer, format: int64 }
-            hash: { type: string, nullable: true }
-        cloud:
-          type: object
-          properties:
-            mtime: { type: integer, format: int64 }
-            size: { type: integer, format: int64 }
-            hash: { type: string, nullable: true }
-        keepCopyPath: { type: string, nullable: true }
+        syncRootId:
+          type: string
+          description: 所属同步盘（行模型里标了 `json:"-"`，列表端点在本层覆盖输出）
+        relPath: { type: string, description: 同步盘内相对路径（裁决时用它寻址） }
+        groupId: { type: string, description: 同一冲突产生的多行（原名 + 副本）归为一组 }
+        localMtime: { type: integer, format: int64 }
+        localSize: { type: integer, format: int64 }
+        localHash: { type: string, description: 省略 = 无哈希 }
+        cloudMtime: { type: integer, format: int64 }
+        cloudSize: { type: integer, format: int64 }
+        cloudHash: { type: string, description: 省略 = 无哈希 }
+        baseHash: { type: string, description: 上次同步的基线哈希（三方比对用；省略 = 无基线） }
+        keepCopyPath:
+          type: string
+          description: "`keep_both` 后本地副本的相对路径（省略 = 无副本）"
+        strategy:
+          type: string
+          enum: [keep_both, local_win, cloud_win, manual]
+          description: 产生该冲突时生效的冲突策略（`manual` = 24h 内 3 次冲突后强制降级）
         state: { type: string, enum: [open, resolved, ignored] }
+        resolution:
+          type: string
+          enum: [local_win, cloud_win, keep_both, ignore]
+          description: 裁决结果（省略 = 未裁决）
+        resolvedAt: { type: integer, format: int64, description: 裁决时刻（省略 = 未裁决） }
         createdAt: { type: integer, format: int64 }
 
     CacheStatus:
