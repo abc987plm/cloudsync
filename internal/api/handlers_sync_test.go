@@ -853,3 +853,130 @@ func TestSyncRootCreatePollIntervalFromGlobalSetting(t *testing.T) {
 		t.Fatalf("设置越界应回落 %d，got %d", SettingDefaultPollIntervalSec, got)
 	}
 }
+
+// ---- P0 十七轮：重绑同一云盘路径自动恢复回收站快照 ----
+
+// TestSyncRootCreateRestoresTrashSnapshot 端到端：本地已有上次解绑留下的
+// .cloudsync-trash\unbind-<ts>\（清单记录同一云端路径 + 同一账号）→ POST
+// /sync-roots 重绑后，文件必须回到本地根，且响应体带 localRestore 六字段。
+func TestSyncRootCreateRestoresTrashSnapshot(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+
+	acc, err := a.svc.Store().Accounts().Get(ctx, a.accID)
+	if err != nil {
+		t.Fatalf("读账号失败: %v", err)
+	}
+	local := filepath.Join(a.dir, "restore-rebind")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 造解绑快照（清单形态由 service 层定义，此处按 openapi 契约直接落 JSON）。
+	snap := filepath.Join(local, ".cloudsync-trash", "unbind-20260101-120000")
+	if err := os.MkdirAll(filepath.Join(snap, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ := json.Marshal(map[string]any{
+		"version": 1, "at": "2026-01-01T12:00:00Z",
+		"cloudRelPath": "restore-rebind", "driveId": acc.DriveID,
+		"alias": acc.Alias, "localPath": local,
+	})
+	if err := os.WriteFile(filepath.Join(snap, ".cloudsync-snapshot.json"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for rel, body := range map[string]string{"back.txt": "BACK", "sub/nested.txt": "NESTED"} {
+		p := filepath.Join(snap, filepath.FromSlash(rel))
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": "restore-rebind", "localPath": local,
+		"direction": "bidir",
+	})
+	data := a.mustStatus(rec, http.StatusCreated)
+	var created struct {
+		Root         model.SyncRoot `json:"root"`
+		LocalRestore struct {
+			Restored    int      `json:"restored"`
+			SkippedSame int      `json:"skippedSame"`
+			Renamed     int      `json:"renamed"`
+			Failed      []string `json:"failed"`
+			Skipped     bool     `json:"skipped"`
+			Reason      string   `json:"reason"`
+		} `json:"localRestore"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatalf("创建响应解析失败: %v %s", err, data)
+	}
+	if created.LocalRestore.Restored != 2 || created.LocalRestore.Skipped {
+		t.Fatalf("应恢复 2 个文件且未跳过: %+v", created.LocalRestore)
+	}
+	// 文件真的回到本地根（含子目录）。
+	if b, rerr := os.ReadFile(filepath.Join(local, "back.txt")); rerr != nil || string(b) != "BACK" {
+		t.Fatalf("back.txt 未恢复: %v %q", rerr, b)
+	}
+	if b, rerr := os.ReadFile(filepath.Join(local, "sub", "nested.txt")); rerr != nil || string(b) != "NESTED" {
+		t.Fatalf("sub/nested.txt 未恢复: %v %q", rerr, b)
+	}
+	// 快照（含清单）被消费完毕 → 目录清理（只删空目录）。
+	if _, serr := os.Stat(snap); !os.IsNotExist(serr) {
+		t.Fatal("恢复完毕的空快照目录应被清理")
+	}
+}
+
+// TestSyncRootCreateSkipsRestoreForDifferentCloud 重绑到不同云盘路径 → localRestore
+// 报 skipped + different_cloud_path，且**一个文件都不动**（防数据污染）。
+func TestSyncRootCreateSkipsRestoreForDifferentCloud(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+	acc, err := a.svc.Store().Accounts().Get(ctx, a.accID)
+	if err != nil {
+		t.Fatalf("读账号失败: %v", err)
+	}
+	local := filepath.Join(a.dir, "restore-other")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snap := filepath.Join(local, ".cloudsync-trash", "unbind-20260101-120000")
+	if err := os.MkdirAll(snap, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ := json.Marshal(map[string]any{
+		"version": 1, "at": "2026-01-01T12:00:00Z",
+		"cloudRelPath": "some-old-path", "driveId": acc.DriveID,
+		"alias": acc.Alias, "localPath": local,
+	})
+	if err := os.WriteFile(filepath.Join(snap, ".cloudsync-snapshot.json"), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(snap, "leak.txt"), []byte("LEAK"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": "new-target", "localPath": local,
+		"direction": "bidir",
+	})
+	data := a.mustStatus(rec, http.StatusCreated)
+	var created struct {
+		LocalRestore struct {
+			Restored int    `json:"restored"`
+			Skipped  bool   `json:"skipped"`
+			Reason   string `json:"reason"`
+		} `json:"localRestore"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatalf("创建响应解析失败: %v %s", err, data)
+	}
+	if !created.LocalRestore.Skipped || created.LocalRestore.Reason != "different_cloud_path" {
+		t.Fatalf("不同云路径应跳过并说明原因: %+v", created.LocalRestore)
+	}
+	if created.LocalRestore.Restored != 0 {
+		t.Fatalf("不同云路径不得恢复任何文件: %+v", created.LocalRestore)
+	}
+	if _, serr := os.Stat(filepath.Join(local, "leak.txt")); !os.IsNotExist(serr) {
+		t.Fatal("不同云路径绝不能让旧文件出现在新盘根目录（第 11 轮数据污染）")
+	}
+}

@@ -75,6 +75,14 @@ func (s *settingsBackend) Items(_ context.Context) ([]api.SettingItem, error) {
 			Scope:       "global",
 		},
 		{
+			Key:         api.SettingKeyRestoreTrashOnRebind,
+			Value:       s.restoreTrashOnRebind(context.Background()),
+			Type:        "bool",
+			Default:     true,
+			Description: "重绑同步盘时自动恢复回收站快照：仅当重绑到**同一云盘路径且同一账号**时，把上次解绑时移入 .cloudsync-trash 的未跟踪文件放回并随对账上传；云盘路径/账号不同一律不恢复（防数据污染）。关闭则该目录原地保留。",
+			Scope:       "global",
+		},
+		{
 			Key:         api.SettingKeyPollIntervalSec,
 			Value:       s.pollIntervalSec(context.Background()),
 			Type:        "int",
@@ -145,6 +153,19 @@ func (s *settingsBackend) Patch(ctx context.Context, patch map[string]any) (
 				return nil, nil, model.E(model.CodeParamInvalid, "%s 必须为 true", k)
 			}
 			applied[k] = s.ctl.Reprobe(ctx) // 回显新探测结论
+		case api.SettingKeyRestoreTrashOnRebind:
+			// 重绑恢复开关（P0 十七轮）：KV 持久化，重绑时读（默认 true）。
+			b, ok := v.(bool)
+			if !ok {
+				return nil, nil, model.E(model.CodeParamInvalid, "%s 必须是布尔值", k)
+			}
+			if s.store == nil || s.store.Settings() == nil {
+				return nil, nil, model.E(model.CodeSysInternal, "settings 存储未装配")
+			}
+			if err := s.store.Settings().Set(ctx, k, "global", strconv.FormatBool(b)); err != nil {
+				return nil, nil, err
+			}
+			applied[k] = b
 		case api.SettingKeyPollIntervalSec:
 			// 全局同步周期（秒）：必须是整数；越界（10~3600）按默认值保存并留痕，
 			// 不让一个笔误把云端收敛彻底关掉（默认 90s 始终可用）。
@@ -235,6 +256,22 @@ func toIntValue(v any) (int, bool) {
 		return i, true
 	}
 	return 0, false
+}
+
+// restoreTrashOnRebind 读取"重绑恢复回收站快照"开关（默认 true）。
+func (s *settingsBackend) restoreTrashOnRebind(ctx context.Context) bool {
+	if s.store == nil || s.store.Settings() == nil {
+		return true
+	}
+	v, err := s.store.Settings().Get(ctx, api.SettingKeyRestoreTrashOnRebind, "global")
+	if err != nil || v == "" {
+		return true
+	}
+	b, perr := strconv.ParseBool(v)
+	if perr != nil {
+		return true
+	}
+	return b
 }
 
 // unbindPurge 读取解绑清理开关（默认 true）。

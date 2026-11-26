@@ -46,6 +46,9 @@ const (
 	SettingKeyInlineDownloadMaxMB = "sync.l1.inline_download_max_mb"
 	// SettingKeyUnbindPurgeLocal 是解绑时清空本地目录开关（P0 十五轮，默认 true）。
 	SettingKeyUnbindPurgeLocal = "sync.unbind_purge_local"
+	// SettingKeyRestoreTrashOnRebind 是"重绑同一云盘路径时恢复回收站快照"
+	// 开关（P0 十七轮，默认 true）。关闭后重绑不动 .cloudsync-trash。
+	SettingKeyRestoreTrashOnRebind = "sync.restore_trash_on_rebind"
 	// SettingKeyPollIntervalSec 是全局同步周期（秒，P0 十六轮，默认 300）：
 	// 建盘时未显式指定 pollInterval 的同步盘按该值周期对账（云端变化收敛；
 	// 本地变化仍走 USN 实时通道）。改设置即时生效（调度器每轮重读）。

@@ -155,3 +155,49 @@ func TestPollIntervalSettingHotRead(t *testing.T) {
 		t.Fatalf("脏数据应回落默认 %d，got %d", api.SettingDefaultPollIntervalSec, v)
 	}
 }
+
+// TestRestoreTrashSettingRoundTrip 重绑恢复开关（P0 十七轮）：默认 true，
+// PATCH false 后落库并可回读（重绑时 service 层读同一个键）。
+func TestRestoreTrashSettingRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	backend, db := newSettingsTestBackend(t)
+
+	items, err := backend.Items(ctx)
+	if err != nil {
+		t.Fatalf("Items 失败: %v", err)
+	}
+	item := settingItem(t, items, api.SettingKeyRestoreTrashOnRebind)
+	if item.Type != "bool" {
+		t.Fatalf("类型应为 bool，got %s", item.Type)
+	}
+	if v, ok := item.Value.(bool); !ok || !v {
+		t.Fatalf("默认应为 true，got %#v", item.Value)
+	}
+
+	applied, _, err := backend.Patch(ctx, map[string]any{
+		api.SettingKeyRestoreTrashOnRebind: false,
+	})
+	if err != nil {
+		t.Fatalf("PATCH 失败: %v", err)
+	}
+	if v, ok := applied[api.SettingKeyRestoreTrashOnRebind].(bool); !ok || v {
+		t.Fatalf("applied 应回显 false，got %#v", applied[api.SettingKeyRestoreTrashOnRebind])
+	}
+	if raw, _ := db.Settings().Get(ctx, api.SettingKeyRestoreTrashOnRebind, "global"); raw != "false" {
+		t.Fatalf("应落库 false，got %q", raw)
+	}
+	items, err = backend.Items(ctx)
+	if err != nil {
+		t.Fatalf("Items 失败: %v", err)
+	}
+	if v, _ := settingItem(t, items, api.SettingKeyRestoreTrashOnRebind).Value.(bool); v {
+		t.Fatal("Items 应回显 false")
+	}
+
+	// 非布尔 → PARAM_INVALID。
+	if _, _, err := backend.Patch(ctx, map[string]any{
+		api.SettingKeyRestoreTrashOnRebind: "yes",
+	}); model.CodeOf(err) != model.CodeParamInvalid {
+		t.Fatalf("非布尔应 PARAM_INVALID，got %v", err)
+	}
+}

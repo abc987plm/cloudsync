@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/cloudsync/drive/internal/model"
@@ -32,7 +33,8 @@ func newUnbindFixture(t *testing.T) (*Service, *sqlite.DB, *model.SyncRoot) {
 		t.Fatal(err)
 	}
 	localRoot := t.TempDir()
-	root := &model.SyncRoot{ID: "r1", AccountID: "acc1", LocalPath: localRoot,
+	root := &model.SyncRoot{ID: "r1", AccountID: "acc1", CloudRelPath: "Docs",
+		LocalPath: localRoot,
 		Direction: model.DirBidir, DeletePolicy: model.DeleteMirror, State: model.SyncRootActive}
 	if err := db.SyncRoots().Create(ctx, root); err != nil {
 		t.Fatal(err)
@@ -191,5 +193,51 @@ func TestNoCleanupOnCascadeDelete(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(local, "data.txt")); serr != nil {
 		t.Fatal("账号级联删除绝不能动本地文件")
+	}
+}
+
+// TestUnbindWritesTrashSnapshotManifest 解绑时回收站快照必须带来源清单
+// （P0 十七轮）：重绑恢复靠它判定"同源"，清单缺失就退化成"永不恢复"。
+func TestUnbindWritesTrashSnapshotManifest(t *testing.T) {
+	svc, _, root := newUnbindFixture(t)
+	ctx := context.Background()
+	local := root.LocalPath
+	// 一个未跟踪文件 → 会被移入 .cloudsync-trash\unbind-<ts>\。
+	if err := os.WriteFile(filepath.Join(local, "mine.txt"), []byte("MINE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := svc.UnbindSyncRoot(ctx, root.ID)
+	if err != nil {
+		t.Fatalf("解绑失败: %v", err)
+	}
+	if rep.Trashed != 1 {
+		t.Fatalf("未跟踪文件应进回收站: %+v", rep)
+	}
+
+	trashBase := filepath.Join(local, unbindTrashDir)
+	entries, derr := os.ReadDir(trashBase)
+	if derr != nil || len(entries) != 1 {
+		t.Fatalf("应有一个快照目录: err=%v n=%d", derr, len(entries))
+	}
+	snap := filepath.Join(trashBase, entries[0].Name())
+	if !strings.HasPrefix(entries[0].Name(), "unbind-") {
+		t.Fatalf("快照目录名应为 unbind-<ts>: %s", entries[0].Name())
+	}
+	manifest, merr := readTrashSnapshotManifest(snap)
+	if merr != nil {
+		t.Fatalf("快照清单应可解析: %v", merr)
+	}
+	if manifest.CloudRelPath != "Docs" {
+		t.Fatalf("清单 cloudRelPath 应为 Docs，got %q", manifest.CloudRelPath)
+	}
+	if manifest.DriveID != "mock" || manifest.Alias != "a1" {
+		t.Fatalf("清单账号指纹不符: drive=%q alias=%q", manifest.DriveID, manifest.Alias)
+	}
+	if manifest.Version != trashSnapshotVersion || manifest.At == "" {
+		t.Fatalf("清单版本/时间戳不符: %+v", manifest)
+	}
+	// 未跟踪文件本身也在快照里（与清单同目录）。
+	if _, serr := os.Stat(filepath.Join(snap, "mine.txt")); serr != nil {
+		t.Fatalf("快照里应有被移入的文件: %v", serr)
 	}
 }

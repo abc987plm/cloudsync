@@ -78,7 +78,20 @@ func (s *Service) UnbindSyncRoot(ctx context.Context, id string) (*UnbindCleanup
 		}
 		cursor = next
 	}
-	localRoot := root.LocalPath
+
+	// 账号信息（P0 十七轮）：快照清单要记 driveId/alias，重绑时据此判定"同源"
+	// ——防"换账号重绑到同一路径"把旧账号文件灌进新账号（第 11 轮踩过的坑）。
+	// 读不到只 WARN：清单仍会写（缺 driveId 时恢复端按 cloudRelPath 判定）。
+	var acc *model.Account
+	if s.opt.Store.Accounts() != nil {
+		a, aerr := s.opt.Store.Accounts().Get(ctx, root.AccountID)
+		if aerr != nil {
+			slog.Default().Warn("sync.unbind.account_unavailable",
+				"root", id, "account", root.AccountID, "err", aerr.Error())
+		} else {
+			acc = a
+		}
+	}
 
 	// ---- 2. 删库（顺序不变：状态行 → 冲突 → 根行；失败即中断）----
 	if _, derr := s.opt.Store.SyncStates().DeleteByRoot(ctx, id); derr != nil {
@@ -97,7 +110,7 @@ func (s *Service) UnbindSyncRoot(ctx context.Context, id string) (*UnbindCleanup
 	}
 
 	// ---- 3. 本地清理 ----
-	rep := s.purgeLocalAfterUnbind(ctx, localRoot, rows)
+	rep := s.purgeLocalAfterUnbind(ctx, root, acc, rows)
 	return &rep, nil
 }
 
@@ -114,9 +127,12 @@ func (s *Service) unbindPurgeEnabled(ctx context.Context) bool {
 }
 
 // purgeLocalAfterUnbind 执行本地清理（清单内删除 + 未跟踪进回收站 + 空目录回收）。
-func (s *Service) purgeLocalAfterUnbind(ctx context.Context, localRoot string,
-	rows []model.SyncStateRow) UnbindCleanupReport {
+//
+// acc 用于写快照清单的来源指纹（driveId/alias，P0 十七轮）；可为 nil。
+func (s *Service) purgeLocalAfterUnbind(ctx context.Context, root *model.SyncRoot,
+	acc *model.Account, rows []model.SyncStateRow) UnbindCleanupReport {
 
+	localRoot := root.LocalPath
 	out := UnbindCleanupReport{Failed: []string{}, KeptRoot: true}
 	if !localRootSafe(localRoot) {
 		out.Skipped = true
@@ -159,6 +175,24 @@ func (s *Service) purgeLocalAfterUnbind(ctx context.Context, localRoot string,
 	// ---- 3.2 未跟踪文件：移入回收站（可恢复）----
 	trashBase := filepath.Join(localRoot, unbindTrashDir,
 		"unbind-"+time.Now().Format("20060102-150405"))
+	// 快照清单（P0 十七轮）：必须在**移动第一个文件之前**落地，它是重绑时
+	// "是否同源（同云盘路径 + 同账号）"的唯一依据。惰性创建：没有未跟踪文件
+	// 时不留空回收站目录。写失败只 WARN，绝不阻断解绑。
+	snapshotReady := false
+	ensureSnapshot := func() error {
+		if snapshotReady {
+			return nil
+		}
+		if merr := os.MkdirAll(trashBase, 0o755); merr != nil {
+			return merr
+		}
+		snapshotReady = true
+		if werr := writeTrashSnapshotManifest(trashBase, root, acc); werr != nil {
+			slog.Default().Warn("sync.unbind.snapshot_manifest_failed",
+				"snapshot", trashBase, "err", werr.Error())
+		}
+		return nil
+	}
 	var untrackedDirs []string
 	werr := filepath.WalkDir(localRoot, func(abs string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -184,6 +218,11 @@ func (s *Service) purgeLocalAfterUnbind(ctx context.Context, localRoot string,
 			return nil // 受管文件已在上一步处理
 		}
 		dst := filepath.Join(trashBase, filepath.FromSlash(rel))
+		if serr := ensureSnapshot(); serr != nil {
+			out.Failed = append(out.Failed, rel)
+			slog.Default().Warn("sync.unbind.purge_snapshot_failed", "err", serr.Error())
+			return nil
+		}
 		if merr := os.MkdirAll(filepath.Dir(dst), 0o755); merr != nil {
 			out.Failed = append(out.Failed, rel)
 			return nil

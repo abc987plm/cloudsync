@@ -599,6 +599,11 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 回收站快照恢复（P0 十七轮）：**同步**执行在首次对账与实时监听之前——
+	// 恢复出来的文件会被随后的全量对账当作"仅本地"正常上传。仅在重绑到
+	// **同一云盘路径且同一账号**时恢复（service 层按快照清单比对，防数据污染）。
+	localRestore := s.restoreTrashOnRebind(draft)
+
 	// 首次对账异步触发（验收②：创建到对账开始 ≤3s——本进程内起 goroutine
 	// 无调度延迟；报告落 settings KV 供观测）。
 	go s.runFirstReconcile(draft.ID)
@@ -608,9 +613,31 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 	// 本地放文件很久都不同步，只能等周期对账）。
 	s.startWatching(s.serviceContext(), draft)
 
+	// openapi：localRestore 与解绑的 localCleanup 平级（P0 十七轮增量字段）。
 	writeJSONStatus(w, r, http.StatusCreated, map[string]any{
-		"root": draft, "impact": preview,
+		"root": draft, "impact": preview, "localRestore": localRestore,
 	})
+}
+
+// restoreTrashOnRebind 执行重绑恢复并留日志（失败不影响建盘：降级为 WARN）。
+//
+// 返回恒非 nil（响应体直接回显 6 字段），异常路径由 report.Skipped/Reason 表达。
+func (s *Server) restoreTrashOnRebind(root *model.SyncRoot) *service.RestoreReport {
+	rep, err := s.svc.RestoreTrashSnapshot(s.serviceContext(), root)
+	if err != nil {
+		s.opt.Logger.Warn("sync.rebind.restore_failed",
+			"root", root.ID, "err", err.Error())
+		return &service.RestoreReport{Failed: []string{}, Skipped: true, Reason: "error"}
+	}
+	s.opt.Logger.Info("sync.rebind.restore_done",
+		"root", root.ID,
+		"restored", rep.Restored,
+		"skippedSame", rep.SkippedSame,
+		"renamed", rep.Renamed,
+		"failed", len(rep.Failed),
+		"skipped", rep.Skipped,
+		"reason", rep.Reason)
+	return rep
 }
 
 // handleDirectionPreview 处理 syncRootId 分支：切换方向预览（只读）。
