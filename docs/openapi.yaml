@@ -87,6 +87,28 @@ info:
       `Capability` 增可选 `supportedDeltaKinds`。
       **破坏性说明**：删除的确认类错误码与 428→403 均发生在 1.x 未发布阶段（T-09 未开工），
       对 1.0.0 客户端无兼容问题。
+      **第十九轮回写（2026-11-26，契约 ↔ 实现对齐）**：本轮**只动文书、不动代码**，目的是让
+      「契约里声明了，但用户点了会撞 404」变成**显式可查**的状态，而不是隐蔽缺口。实测基线：
+      契约 77 path / 88 操作，其中**仅 25 条 path 可达**、52 条零注册。
+      ①**补齐 7 个已实现但从未写进契约的端点**（`internal/api/server.go` + `handlers_sync.go` 实测注册）：
+      `POST /files/upload`（流式内容上传，202）、`GET /files/download`（流式转发字节流）、
+      `DELETE /files`（单文件删除，**204 无体**）、`POST /transfers`（建下载任务，202）、
+      `POST /sync-roots/{syncRootId}/conflicts/resolve`（按 relPath 裁决）、
+      `POST /accounts/{id}/test`（连接自检）、`GET /accounts/{id}/probe`（探测状态，与 POST 同路径）。
+      其中 `DELETE /files`、`POST /transfers`、`POST /accounts/{id}/test` 是**既有 path 追加操作**
+      或**新增 path**，故 `paths` 77→**81**、`operations` 88→**95**；另新增 1 个 schema
+      `AccountProbe`（探测状态视图，此前 `GET`/`POST /accounts/{id}/probe` 的响应体
+      在契约里根本没有类型可指），`schemas` 48→**49**。
+      ②**`/accounts/{id}/auth-probe` 更名并扩为 `/accounts/{id}/probe`**（含 `GET` + `POST`），
+      与实现注册一致；`trigger=after_user_verification` 的语义描述保留在 `POST` 上。
+      全文（SRS / SDD / 增量设计 / CONTRACT-DELTA）残留引用同步改名。
+      ③**新增「实现状态图例」段**（见「全局约定」之后）：无标记 = 已实现可直接调、
+      `**实现状态：M3 待实现**` = 契约已定但未注册路由、`**等价实现：<path>**` = 形状未实现但
+      能力经另一条路径可用；并显式列出**响应形状偏离 `Envelope`** 的端点（`DELETE /files` 204 无体、
+      `GET /files/download` 字节流）。④4 条「能力确实未实现」的端点（`/uploads`、`/downloads`、
+      `/files/delete` 批量、`/conflicts/{conflictId}/resolve`）**保留不删**（SRS 有 FR 依据），
+      改为标注状态 + 写明当前等价物。**非破坏性**：未删任何 path / 操作 / schema
+      （唯一 schema 变更是**新增** `AccountProbe`；`AuthProbeResult`、`SyncRootUpdate` 等保留不动）。
     - **1.2.0**：ADR-04 改判为「代码复用 + 整体 AGPL-3.0」（用户决定 D1），ADR-05 降级为
       「单进程内置 + 编译期裁剪」，OneDrive 移出 MVP（D3，P0 由 5 驱动降为 4）。
       **删除 3 个 path / 3 个操作**：`/drivers/{driveId}/install`（sidecar 安装语义消失）、
@@ -140,6 +162,43 @@ info:
       **不再**被 `GET /` 的 SPA 兜底吞成 `200 + text/html`（旧行为让调用方 `resp.ok===true` 却在
       JSON 解析处炸，排查成本极高）。**路径存在但方法不对**仍保持 **405 + `Allow` 头**（不得降级成
       404，否则调用方会以为接口被删）。UI 路径（`/`、`/drive`、`/settings`…）继续由 SPA 接管。
+
+    ## 实现状态图例（契约 ↔ 实现对齐，2026-11-26 实测）
+
+    本契约**同时**承载「已挂牌可直接调」与「已承诺待实现」两类端点，读者不该靠猜。
+    标记打在 **operation 级**（不是 path 级）：同一 path 的不同方法可以不同档——
+    例如 `/transfers` 的 `GET` 与 `POST` 都已实现，而 `/files/delete` 的**批量**语义仍在 M3，
+    单文件删除走同族的 `DELETE /files`。
+
+    | 标记（写在 `description` 首行） | 含义 | 能否直接调 |
+    |---|---|---|
+    | **无标记** | 路由已注册且挂有 handler，行为与本文一致 | ✅ 可直接调 |
+    | `**实现状态：M3 待实现**` | 契约已定、**当前未注册路由**，调用必得 404（`STORE_NOT_FOUND`，message `接口不存在: <METHOD> <PATH>`） | ❌ 调不通 |
+    | `**等价实现：<path>**` | 契约承诺的**形状**未实现，但同等能力经另一条**已实现**端点可用（标记内写明是哪条、请求体怎么填） | ⚠️ 改调等价端点 |
+
+    **计数（脚本实测，勿口算）**：`paths` **81** / `operations` **95** / `schemas` **49**；
+    其中**已实现（无标记）39**、**`等价实现` 1**（`POST /downloads`）、
+    **`M3 待实现` 46**、**并行实现中暂未打标 9**（见下条）。
+    56 个零注册操作里那 4 条「能力确实未实现但有 FR 依据」的（`/uploads`、`/downloads`、
+    `/files/delete` 批量、`/conflicts/{conflictId}/resolve`）**保留契约不删**——删契约等于悄悄
+    砍掉 SRS 已承诺的能力；改为逐条写明当前等价物或缺失原因。
+
+    **并行实现中、本次刻意不打标的 9 个操作**：`GET /sync-entries`、
+    `POST /sync-entries/{nodeId}/retry`、`POST /sync-entries/{nodeId}/ignore`、
+    `POST /sync-entries/{nodeId}/unignore`、`POST /sync-roots/{id}/pause`、
+    `POST /sync-roots/{id}/resume`、`POST /sync/pause-all`、`POST /sync/resume-all`、
+    `GET /drivers/{driveId}`。它们**当前同样未注册**，故「无标记」在这 9 条上
+    **不代表可用**；实现落地后统一回写标记（避免文档与代码互相追着改）。
+
+    **⚠️ 响应形状偏离统一 `Envelope` 的端点（客户端最容易踩，按 JSON 解析前先判状态码）：**
+    1. **`DELETE /files` → 204 且无响应体**。不是 `200 + {code,message,data}`；
+       按 Envelope 解析会直接抛「unexpected end of JSON input」。成功判据 = `resp.Status == 204`。
+    2. **`GET /files/download` → `application/octet-stream` 字节流**，响应头带
+       `Content-Disposition: attachment` 与（已知时）`Content-Length`；语义是浏览器「另存为」，
+       **没有** JSON 壳。错误（404/目录）在**流开始前**以 JSON 返回，因此判据是
+       `Content-Type` 是否以 `application/json` 开头。
+    3. `POST /files/upload`、`POST /transfers` → **202 Accepted**（Envelope 形态不变，
+       但状态码是 202 不是 200，客户端勿硬编 200）。
   license:
     name: AGPL-3.0-or-later
     url: https://www.gnu.org/licenses/agpl-3.0.html
@@ -201,6 +260,8 @@ paths:
     get:
       tags: [system]
       summary: 指标快照（传输/缓存/错误/驱动延迟）
+      description: |
+        **实现状态：M3 待实现**
       responses:
         "200":
           description: OK
@@ -218,6 +279,8 @@ paths:
       tags: [system]
       summary: 设置日志级别（DEBUG 30 分钟后自动降回 INFO）
       description: |
+        **实现状态：M3 待实现**
+
         【评审 P3-04 整改】枚举**不含 `TRACE`**：`TRACE` 属于编译期 tag 才可用的级别
         （需 `-tags trace` 构建，见 SDD §13.6），运行期不可设置。
       requestBody:
@@ -250,6 +313,8 @@ paths:
     post:
       tags: [system]
       summary: 生成诊断包（脱敏，不含文件内容与凭证明文）
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         content:
           application/json:
@@ -334,6 +399,8 @@ paths:
       tags: [events]
       summary: 签发 SSE 一次性令牌（【评审 P1-01 整改】；**后续任务实现，M1 未含**）
       description: |
+        **实现状态：M3 待实现**
+
         SSE 连接建立前的票据申请端点。**需要正常的 `X-CSD-Token` 鉴权**（与其它端点一致）。
         返回的 `streamToken` 仅可用于 `GET /events?streamToken=`，30 秒有效、单次使用、
         绑定客户端 IP + User-Agent 哈希。前端每次（重）连接前都必须重新申请。
@@ -401,6 +468,8 @@ paths:
     get:
       tags: [accounts]
       summary: 指定驱动的默认能力声明
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - $ref: "#/components/parameters/DriveId"
       responses:
@@ -651,6 +720,8 @@ paths:
     post:
       tags: [accounts]
       summary: 一键连通性诊断（DNS/TLS/认证/配额/读写，每项 8s 超时）
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - $ref: "#/components/parameters/AccountId"
       responses:
@@ -671,6 +742,8 @@ paths:
     post:
       tags: [accounts]
       summary: 用新的授权会话恢复账号
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - $ref: "#/components/parameters/AccountId"
       requestBody:
@@ -700,6 +773,8 @@ paths:
       tags: [accounts]
       summary: 配额查询（缓存 10 分钟）
       description: |
+        **实现状态：M3 待实现**
+
         【评审 P2-06 整改 2026-11-14】新增可选 `spaceId`（FR-1E「分空间分别展示不合并」）：
         ① 缺省 = 该账号的**默认空间**（单空间驱动为 `root`，多空间驱动为 `personal`）；
         ② 传 `spaceId` 时返回该空间配额，**不做任何合并**；
@@ -776,6 +851,49 @@ paths:
                       data: { $ref: "#/components/schemas/FileList" }
         "404": { $ref: "#/components/responses/NotFound" }
         "502": { $ref: "#/components/responses/UpstreamError" }
+    delete:
+      tags: [files]
+      summary: 删除单个文件/目录（⚠️ 成功返回 **204 无响应体**，不是 Envelope）
+      description: |
+        【第十九轮回写·实现侧自定义端点，契约此前缺失】实现一直以 `DELETE /files` + body
+        `{"path": "..."}` 提供**单条目**删除（handler `handleDeleteFile`，落盘前先 `Stat`），
+        契约却有 `POST /files/delete` 的**批量**语义而无此端点——两条并存，各管一件事：
+
+        - **本端点**：单条目、立即执行、走驱动 `Delete(trash=true)`（**回收站优先**，驱动不支持
+          回收站时按驱动能力降级为永久删除）、**不支持确认流**、**不要求 `Idempotency-Key`**。
+        - `POST /files/delete`（**M3 待实现**）：批量 >50 项 / >1GB 才需要二次确认的那条，
+          见该端点的状态说明。批量删除请**不要**循环调本端点绕过确认流。
+
+        **⚠️ 响应契约**：成功 **`204 No Content`，响应体为空**——**不返回** `{code,message,data,traceId}`。
+        按 Envelope 解析（`resp.json()`）会在空体上抛「unexpected end of JSON input」；
+        正确判据是 `resp.status === 204`。失败时（4xx/5xx）**仍**返回标准 Envelope。
+        失败响应头里仍是 `application/json`，因此「先判 Content-Type 再判状态码」也可行。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  description: 待删除条目的虚拟路径（完整路径，含 `/` 前缀）
+      responses:
+        "204":
+          description: 已删除（成功，**无响应体**；不要按 Envelope 解析）
+        "400":
+          description: "`PARAM_INVALID`（缺 `path`）/ 路径非法"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "403":
+          description: "`PERM_READONLY`（403）：只读空间（家庭云只读空间 / 只读账号）不允许删除；`PERM_DENIED`：云端拒绝"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   /files/stat:
@@ -798,10 +916,119 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
+  /files/upload:
+    post:
+      tags: [files]
+      summary: 流式上传（**请求体即文件字节**，202 建任务）
+      description: |
+        【第十九轮回写·实现侧自定义端点，契约此前缺失】这是实现里**真正在跑**的上传入口，
+        语义与契约中 `POST /uploads`（**引用本地路径建任务**，M3 待实现）**是两种能力**，不是命名分歧：
+        本端点由客户端**把文件内容推进请求体**，服务端落暂存盘后建传输任务。
+
+        **协议**：
+        1. `POST /api/v1/files/upload?path=<云端目标完整路径>`，`Content-Type` 建议
+           `application/octet-stream`（服务端不校验类型，**按字节收**）；
+        2. `Content-Length` 即文件大小（`chunked` 亦可，但**任务进度条优先用 `Content-Length`**，
+           缺失时进度只能等落盘完成）；
+        3. 服务端 `io.Copy` 全量落到 `SpoolDir/<uuid>.spool`，**再**建传输任务并**立即返回**，
+           故响应快慢取决于本机磁盘而非云盘带宽；
+        4. 成功 **202 Accepted**，`data = {taskId, status: "queued"}`；后续进度订阅 `GET /events`、
+           查 `GET /transfers/{taskId}`。
+        **CSRF**：mutating 请求，必须 `X-CSD-Request: 1` + 同源 `Origin`。
+        **`Idempotency-Key` 不生效**（实现未读该头）：重投放会**再落一份 spool + 再建一个任务**，
+        调用方须自行去重（例如以 `(path, size, mtime)` 为键）。
+      parameters:
+        - $ref: "#/components/parameters/VirtualPath"
+      requestBody:
+        required: true
+        description: 文件原始字节流（`application/octet-stream`），非 JSON 包装
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        "202":
+          description: 已受理（任务已入队，**状态码 202 非 200**；响应体仍是标准 Envelope）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          taskId: { type: string }
+                          status: { type: string, enum: [queued] }
+        "400":
+          description: |
+            `PARAM_INVALID`（缺 `?path=` 查询参数）/ 请求体为空 /
+            目标路径非法（`PARAM_CLOUD_NOT_DIR` 等）/ `PARAM_LOCAL_NOT_WRITABLE`（暂存目录无权限）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "507":
+          description: "`LOCAL_DISK_FULL`（暂存盘写满——**注意是 507 不是 500**，前端应提示清理磁盘而非「重试」）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`（暂存文件创建/关闭失败，或传输引擎未装配）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /files/download:
+    get:
+      tags: [files]
+      summary: 流式下载（⚠️ 返回 **`application/octet-stream` 字节流**，不是 JSON）
+      description: |
+        【第十九轮回写·实现侧自定义端点，契约此前缺失】给浏览器「另存为」用的**直通流**：
+        服务端先 `Stat`（404/目录错误在**响应头发出前**返回 JSON），再 `200 + 字节流` 边收边 flush。
+
+        **⚠️ 响应契约（客户端最容易踩）**：成功响应的 body **不是** `Envelope`，是文件字节；
+        响应头含 `Content-Type: application/octet-stream`、`X-Content-Type-Options: nosniff`、
+        `Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`，已知大小时含 `Content-Length`。
+        前端取文件请用 `blob()` / 直接交给 `<a download>`，**不要** `resp.json()`。
+        判错方式：`Content-Type` 以 `application/json` 开头 ⇒ 是错误壳（可正常解析 Envelope）。
+
+        **不占传输队列**：本端点不进 `transfers` 队列、没有进度/断点、不可暂停，也不落缓存盘。
+        因此它适合**小文件与预览**；大文件/需断点续传/需出现在任务列表里的下载应走
+        `POST /transfers`（`kind=download`），本端点不替代它。
+        **流已开始后出错**（云盘中途断流）：只能断开连接，浏览器表现为「下载中断」——
+        服务端此时**无法**再返回 JSON 错误。
+      parameters:
+        - $ref: "#/components/parameters/VirtualPath"
+      responses:
+        "200":
+          description: 文件字节流（**非 Envelope**）
+          headers:
+            Content-Disposition:
+              description: 形如 `attachment; filename*=UTF-8''%E9%9C%80%E6%B1%82.docx`
+              schema: { type: string }
+            Content-Length:
+              description: 已知大小时返回；未知（如驱动不报 size）时省略
+              schema: { type: integer, format: int64 }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "400":
+          description: "`PARAM_INVALID`（缺 `?path=`）/ `PARAM_CLOUD_NOT_DIR`（目标其实是目录）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
   /files/tree:
     get:
       tags: [files]
       summary: 目录树懒加载（单层）
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - $ref: "#/components/parameters/VirtualPath"
         - name: depth
@@ -907,6 +1134,18 @@ paths:
       tags: [files]
       summary: 批量删除（>50 项或 >1GB 必须先确认）
       description: |
+        **实现状态：M3 待实现**
+        本端点的**批量**语义（`paths[]` + `mode` + `>50 项 / >1GB` 确认流）**当前未注册该路由**，
+        调用得 404。实现里已上线的是**单文件**删除：`DELETE /files`（body `{path}`，
+        **成功 204 无响应体**）——两者是不同能力（**不是**命名分歧：一个是批量 + 影响面预估 +
+        二次确认，一个是单条立即执行）。
+        本契约**保留不删**：SRS `FR-24` 删除与「危险操作二次确认」有明确要求，删契约等于悄悄
+        砍掉已承诺能力。**确认流基础设施已就绪可复用**——`internal/api/confirm.go` 的签发/校验
+        （单次 token、10 分钟、绑定影响面摘要、`SYS_CONFIRM_STALE`）已在
+        `POST /sync-roots/{id}/direction` 上首次落地并通过回归，本端点实现时直接复用，
+        只需补「批量影响面聚合（files/bytes/sample）」，无需另造一套。下方 403/409 的
+        `SYS_CONFIRM_REQUIRED` / `SYS_CONFIRM_STALE` 契约**保持有效**，实现时必须原样遵守。
+
         二次确认（【评审 P0-04 整改 2026-11-14】）：`paths` 数量 > 50 **或** 合计字节 > 1GB 时，
         未携带 `confirmToken` 的请求返回 **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`
         （含影响面 `files/bytes/sample[]`）。前端确认后带 `confirmToken` 重放；token 单次有效、
@@ -959,6 +1198,8 @@ paths:
       tags: [files]
       summary: 移动（【评审 P0-03 整改】矩阵与 UI 已承诺，1.3.0 补契约）
       description: |
+        **实现状态：M3 待实现**
+
         `srcs` 中任一路径为 `dst` 的祖先或其后代 → 400 `PARAM_MOVE_INTO_SELF`。
         目标父路径落在另一同步盘的云端路径内（同账号父子嵌套）→ 400 `PARAM_CLOUD_NESTED`。
         跨账号移动走中转任务（`kind=relay`），本端点只受理并返回任务 ID。
@@ -1016,6 +1257,8 @@ paths:
       tags: [files]
       summary: 复制（【评审 P0-03 整改】）
       description: |
+        **实现状态：M3 待实现**
+
         语义与 `/files/move` 对齐（`PARAM_MOVE_INTO_SELF` 同样用于「复制到自身子目录」）。
         `cap.SupportsCopy=false` 时服务端降级为「下载 → 上传」，并在 `BatchResult` 中标注降级。
         本请求**必须**携带 `Idempotency-Key`。
@@ -1062,6 +1305,18 @@ paths:
     post:
       tags: [transfers]
       summary: 创建上传任务（引用本地路径，不传文件内容）
+      description: |
+        **实现状态：M3 待实现**
+        契约承诺的是「客户端只报**本机路径**，服务端自己去读文件建任务」（大批量导入/拖拽整棵目录时
+        免去把字节再推一遍）；**当前未注册该路由**，调用得 404。
+        **不能靠改名对齐**：它与实现里的 `POST /files/upload` 是**两种能力**，不是命名分歧——
+        后者由客户端把**文件内容**推进请求体（流式收字节 → 落 spool → 建任务），
+        服务端从不读客户端的本地路径（本地路径对它没有意义，Web UI 也拿不到本机路径）。
+        因此「引用本地路径建任务」这一能力**确实缺失**，而非「实现用了另一个名字」。
+        当前可用替代：客户端自行读文件 → `POST /files/upload?path=<云端目标>`（一次一个文件，
+        多文件需逐次调用，**没有** `batchId` / `overwrite` 策略 / `recursive` 目录递归）。
+        本契约**保留不删**（SRS `FR-22` 上传 / `FR-61` 多线程分片上传的批量与分片语义依赖它），
+        实现落点见 SDD §12.2。
       requestBody:
         required: true
         content:
@@ -1101,6 +1356,25 @@ paths:
     post:
       tags: [transfers]
       summary: 创建下载任务
+      description: |
+        **等价实现：`POST /transfers`**
+        本契约形状（`paths[]` + `localDir` + `overwrite`，响应 `{batchId, tasks[]}`）**当前未注册**，
+        调用得 404。但它承诺的能力**存在且已上线**，只是形状不同——等价调用：
+
+        ```jsonc
+        POST /api/v1/transfers
+        {"kind": "download", "path": "/aliyun/个人盘/需求.docx", "dstPath": "D:/下载/需求.docx"}
+        // → 202 {"code":0,"message":"ok","data":{"taskId":"…"}}
+        ```
+
+        差异清单（迁移时逐条看，别假设一一对应）：
+        1. **一次一个文件**：`POST /transfers` 只接受单条 `path`，**没有** `batchId` 聚合；
+           批量需 N 次调用；
+        2. **目标路径是完整文件路径**（`dstPath` 含文件名），不是目录 `localDir`；
+        3. **`overwrite` 开关不存在**：同名冲突由传输引擎按默认策略处理（当前实现覆盖前先落 `.part`，
+           完成后再替换），调用方若需「跳过已存在」须自行 `GET /files/stat` 预判；
+        4. 返回 **202 + `{taskId}`**（单任务），不是 **200 + `{batchId, tasks[]}`**。
+        本契约**保留不删**（SRS `FR-23` 下载的批量语义依赖它），落地时按上述差异收敛形状。
       requestBody:
         required: true
         content:
@@ -1135,6 +1409,8 @@ paths:
       tags: [files]
       summary: 搜索（默认仅索引；deep=1 走服务端或递归扫描）
       description: |
+        **实现状态：M3 待实现**
+
         【评审 P2-03 整改 2026-11-14】单次返回上限统一为 **5000 条**
         （与 SRS FR-28「超 5000 条截断」一致；SDD §7.3 的 SQL `LIMIT` 同源取该常量）。
         命中数超过 5000 时 `truncated=true`，前端提示「结果过多，请缩小范围」。
@@ -1211,6 +1487,67 @@ paths:
                               done: { type: integer }
                               failed: { type: integer }
                           nextCursor: { type: string }
+    post:
+      tags: [transfers]
+      summary: 创建传输任务（当前仅受理 `kind=download`，202 返回 `taskId`）
+      description: |
+        【第十九轮回写·实现侧自定义端点，契约此前缺失】契约里「建任务」的入口一直是
+        `POST /uploads` 与 `POST /downloads`（皆 M3），而实现实际用的是本端点——
+        **能力在、形状不同**，故本端点补进契约，`POST /downloads` 标为「等价实现」指向这里。
+
+        **当前受理面（M1 口径）**：`kind` **只接受 `download`**；传 `kind=upload` 会返回
+        **400 `PARAM_INVALID`**，message 明确指引「上传走 `POST /files/upload`」——
+        这是**故意**的：上传是流式收字节，不经过「引用本地路径建任务」的旧形状。
+        `dstPath` 是**本机绝对落盘路径**（含文件名），不是云端路径；`path` 才是云端虚拟路径。
+        `Content-Length` 不支持目录下载（一条任务 = 一个文件）。
+
+        **与 `GET /files/download` 的分工**：本端点建**排队任务**（出现在 `GET /transfers` 列表、
+        有进度、可 `POST /transfers/{taskId}/cancel`、走并发限制）；`GET /files/download` 是
+        不排队的直通流，适合小文件与浏览器另存为。
+        **CSRF**：mutating 请求，必须 `X-CSD-Request: 1` + 同源 `Origin`。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, path, dstPath]
+              properties:
+                kind:
+                  type: string
+                  enum: [download]
+                  description: 目前仅 `download`；`upload` 会 400 并提示改走 `POST /files/upload`
+                path:
+                  type: string
+                  description: 云端虚拟路径（源文件完整路径，含 `/` 前缀）
+                dstPath:
+                  type: string
+                  description: 本机绝对目标路径（含文件名）；父目录不存在时按实现自愈创建
+      responses:
+        "202":
+          description: 已受理（**202 非 200**，响应体仍是标准 Envelope）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          taskId: { type: string }
+        "400":
+          description: |
+            `PARAM_INVALID`：`kind != download`（message 指引上传走 `POST /files/upload`）/
+            缺 `path` 或 `dstPath`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "507": { $ref: "#/components/responses/LocalDiskFull" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
 
   /transfers/{taskId}:
     parameters:
@@ -1238,6 +1575,8 @@ paths:
     post:
       tags: [transfers]
       summary: 暂停（保留位图与会话，可续传）
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: taskId
           in: path
@@ -1260,6 +1599,8 @@ paths:
     post:
       tags: [transfers]
       summary: 恢复
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: taskId
           in: path
@@ -1287,6 +1628,8 @@ paths:
     post:
       tags: [transfers]
       summary: 重试（重置 retry_count）
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: taskId
           in: path
@@ -1299,6 +1642,8 @@ paths:
     post:
       tags: [transfers]
       summary: 批量重试失败任务
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         content:
           application/json:
@@ -1326,6 +1671,8 @@ paths:
     get:
       tags: [transfers]
       summary: 并发与限速配置（含各账号实际生效值）
+      description: |
+        **实现状态：M3 待实现**
       responses:
         "200":
           description: OK
@@ -1340,6 +1687,8 @@ paths:
     patch:
       tags: [transfers]
       summary: 修改并发与限速（3 秒内生效）
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         content:
           application/json:
@@ -1764,6 +2113,80 @@ paths:
               schema: { $ref: "#/components/schemas/Envelope" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /sync-roots/{syncRootId}/conflicts/resolve:
+    post:
+      tags: [sync]
+      summary: 按相对路径裁决该盘下的 open 冲突（**已实现**，与 `/conflicts/{conflictId}/resolve` 并存）
+      description: |
+        【第十九轮回写·实现侧自定义端点，契约此前缺失】实现里唯一的冲突裁决入口。
+        契约原写的 `POST /conflicts/{conflictId}/resolve`（**按冲突 id** 裁决）**当前未注册**
+        （标 M3），实现改为**按 `relPath`** 定位冲突并**挂在同步盘下**——这个形状更好用：
+        前端从 `GET /sync-roots/{id}/states` 的 `conflict` 行拿到的就是 `relPath`，
+        不必再维护 id 映射；且作用域天然限定在一个同步盘内（跨盘同路径不会误裁决）。
+
+        **裁决语义**（复用 `sync.ConflictService.Resolve`，含冲突副本生成与上传/下载任务落地）：
+        - `local_win`：本地覆盖云端（→ `pending_upload`）；
+        - `cloud_win`：云端覆盖本地（→ `pending_download`）；
+        - `keep_both`：双保留（生成本地冲突副本）；
+        - `ignore`：不再跟踪该条目的冲突。
+
+        **悬空冲突自愈**（历史数据兼容）：若该路径在 `sync_state` 里是 `conflict` 但 `conflicts`
+        表**没有** open 行（早期对账未接冲突服务留下的脏数据），服务端**不再报 `SYS_CONFLICT_GONE`**，
+        而是直接把状态行推进到对应 pending 态（清空 base 基线以强制单向覆盖），
+        并在成功响应里带 `selfHealed: true`；这种自愈**仅支持** `local_win` / `cloud_win`，
+        传 `keep_both` / `ignore` 返回 **400**（无冲突行可挂靠，无法生成副本）。
+        真正的「查无此冲突」= `sync_state` 里也没有 `conflict` 行 → **409 `SYS_CONFLICT_GONE`**。
+      parameters:
+        - $ref: "#/components/parameters/SyncRootId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [relPath, resolution]
+              properties:
+                relPath:
+                  type: string
+                  description: 冲突条目的**同步盘内相对路径**（与 `states` 列表的 `relPath` 一字不差）
+                resolution:
+                  type: string
+                  enum: [local_win, cloud_win, keep_both, ignore]
+                  description: 裁决方向；悬空自愈路径只接受 `local_win` / `cloud_win`
+      responses:
+        "200":
+          description: 已裁决（**200 非 202**，裁决立即生效，后续传输按任务队列走）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          resolved: { type: boolean }
+                          relPath: { type: string }
+                          resolution: { type: string }
+                          selfHealed:
+                            type: boolean
+                            description: true = 走了悬空冲突自愈分支（无冲突行，仅推进状态机）
+        "400":
+          description: |
+            `PARAM_INVALID`：缺 `relPath` / 非法 `resolution` /
+            悬空自愈路径传了 `keep_both` 或 `ignore`
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`SYS_CONFLICT_GONE`：该路径已无 open 冲突（且状态行也不是 `conflict`）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
   /sync-roots/{syncRootId}/pause:
     post:
       tags: [sync]
@@ -1816,6 +2239,8 @@ paths:
     get:
       tags: [sync]
       summary: 对账进度
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       responses:
@@ -1835,6 +2260,8 @@ paths:
       tags: [sync]
       summary: 暂停对账（【评审 P0-03 整改】FR-37「对账可暂停/续跑」+ UI-5 暂停按钮）
       description: |
+        **实现状态：M3 待实现**
+
         语义：不再开始新的对账批次，当前批次（按目录）执行完后挂起。
         **已完成的扫描进度被保留**（`ReconcileProgress.phase=paused`），
         续跑时从断点继续，不重新扫描已完成目录（重复扫描请求数差异 ≤5%）。
@@ -1861,6 +2288,8 @@ paths:
     post:
       tags: [sync]
       summary: 续跑对账（【评审 P0-03 整改】）
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       responses:
@@ -2057,6 +2486,8 @@ paths:
     get:
       tags: [sync]
       summary: 冲突列表
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: syncRootId
           in: query
@@ -2082,6 +2513,18 @@ paths:
     post:
       tags: [sync]
       summary: 裁决冲突
+      description: |
+        **实现状态：M3 待实现**
+        本端点承诺的是**按冲突 id** 裁决（`conflictId` 来自 `GET /conflicts` 的列表项）。
+        **当前未注册该路由**，调用得 404。
+        **已实现的等价能力**：`POST /sync-roots/{syncRootId}/conflicts/resolve`
+        （body `{relPath, resolution}`）——**按同步盘内相对路径**裁决，语义与参数取值
+        （`local_win` / `cloud_win` / `keep_both` / `ignore`）完全一致，且带有悬空冲突自愈分支。
+        差别只在**寻址方式**（id vs 盘内路径）：前端若已持有 `conflictId`，需先用
+        `GET /sync-roots/{id}/states`（`state=conflict`）或 `GET /conflicts`（`syncRootId=…`）
+        换出 `relPath` 再调用；M3 落地时两端口径需保持一致（同一 `ConflictResolution` 枚举），
+        避免出现「按 id 能裁、按路径不能裁」的双实现。
+        本契约**保留不删**（SRS `FR-35` 冲突检测与解决），`GET /conflicts` 列表端点的 M3 状态见其自身说明。
       parameters:
         - name: conflictId
           in: path
@@ -2110,6 +2553,8 @@ paths:
       tags: [cache]
       summary: 钉住/预取（【评审 P0-03 整改】FR-45 钉住列表与过期时间）
       description: |
+        **实现状态：M3 待实现**
+
         钉住的条目在缓存淘汰中**永不被淘汰**（SDD §8.3 `pin` 分支）。
         `expireAt` 缺省 = 永久钉住；到期后由淘汰器恢复正常打分并写 `sync_state.pin_expire_at=0`。
         钉住会立即触发一次回源（预取），因此可能返回 507 `LOCAL_DISK_FULL`。
@@ -2161,6 +2606,8 @@ paths:
       tags: [cache]
       summary: 取消钉住（【评审 P0-03 整改】）
       description: |
+        **实现状态：M3 待实现**
+
         `path` 是**虚拟路径**，必须 **URL 编码（percent-encoding，RFC 3986）**：
         先按 UTF-8 编码，再对保留字符（`/` 除外的 `%`、`#`、`?`、`&`、`+`、空格、非 ASCII 字节）
         逐个转义为 `%XX`。示例：虚拟路径 `/aliyun/个人盘/需求 文档.docx`
@@ -2189,6 +2636,8 @@ paths:
     get:
       tags: [cache]
       summary: 缓存水位与占用分析
+      description: |
+        **实现状态：M3 待实现**
       responses:
         "200":
           description: OK
@@ -2205,6 +2654,8 @@ paths:
     patch:
       tags: [cache]
       summary: 修改缓存目录/上限/淘汰策略
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         required: true
         content:
@@ -2252,6 +2703,8 @@ paths:
       tags: [cache]
       summary: 手动清理（只删内容，保留占位与索引）
       description: |
+        **实现状态：M3 待实现**
+
         危险操作二次确认（【评审 P0-04 整改 2026-11-14】）：未携带 `confirmToken` 时返回
         **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`（`impact` 给出将释放的
         文件数与字节数）。前端确认后带 `confirmToken` 重放；token 单次有效 10 分钟、
@@ -2305,6 +2758,8 @@ paths:
     post:
       tags: [cache]
       summary: 手动回源（预热）
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         required: true
         content:
@@ -2332,6 +2787,8 @@ paths:
     post:
       tags: [cache]
       summary: 释放指定文件的本地内容（脱水）
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         required: true
         content:
@@ -2357,6 +2814,8 @@ paths:
     post:
       tags: [cache]
       summary: 启动缓存完整性校验
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         content:
           application/json:
@@ -2385,6 +2844,8 @@ paths:
     get:
       tags: [cache]
       summary: 校验进度
+      description: |
+        **实现状态：M3 待实现**
       responses:
         "200":
           description: OK
@@ -2406,6 +2867,8 @@ paths:
       tags: [cache]
       summary: 取消校验任务（【评审 P0-03 整改】FR-47「校验可取消」+ UI-8 取消按钮）
       description: |
+        **实现状态：M3 待实现**
+
         取消运行中的校验作业：停止扫描、释放句柄、把已发现的 `inconsistent` 结果**保留**
         （不丢弃已完成的纠正动作），作业状态转 `canceled`。
         作业已结束（done/failed/canceled）时返回 409 `SYS_INVALID_STATE`。
@@ -2438,6 +2901,8 @@ paths:
     get:
       tags: [mounts]
       summary: 映射盘列表
+      description: |
+        **实现状态：M3 待实现**
       responses:
         "200":
           description: OK
@@ -2454,6 +2919,8 @@ paths:
     post:
       tags: [mounts]
       summary: 新建映射（并尝试挂载）
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         required: true
         content:
@@ -2495,6 +2962,8 @@ paths:
     get:
       tags: [mounts]
       summary: 可用盘符
+      description: |
+        **实现状态：M3 待实现**
       responses:
         "200":
           description: OK
@@ -2520,6 +2989,8 @@ paths:
     patch:
       tags: [mounts]
       summary: 修改映射（切换模式需卸载重挂 ≤2s）
+      description: |
+        **实现状态：M3 待实现**
       requestBody:
         content:
           application/json:
@@ -2543,6 +3014,8 @@ paths:
     delete:
       tags: [mounts]
       summary: 卸载并删除映射
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: purgeCache
           in: query
@@ -2568,6 +3041,8 @@ paths:
     post:
       tags: [mounts]
       summary: 挂载
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: mountId
           in: path
@@ -2581,6 +3056,8 @@ paths:
     post:
       tags: [mounts]
       summary: 卸载（保留配置）
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: mountId
           in: path
@@ -2662,6 +3139,8 @@ paths:
     get:
       tags: [settings]
       summary: 用户操作审计
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: action
           in: query
@@ -2702,6 +3181,8 @@ paths:
     get:
       tags: [settings]
       summary: 代理连通性测试
+      description: |
+        **实现状态：M3 待实现**
       parameters:
         - name: mode
           in: query
@@ -2752,6 +3233,8 @@ paths:
       tags: [accounts]
       summary: 手动清除驱动熔断（替代 1.1.0 的「重启宿主」）
       description: |
+        **实现状态：M3 待实现**
+
         驱动连续 3 次 panic 后被熔断 30 分钟（增量设计 §4.4 C2）。
         用户可在此手动清除熔断，下一次调用会重新尝试；若再次 panic 则重新计数。
         该端点是 1.2.0 删除 `/driver-hosts/{hostId}/restart` 后的功能等价物。
@@ -2829,14 +3312,44 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
-  /accounts/{id}/auth-probe:
+  /accounts/{id}/probe:
+    get:
+      tags: [accounts]
+      summary: 读取当前探测状态（未触发探测，纯读）
+      description: |
+        【第十九轮回写：路径由 `/accounts/{id}/auth-probe` 更正为 `/accounts/{id}/probe`】
+        实现注册的是 `GET` + `POST /accounts/{id}/probe`，`auth-probe` 这个名字从未存在过
+        （契约写错、且少了 `GET`），本轮按实现更正。语义：返回该账号的**探测记账快照**——
+        上次探测时刻、失败连击、验证码 1h 次数、是否处于探测暂停态、账号状态。
+        **只读**：不发任何上游请求（要触发请用同路径 `POST`）。
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/AccountProbe" }
+        "404": { $ref: "#/components/responses/NotFound" }
     post:
       tags: [accounts]
-      summary: 手动触发凭证探测 / 「已完成验证」后重新检测
+      summary: 手动触发一次凭证探测 / 「已完成验证」后重新检测
       description: |
         仅对有意义的驱动生效（`credKind=session_cookie`）。
         `trigger=after_user_verification` 表示用户在浏览器完成人工验证后回到客户端点「已完成验证」，
         此时不做自动循环重试（FR-1D 异常边界第 2 条）。
+        **本次探测结论**在响应的 `result` 字段（`AccountProbe.result`）；
+        其余字段与 `GET` 同形（探测后的最新记账快照）。
+        **并发**：同账号并发触发走 singleflight 合并，不会打两次上游。
+        **⚠️ 实现偏差（暂记，M3 一并收敛）**：当前 handler **不读**请求体，一律以
+        `trigger=user` 记账——即 `after_user_verification` **暂无独立取值**，语义上等价于 `manual`
+        （效果差在「不做自动循环重试」，而当前实现本就不重试，故行为无害）。
+        保留 `trigger` 字段是为了让 M3 补齐记账区分时契约无需再改。
       parameters:
         - $ref: "#/components/parameters/AccountId"
       requestBody:
@@ -2860,13 +3373,49 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { $ref: "#/components/schemas/AuthProbeResult" }
+                      data: { $ref: "#/components/schemas/AccountProbe" }
         "401":
           description: "`AUTH_*` / `AUTH_CAPTCHA_REQUIRED`（人工验证，见 responses/AuthCaptchaRequired）"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
         "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
+
+  /accounts/{id}/test:
+    post:
+      tags: [accounts]
+      summary: 连接自检（登录态快检，只回一句话）
+      description: |
+        【第十九轮回写·实现侧自定义端点，契约此前缺失】实现另有 `POST /accounts/{id}/test`
+        （handler `handleTestAccount`），用于账号页「测试连接」按钮：**同步**跑一次轻量校验，
+        成功即返回 `data = {message: "连接正常"}`，**不落探测记账**、不影响 `probeFailStreak`、
+        不写 `auth_probes` 表（与 `POST /accounts/{id}/probe` 的分工：本端点是「手感自检」，
+        探测端点是「记账 + 状态机」）。失败时按错误族返回 4xx/5xx（如 `AUTH_EXPIRED` 401、
+        `NET_*` 502），前端把 message 原样展示即可。
+      parameters:
+        - $ref: "#/components/parameters/AccountId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          message: { type: string, example: 连接正常 }
+        "401":
+          description: "`AUTH_*`（凭证已失效，需重新授权/人工验证）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   /drivers/capability-matrix:
@@ -3000,7 +3549,7 @@ components:
       description: |
         **401**：`AUTH_CAPTCHA_REQUIRED`（服务端要求人工验证：验证码/滑块）。
         与 `AUTH_EXPIRED` 的差别只在干预方式——本码要求用户在**浏览器**完成验证后
-        回到客户端点「已完成验证」（对应 `POST /accounts/{id}/auth-probe`
+        回到客户端点「已完成验证」（对应 `POST /accounts/{id}/probe`
         的 `trigger=after_user_verification`）。
         `data` 含 `{accountId, verifyUrl, suggestsBrowserVerify:true}`。
       content:
@@ -4008,8 +4557,41 @@ components:
               nullable: true
               description: 如「家庭共享配额，实时值可能有延迟（允许 5% 误差）」
 
+    AccountProbe:
+      type: object
+      description: |
+        `GET` / `POST /accounts/{id}/probe` 的响应体（实现 `service.ProbeAccountView` 直出）。
+        字段是**探测记账快照**，不是实时上游结果——`lastProbeAt` 为 0 表示从未探测。
+        `POST` 额外带 `result`（本次探测结论）；`GET` 不带 `result`。
+      properties:
+        accountId: { type: string }
+        credKind:
+          type: string
+          description: 凭据类型；仅 `session_cookie` 类驱动参与主动探测
+        status:
+          type: string
+          description: 账号状态（8 态，见 `Account.status`）
+        statusDetail: { type: string }
+        lastProbeAt: { type: integer, format: int64, description: 上次探测时刻（Unix 毫秒，0 = 从未） }
+        lastProbeOkAt: { type: integer, format: int64, description: 上次探测成功时刻（Unix 毫秒，0 = 从未） }
+        probeFailStreak: { type: integer, description: 连续失败次数（成功即清零） }
+        netFailStreak: { type: integer, description: 连续网络失败次数（与凭证失败分开计数） }
+        captchaChallenges1h: { type: integer, description: 近 1 小时被要求人工验证的次数（风控预算） }
+        paused: { type: boolean, description: true = 探测循环已对该账号暂停（避免继续触发风控） }
+        pauseReason: { type: string, description: 暂停原因文案（定时恢复或用户完成验证后自动解除） }
+        result:
+          allOf: [{ $ref: "#/components/schemas/AuthProbeResult" }]
+          description: 仅 `POST`（手动触发）响应携带，本次探测的结论
+
     AuthProbeResult:
       type: object
+      description: |
+        单次探测结论（实现 `model.AuthProbeResult`）。
+        **⚠️ 字段漂移（本轮记录，暂不改形状以免破坏既有客户端）**：
+        ①`retryAfterMs` 在实现里是 `json:"-"`（**不序列化**，仅供内部退避计算），
+        契约仍保留该字段是为了给 M3「温度封禁时把建议等待时间透出给 UI」留位——当前恒缺失；
+        ②`suggestsBrowserVerify` 实现未产出（前端目前用 `verdict=captcha_required` 判断是否展示
+        「在浏览器中打开验证」按钮）。两者均为**实现侧缺字段**，不是契约要删。
       properties:
         verdict:
           type: string
