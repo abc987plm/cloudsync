@@ -39,6 +39,15 @@ func (f *fakeStore) Transfers() store.TransferTaskStore { return &f.transfers }
 // SyncRoots 实现 store.Store（周期对账调度器会列举同步盘；空表即可）。
 func (f *fakeStore) SyncRoots() store.SyncRootStore { return fakeSyncRoots{} }
 
+// Settings 实现 store.Store（P0 十六轮：周期调度默认周期从设置读
+// sync.poll_interval_sec；空表 → 调度器回落 model.DefaultPollIntervalSec）。
+func (f *fakeStore) Settings() store.SettingStore { return fakeSettings{} }
+
+// fakeSettings 是 SettingStore 的空实现（读不到任何键）。
+type fakeSettings struct{ store.SettingStore }
+
+func (fakeSettings) Get(context.Context, string, string) (string, error) { return "", nil }
+
 // fakeSyncRoots 是 SyncRootStore 的空实现（无同步盘）。
 type fakeSyncRoots struct{ store.SyncRootStore }
 

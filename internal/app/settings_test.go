@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// settings_test.go —— /settings 后端的 KV 类设置往返（P0 十六轮：
+// 全局同步周期 sync.poll_interval_sec）。
+package app
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"testing"
+
+	"github.com/cloudsync/drive/internal/api"
+	"github.com/cloudsync/drive/internal/config"
+	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/store"
+	"github.com/cloudsync/drive/internal/store/sqlite"
+)
+
+// newSettingsTestBackend 构造带真 sqlite 的 settings 后端（不启 HTTP）。
+func newSettingsTestBackend(t *testing.T) (*settingsBackend, store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := sqlite.Open(ctx, sqlite.Options{Path: filepath.Join(t.TempDir(), "index.db")})
+	if err != nil {
+		t.Fatalf("打开索引库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctl := NewPlaceholderController(config.Placeholder{}, "", "test-provider", nil)
+	backend := newSettingsBackend(ctl, db, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	return backend, db
+}
+
+// settingItem 在 Items 结果里按键取项。
+func settingItem(t *testing.T, items []api.SettingItem, key string) api.SettingItem {
+	t.Helper()
+	for _, it := range items {
+		if it.Key == key {
+			return it
+		}
+	}
+	t.Fatalf("设置项缺失: %s", key)
+	return api.SettingItem{}
+}
+
+// TestPollIntervalSettingRoundTrip 全局同步周期：默认值 → PATCH 往返 →
+// 越界按默认保存 → Items 回显与落库一致。
+func TestPollIntervalSettingRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	backend, db := newSettingsTestBackend(t)
+
+	// ① 未设置：Items 回显默认 300（int 类型、global 域）。
+	items, err := backend.Items(ctx)
+	if err != nil {
+		t.Fatalf("Items 失败: %v", err)
+	}
+	item := settingItem(t, items, api.SettingKeyPollIntervalSec)
+	if item.Type != "int" || item.Scope != "global" {
+		t.Fatalf("设置项元数据不符: type=%s scope=%s", item.Type, item.Scope)
+	}
+	if v, ok := item.Value.(int); !ok || v != api.DefaultPollIntervalSec {
+		t.Fatalf("默认值应为 %d，got %#v", api.DefaultPollIntervalSec, item.Value)
+	}
+	if d, ok := item.Default.(int); !ok || d != api.DefaultPollIntervalSec {
+		t.Fatalf("Default 字段应为 %d，got %#v", api.DefaultPollIntervalSec, item.Default)
+	}
+
+	// ② PATCH 合法值 → 回显生效 + 落库。
+	applied, restart, err := backend.Patch(ctx, map[string]any{
+		api.SettingKeyPollIntervalSec: float64(120), // JSON 数字解码形态
+	})
+	if err != nil {
+		t.Fatalf("PATCH 失败: %v", err)
+	}
+	if v, ok := applied[api.SettingKeyPollIntervalSec].(int); !ok || v != 120 {
+		t.Fatalf("applied 应回显 120，got %#v", applied[api.SettingKeyPollIntervalSec])
+	}
+	if len(restart) != 0 {
+		t.Fatalf("同步周期热生效，不应要求重启: %v", restart)
+	}
+	raw, err := db.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global")
+	if err != nil || raw != "120" {
+		t.Fatalf("落库值应为 120，got %q err=%v", raw, err)
+	}
+	items, err = backend.Items(ctx)
+	if err != nil {
+		t.Fatalf("Items 失败: %v", err)
+	}
+	if v, _ := settingItem(t, items, api.SettingKeyPollIntervalSec).Value.(int); v != 120 {
+		t.Fatalf("Items 应回显 120，got %d", v)
+	}
+
+	// ③ 越界（5s）→ 按默认值保存（不阻断，但留痕 WARN）。
+	applied, _, err = backend.Patch(ctx, map[string]any{api.SettingKeyPollIntervalSec: 5})
+	if err != nil {
+		t.Fatalf("越界值不应报错（按默认保存）: %v", err)
+	}
+	if v, ok := applied[api.SettingKeyPollIntervalSec].(int); !ok || v != api.DefaultPollIntervalSec {
+		t.Fatalf("越界应回显默认 %d，got %#v", api.DefaultPollIntervalSec, applied[api.SettingKeyPollIntervalSec])
+	}
+	if raw, _ := db.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global"); raw != "300" {
+		t.Fatalf("越界应落库默认 300，got %q", raw)
+	}
+
+	// ④ 上限越界（99999s）→ 同样回落默认。
+	if _, _, err := backend.Patch(ctx, map[string]any{api.SettingKeyPollIntervalSec: 99999}); err != nil {
+		t.Fatalf("上限越界不应报错: %v", err)
+	}
+	if raw, _ := db.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global"); raw != "300" {
+		t.Fatalf("上限越界应落库 300，got %q", raw)
+	}
+
+	// ⑤ 非整数 → PARAM_INVALID（类型错误是真错，不静默）。
+	if _, _, err := backend.Patch(ctx, map[string]any{
+		api.SettingKeyPollIntervalSec: "abc",
+	}); model.CodeOf(err) != model.CodeParamInvalid {
+		t.Fatalf("非整数应 PARAM_INVALID，got %v", err)
+	}
+}
+
+// TestPollIntervalSettingHotRead 落库值即建盘默认（读路径与 PATCH 同源）：
+// 直接写 KV 后 Items 立即可见（模拟 app 重启后读回）。
+func TestPollIntervalSettingHotRead(t *testing.T) {
+	ctx := context.Background()
+	backend, db := newSettingsTestBackend(t)
+
+	if err := db.Settings().Set(ctx, api.SettingKeyPollIntervalSec, "global", "600"); err != nil {
+		t.Fatalf("写库失败: %v", err)
+	}
+	items, err := backend.Items(ctx)
+	if err != nil {
+		t.Fatalf("Items 失败: %v", err)
+	}
+	if v, _ := settingItem(t, items, api.SettingKeyPollIntervalSec).Value.(int); v != 600 {
+		t.Fatalf("Items 应读到库里的 600，got %d", v)
+	}
+
+	// 库里是坏值（历史脏数据）→ Items 回落默认，不 panic。
+	if err := db.Settings().Set(ctx, api.SettingKeyPollIntervalSec, "global", "not-a-number"); err != nil {
+		t.Fatalf("写库失败: %v", err)
+	}
+	items, err = backend.Items(ctx)
+	if err != nil {
+		t.Fatalf("Items 失败: %v", err)
+	}
+	if v, _ := settingItem(t, items, api.SettingKeyPollIntervalSec).Value.(int); v != api.DefaultPollIntervalSec {
+		t.Fatalf("脏数据应回落默认 %d，got %d", api.DefaultPollIntervalSec, v)
+	}
+}

@@ -153,6 +153,60 @@ func (s *Server) conflictService() *sync.ConflictService {
 	return svc
 }
 
+// pollIntervalDefault 读取全局同步周期设置（sync.poll_interval_sec，秒）。
+//
+// 语义（P0 十六轮）：建盘请求未显式指定 pollInterval 时按该值落库，调度器
+// 据此周期跑全树对账（云端变化收敛）。未设置 / 非整数 / 越界
+// [MinPollIntervalSec, MaxPollIntervalSec] → 回落 DefaultPollIntervalSec
+// 并记 WARN（越界配置不阻断建盘，但必须可见）。
+func (s *Server) pollIntervalDefault(ctx context.Context) int {
+	const scope = "global"
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw := ""
+	if s.svc != nil {
+		if st := s.svc.Store(); st != nil && st.Settings() != nil {
+			if v, err := st.Settings().Get(ctx, SettingKeyPollIntervalSec, scope); err == nil {
+				raw = strings.TrimSpace(v)
+			}
+		}
+	}
+	if raw == "" {
+		return DefaultPollIntervalSec
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		s.opt.Logger.Warn("sync.poll_interval.invalid",
+			"key", SettingKeyPollIntervalSec, "value", raw, "err", err.Error(),
+			"fallback", DefaultPollIntervalSec)
+		return DefaultPollIntervalSec
+	}
+	if n < MinPollIntervalSec || n > MaxPollIntervalSec {
+		s.opt.Logger.Warn("sync.poll_interval.out_of_range",
+			"key", SettingKeyPollIntervalSec, "value", n,
+			"min", MinPollIntervalSec, "max", MaxPollIntervalSec,
+			"fallback", DefaultPollIntervalSec)
+		return DefaultPollIntervalSec
+	}
+	return n
+}
+
+// serviceContext 返回服务级 ctx（不随任何 HTTP 请求取消）。
+//
+// 用于"必须在请求结束后继续运行"的组件（USN 实时监听、预热遍历）。Server
+// 在 Start 时把启动 ctx 记入 baseCtx（context.WithoutCancel 化）；未启动
+// （单测直接用 Handler）时回落 context.Background()，绝不返回 nil。
+func (s *Server) serviceContext() context.Context {
+	s.mu.Lock()
+	ctx := s.baseCtx
+	s.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // startWatching 为新同步盘启动 USN 监听（未装配/非 active 时静默跳过）。
 func (s *Server) startWatching(ctx context.Context, root *model.SyncRoot) {
 	s.mu.Lock()
@@ -481,10 +535,18 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if body.PollInterval != 0 && (body.PollInterval < 10 || body.PollInterval > 3600) {
+	if body.PollInterval != 0 &&
+		(body.PollInterval < MinPollIntervalSec || body.PollInterval > MaxPollIntervalSec) {
 		WriteError(w, r, model.E(model.CodeParamInvalid,
-			"pollInterval 需在 10~3600 秒之间: %d", body.PollInterval))
+			"pollInterval 需在 %d~%d 秒之间: %d",
+			MinPollIntervalSec, MaxPollIntervalSec, body.PollInterval))
 		return
+	}
+
+	// 未显式指定周期 → 取全局设置（P0 十六轮：sync.poll_interval_sec，默认 300）。
+	pollInterval := body.PollInterval
+	if pollInterval == 0 {
+		pollInterval = s.pollIntervalDefault(r.Context())
 	}
 
 	// 草稿 root（M2 约束：engine 固定 hydrate_on_open）。
@@ -498,7 +560,7 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 		DeletePolicy:   body.DeletePolicy,
 		State:          model.SyncRootActive,
 		Engine:         model.EngineHydrateOnOpen,
-		PollInterval:   body.PollInterval, // 0 = 调度器取 model.DefaultPollIntervalSec
+		PollInterval:   pollInterval, // 落库即固化（0 已按全局设置解析）
 	}
 
 	// 五类非法绑定校验（验收①）。
@@ -540,8 +602,10 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 	// 无调度延迟；报告落 settings KV 供观测）。
 	go s.runFirstReconcile(draft.ID)
 	// USN 实时监听（P0 十一轮）：新盘立即开始监听本地变更（失败降级 WARN，
-	// 周期对账兜底）。
-	s.startWatching(r.Context(), draft)
+	// 周期对账兜底）。必须传**服务级** ctx —— P0 十六轮根因：此处原本传
+	// r.Context()，POST 返回即取消，监听从第一毫秒就是死的（解绑重绑后
+	// 本地放文件很久都不同步，只能等周期对账）。
+	s.startWatching(s.serviceContext(), draft)
 
 	writeJSONStatus(w, r, http.StatusCreated, map[string]any{
 		"root": draft, "impact": preview,

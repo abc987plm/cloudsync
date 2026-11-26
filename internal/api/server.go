@@ -80,6 +80,24 @@ type Options struct {
 	Logger *slog.Logger
 }
 
+// watchManager 是 USN 实时监听管理器的接口面（生产 = *cloudsync.WatchManager）。
+//
+// 抽成接口的目的：把"监听生命周期用什么 ctx 启动"变成可断言的行为——
+// P0 十六轮根因是建盘 handler 传了 HTTP 请求 ctx，请求返回监听即死。
+// 测试注入 fake 后可直接断言 StartRoot 收到的是服务级 ctx（见 handlers_sync_test.go）。
+type watchManager interface {
+	// Start 对全部 active 同步盘启动监听。
+	Start(ctx context.Context)
+	// StartRoot 为单个同步盘启动监听（幂等）。
+	StartRoot(ctx context.Context, root *model.SyncRoot)
+	// StopRoot 停止单个同步盘的监听（幂等）。
+	StopRoot(rootID string)
+	// StopAll 停止全部监听（进程退出）。
+	StopAll()
+	// Watching 返回当前监听的盘数（观测/测试断言）。
+	Watching() int
+}
+
 // Server 是本地 HTTP 服务。
 type Server struct {
 	opt    Options
@@ -90,9 +108,12 @@ type Server struct {
 	port   int
 	mu     sync.Mutex
 	closed bool
+	// baseCtx 是服务级 ctx（Start 时记录；不随请求取消）。后台组件
+	// （USN 监听/预热）只能用它的派生 ctx，不能用请求 ctx（P0 十六轮）。
+	baseCtx context.Context
 	// 实时同步装配（P0 十一轮）：单盘互斥 + USN 监听管理器。
 	syncLocks *cloudsync.RootLocks
-	watchMgr  *cloudsync.WatchManager
+	watchMgr  watchManager
 }
 
 // New 构造服务（不启动监听）。
@@ -290,6 +311,9 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	s.mu.Lock()
 	s.ln = ln
 	s.port = port
+	// 服务级 ctx（P0 十六轮）：启动 ctx 派生出的"永不因单次请求取消"的
+	// 生命周期锚点。同步盘实时监听必须挂在这里而不是请求 ctx 上。
+	s.baseCtx = context.WithoutCancel(ctx)
 	s.srv = &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: readHeaderTimeout,
@@ -315,6 +339,11 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 			Store:  s.svc.Store(),
 			Logger: s.opt.Logger,
 			Locks:  locks,
+			// 全局同步周期（P0 十六轮）：设置项 sync.poll_interval_sec 热生效
+			// （每轮 tick 重读；建盘时未指定 pollInterval 的盘按此值收敛）。
+			DefaultPollInterval: func() int {
+				return s.pollIntervalDefault(context.Background())
+			},
 			Factory: func(c context.Context) (cloudsync.RootReconciler, error) {
 				rec, rerr := s.syncReconciler(c)
 				if rerr != nil {
@@ -351,7 +380,7 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 		s.syncLocks = locks
 		s.watchMgr = watchMgr
 		s.mu.Unlock()
-		go watchMgr.Start(ctx)
+		go watchMgr.Start(s.serviceContext())
 	}
 	s.opt.Logger.InfoContext(ctx, "api.started", "addr", ln.Addr().String(), "port", port)
 	return port, nil

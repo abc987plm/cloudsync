@@ -12,6 +12,14 @@
 // 生命周期：Server.Start 时对所有 active 盘起；新增盘 StartRoot；删除盘
 // StopRoot；进程退出 StopAll。USN 打不开（非 NTFS/权限/卷不支持）→ 一次性
 // WARN `sync.watch.unavailable` 并跳过该盘（周期对账兜底，不让同步停摆）。
+//
+// 生命周期所有权（P0 十六轮）：StartRoot 的入参 ctx **不是**运行期上下文。
+// 该函数在生产中被 HTTP 请求路径调用（建盘/解绑重绑），请求一返回
+// r.Context() 即取消；若监听挂在其上，intake 与 watcher 会在第一毫秒静默
+// 退出——本地变更只能等 pollInterval 周期对账（用户实测"放很久不同步"）。
+// 因此运行期 runCtx 恒定派生自 context.Background()，停止只由 StopRoot /
+// StopAll 控制；非主动退出（reader 永久错误等）打 WARN
+// `sync.watch.stopped_unexpectedly` 并摘除运行态，绝不静默。
 // 单盘互斥：watcher 溢出对账与周期调度共享 RootLocks，同盘永不并发执行。
 package sync
 
@@ -82,6 +90,10 @@ type watchedRoot struct {
 	cancel  context.CancelFunc
 	closer  io.Closer
 	watcher *Watcher
+	// stopRequested 标记"停止是 StopRoot/StopAll 主动发起的"（P0 十六轮）。
+	// 读写在 WatchManager.mu 保护下：StopRoot 在 cancel 前置 true，运行
+	// goroutine 退出时据此区分"正常停止"与"意外死亡"（后者必须告警）。
+	stopRequested bool
 }
 
 // WatchManager 管理所有同步盘的 USN 监听。
@@ -149,13 +161,28 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 			"err", "无法获取根目录 FRN（非 NTFS 或权限不足）→ 降级依赖周期对账")
 		return
 	}
+	// 生命周期所有权（P0 十六轮根因）：runCtx 派生自 Background，**不继承**
+	// 调用方 ctx——StartRoot 常在 HTTP 请求路径里被调用（建盘/解绑重绑），
+	// 请求一返回 r.Context() 即被取消；若监听挂在该 ctx 上，intake 与 watcher
+	// 会在第一毫秒静默退出，本地变更只能等 pollInterval 周期对账。
+	// 入参 ctx 降级为"启动前一次性 IO 用"；停止只由 StopRoot/StopAll 控制
+	// （进程退出走 StopAll，已在 Server.Shutdown 中调用）。
+	runCtx, cancel := context.WithCancel(context.Background())
+	if ctx != nil && ctx.Err() != nil {
+		// 调用方误传了请求/临时 ctx：留痕告警，但不阻止启动（同步不能停）。
+		m.opts.Logger.Warn("sync.watch.caller_ctx_canceled",
+			"root", root.ID, "msg", "调用方 ctx 已取消；监听改用服务级生命周期继续运行")
+	}
+
 	// 索引预热：把既有目录树的 FRN 写入 usn_frn_index（事件上溯需要祖先行；
-	// 新建目录/文件的事件行由 intake 自己维护）。后台执行，不阻塞启动。
-	go m.primeIndex(root.ID, volID, rootFRN, root.LocalPath)
+	// 新建目录/文件的事件行由 intake 自己维护）。后台执行，不阻塞启动；
+	// 跟随 runCtx：盘被停止时预热也应放弃（不写已解绑盘的索引）。
+	go m.primeIndex(runCtx, root.ID, volID, rootFRN, root.LocalPath)
 
 	reader, closer, err := m.opts.NewReader(root.LocalPath)
 	if err != nil {
 		// 降级：USN 不可用不影响周期对账（不让同步停摆）。
+		cancel()
 		m.opts.Logger.Warn("sync.watch.unavailable",
 			"root", root.ID, "path", root.LocalPath, "err", err.Error())
 		return
@@ -170,12 +197,12 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 		Stable:   m.opts.Stable,
 	})
 	if ierr != nil {
+		cancel()
 		_ = closer.Close()
 		m.opts.Logger.Warn("sync.watch.intake_failed", "root", root.ID, "err", ierr.Error())
 		return
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
 	w, werr := NewWatcher(WatcherOptions{
 		Reader: reader,
 		Intake: intake,
@@ -204,24 +231,63 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 		return
 	}
 
+	wr := &watchedRoot{cancel: cancel, closer: closer, watcher: w}
 	m.mu.Lock()
-	m.roots[root.ID] = &watchedRoot{cancel: cancel, closer: closer, watcher: w}
+	m.roots[root.ID] = wr
 	m.mu.Unlock()
 
 	go func() {
 		// 两条循环：intake 泵（把去抖/稳定后的变更冲给 Sink）+ watcher 读卷。
 		go intake.Run(runCtx, 0)
-		if rerr := w.Run(runCtx); rerr != nil && runCtx.Err() == nil {
-			m.opts.Logger.Warn("sync.watch.run_failed", "root", root.ID, "err", rerr.Error())
+		werr := w.Run(runCtx)
+		// 退出归因（P0 十六轮）：只有 StopRoot/StopAll 主动取消才是正常停止；
+		// 其余退出（reader 永久错误、intake 死亡后 watcher 仍跑等）意味着
+		// "实时通道已死"，必须告警并摘除运行态——否则 StartRoot 幂等表里
+		// 留一条僵尸记录，解绑重绑也起不来（本地变更只剩周期对账兜底）。
+		if m.markStoppedUnexpectedly(root.ID, wr) {
+			errText := "nil"
+			if werr != nil {
+				errText = werr.Error()
+			}
+			m.opts.Logger.Warn("sync.watch.stopped_unexpectedly",
+				"root", root.ID, "path", root.LocalPath, "err", errText,
+				"msg", "实时监听意外退出（非 StopRoot/StopAll），已摘除；本地变更改由周期对账兜底")
+			cancel()
+			if closer != nil {
+				_ = closer.Close()
+			}
+			return
 		}
 	}()
 	m.opts.Logger.Info("sync.watch.started", "root", root.ID, "path", root.LocalPath)
+}
+
+// markStoppedUnexpectedly 判断本次退出是否为"非主动停止"，是则顺带摘除运行态。
+//
+// 返回 true 表示：不是 StopRoot/StopAll 发起的（stopRequested=false）且当前
+// 表里仍是这条运行态（未被新的一次 StartRoot 覆盖）。整个判定在 m.mu 内完成，
+// 与 StopRoot 的置位/删除互斥，不会重复摘除。
+func (m *WatchManager) markStoppedUnexpectedly(rootID string, wr *watchedRoot) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if wr.stopRequested {
+		return false
+	}
+	cur, ok := m.roots[rootID]
+	if !ok || cur != wr {
+		return false
+	}
+	delete(m.roots, rootID)
+	return true
 }
 
 // StopRoot 停止单个同步盘的监听（幂等）。
 func (m *WatchManager) StopRoot(rootID string) {
 	m.mu.Lock()
 	wr, ok := m.roots[rootID]
+	if ok {
+		wr.stopRequested = true // 先置位再 cancel：退出 goroutine 据此判正常停止
+	}
 	delete(m.roots, rootID)
 	m.mu.Unlock()
 	if !ok {
@@ -256,14 +322,19 @@ func (m *WatchManager) Watching() int {
 
 // primeIndex 预热 FRN 索引：遍历目录树（仅目录），写入 (volume, frn, parent, name)。
 // 不阻塞监听启动；失败只告警（事件上溯在索引缺行时会丢弃该批，下一轮对账兜底）。
-func (m *WatchManager) primeIndex(rootID string, volID, rootFRN uint64, localPath string) {
+// ctx 跟随同步盘运行态（runCtx）：盘被停止时遍历即中止，不再写已解绑盘的索引。
+func (m *WatchManager) primeIndex(ctx context.Context, rootID string, volID, rootFRN uint64,
+	localPath string) {
 	if m.opts.Store == nil || m.opts.Store.USNIndex() == nil {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	frnByRel := map[string]uint64{"": rootFRN}
 	entries := make([]model.USNFrnEntry, 0, 256)
 	start := time.Now()
-	err := localpkg.Walk(context.Background(), localPath, localpkg.WalkOptions{
+	err := localpkg.Walk(ctx, localPath, localpkg.WalkOptions{
 		WithFRN: true,
 		Exclude: func(rel string) bool {
 			return rel == ".cloudsync-trash" // SDD §9.5 唯一定义点
@@ -291,10 +362,13 @@ func (m *WatchManager) primeIndex(rootID string, volID, rootFRN uint64, localPat
 		}
 		return nil
 	})
-	if len(entries) > 0 {
+	if len(entries) > 0 && ctx.Err() == nil {
 		_ = m.opts.Store.USNIndex().Upsert(context.Background(), entries)
 	}
 	if err != nil {
+		if ctx.Err() != nil {
+			return // 盘已停止：预热被主动放弃，不是故障（不打 WARN）
+		}
 		m.opts.Logger.Warn("sync.watch.prime_index_failed", "root", rootID, "err", err.Error())
 		return
 	}

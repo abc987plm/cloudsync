@@ -266,7 +266,7 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 		AccessToken:        tokenValue(cfg),
 		Info:               a.systemInfo,
 		Services:           svc,
-		Settings:           newSettingsBackend(a.phCtl, a.store),
+		Settings:           newSettingsBackend(a.phCtl, a.store, logger.Logger),
 		PlaceholderDecider: a.phCtl.Decider(),
 		Logger:             logger.Logger,
 	})

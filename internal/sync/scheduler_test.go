@@ -145,3 +145,65 @@ func TestSchedulerSkipsWhenRootLocked(t *testing.T) {
 		t.Fatalf("释放后应立即调度: %v", fake.ran)
 	}
 }
+
+// TestSchedulerUsesInjectedDefaultPollInterval 全局同步周期注入（P0 十六轮）：
+// PollInterval<=0 的盘按 SchedulerOptions.DefaultPollInterval 的返回值调度
+// （热改即时生效）；未注入时回落 model.DefaultPollIntervalSec。
+func TestSchedulerUsesInjectedDefaultPollInterval(t *testing.T) {
+	roots := []model.SyncRoot{{ID: "r1", State: model.SyncRootActive, PollInterval: 0}}
+	fake := &fakeRootReconciler{}
+	now := time.Unix(1700000000, 0)
+	injected := 60
+	sched := NewScheduler(SchedulerOptions{
+		Store:   &schedStore{roots: roots},
+		Factory: func(context.Context) (RootReconciler, error) { return fake, nil },
+		Now:     func() time.Time { return now },
+		DefaultPollInterval: func() int {
+			return injected
+		},
+	})
+
+	sched.TickOnce(context.Background())
+	if len(fake.ran) != 1 {
+		t.Fatalf("首轮应调度: %v", fake.ran)
+	}
+	// 30s：未到注入的 60s → 不跑。
+	now = now.Add(30 * time.Second)
+	sched.TickOnce(context.Background())
+	if len(fake.ran) != 1 {
+		t.Fatalf("未到注入周期不应重复调度: %v", fake.ran)
+	}
+	// 61s：注入值 60s 生效 → 重跑（若回落到默认 300s，这里就不会跑）。
+	now = now.Add(31 * time.Second)
+	sched.TickOnce(context.Background())
+	if len(fake.ran) != 2 {
+		t.Fatalf("应按注入的 60s 周期重跑: %v", fake.ran)
+	}
+	// 热改成 120s：距上次 31s → 本轮不跑（证明每轮重读注入值）。
+	injected = 120
+	now = now.Add(31 * time.Second)
+	sched.TickOnce(context.Background())
+	if len(fake.ran) != 2 {
+		t.Fatalf("改大周期后不应立即重跑: %v", fake.ran)
+	}
+
+	// 未注入（nil）→ 回落 model.DefaultPollIntervalSec（300s）。
+	fake2 := &fakeRootReconciler{}
+	now2 := time.Unix(1700000000, 0)
+	sched2 := NewScheduler(SchedulerOptions{
+		Store:   &schedStore{roots: roots},
+		Factory: func(context.Context) (RootReconciler, error) { return fake2, nil },
+		Now:     func() time.Time { return now2 },
+	})
+	sched2.TickOnce(context.Background())
+	now2 = now2.Add(61 * time.Second)
+	sched2.TickOnce(context.Background())
+	if len(fake2.ran) != 1 {
+		t.Fatalf("未注入时应回落默认 300s（61s 内不重跑）: %v", fake2.ran)
+	}
+	now2 = now2.Add(240 * time.Second) // 累计 301s
+	sched2.TickOnce(context.Background())
+	if len(fake2.ran) != 2 {
+		t.Fatalf("超过默认 300s 应重跑: %v", fake2.ran)
+	}
+}

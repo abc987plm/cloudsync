@@ -36,6 +36,10 @@ type SchedulerOptions struct {
 	Tick time.Duration
 	// Locks 是与 USN watcher 共享的单盘互斥（nil 则不互斥；P0 十一轮）。
 	Locks *RootLocks
+	// DefaultPollInterval 返回"未显式设置 pollInterval 的同步盘"使用的全局
+	// 周期（秒，P0 十六轮：设置项 sync.poll_interval_sec）。nil 或返回 ≤0
+	// 时回落 model.DefaultPollIntervalSec。app 层注入读设置的闭包。
+	DefaultPollInterval func() int
 }
 
 // Scheduler 是周期对账调度器（单 goroutine，进程生命周期内常驻）。
@@ -83,6 +87,9 @@ func (s *Scheduler) TickOnce(ctx context.Context) {
 		return
 	}
 	now := s.opts.Now()
+	// 全局默认周期惰性读取：只有存在"未指定 pollInterval"的盘时才读设置
+	// （避免每个 tick 都读库；设置项 sync.poll_interval_sec 仍热生效）。
+	fallback := 0
 	for i := range roots {
 		root := &roots[i]
 		// 仅活跃同步盘参与（暂停/错误/禁用由用户或状态机决定）。
@@ -91,7 +98,10 @@ func (s *Scheduler) TickOnce(ctx context.Context) {
 		}
 		interval := time.Duration(root.PollInterval) * time.Second
 		if root.PollInterval <= 0 {
-			interval = time.Duration(model.DefaultPollIntervalSec) * time.Second
+			if fallback <= 0 {
+				fallback = s.defaultPollInterval()
+			}
+			interval = time.Duration(fallback) * time.Second
 		}
 		if last, ok := s.lastRun[root.ID]; ok && now.Sub(last) < interval {
 			continue
@@ -143,6 +153,19 @@ func (s *Scheduler) reconcileOne(ctx context.Context, root *model.SyncRoot, now 
 		"errors", rep.Errors,
 		"list_requests", rep.ListRequests)
 	return true
+}
+
+// defaultPollInterval 返回全局默认同步周期（秒）。
+//
+// 来源优先级：SchedulerOptions.DefaultPollInterval（app 注入的设置读取闭包）
+// → model.DefaultPollIntervalSec。返回值恒为正（调度间隔不能为 0）。
+func (s *Scheduler) defaultPollInterval() int {
+	if s.opts.DefaultPollInterval != nil {
+		if v := s.opts.DefaultPollInterval(); v > 0 {
+			return v
+		}
+	}
+	return model.DefaultPollIntervalSec
 }
 
 // Interval 返回调度检查间隔（诊断用）。

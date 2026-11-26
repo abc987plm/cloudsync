@@ -712,3 +712,140 @@ func TestReconcileNowEndpoint(t *testing.T) {
 		t.Fatalf("应返回影响面: %s", body)
 	}
 }
+
+// ---- P0 十六轮：建盘后的实时监听必须用服务级 ctx ----
+
+// fakeWatchMgr 是 watchManager 接口的假实现：只记录 StartRoot 的入参与 ctx。
+// handler 在 ServeHTTP 的同 goroutine 内调用，无需加锁。
+type fakeWatchMgr struct {
+	ctxs     []context.Context
+	roots    []*model.SyncRoot
+	stopped  []string
+	stopAlls int
+}
+
+func (f *fakeWatchMgr) Start(context.Context) {}
+
+func (f *fakeWatchMgr) StartRoot(ctx context.Context, root *model.SyncRoot) {
+	f.ctxs = append(f.ctxs, ctx)
+	f.roots = append(f.roots, root)
+}
+
+func (f *fakeWatchMgr) StopRoot(rootID string) { f.stopped = append(f.stopped, rootID) }
+
+func (f *fakeWatchMgr) StopAll() { f.stopAlls++ }
+
+func (f *fakeWatchMgr) Watching() int { return len(f.roots) }
+
+// watchCtxKey 是服务级 ctx 的标记键（断言 StartRoot 拿到的是它）。
+type watchCtxKey struct{}
+
+// TestSyncRootCreateWatchUsesServiceContext 回归锚点（P0 十六轮根因）：
+//
+// 症状：解绑 → 重绑后往本地目录放文件很久都不同步（只能等 300s 周期对账）。
+// 根因：POST /sync-roots 调 startWatching(r.Context(), draft)，请求返回即
+// 取消 → intake/watcher 第一毫秒静默退出。
+//
+// 断言：POST 成功后 StartRoot 收到的是**服务级** ctx（带标记值且未被取消），
+// 不是请求 ctx。
+func TestSyncRootCreateWatchUsesServiceContext(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	fake := &fakeWatchMgr{}
+	// 注入服务级 ctx（带标记）：Start 未跑时 baseCtx 由测试直接置入。
+	a.s.mu.Lock()
+	a.s.baseCtx = context.WithValue(context.Background(), watchCtxKey{}, "service-level")
+	a.s.watchMgr = fake
+	a.s.mu.Unlock()
+
+	local := filepath.Join(a.dir, "watch-ctx")
+	if err := os.MkdirAll(local, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": "watchctx", "localPath": local,
+		"direction": "bidir",
+	})
+	data := a.mustStatus(rec, http.StatusCreated)
+	var created struct {
+		Root model.SyncRoot `json:"root"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatalf("创建响应解析失败: %v %s", err, data)
+	}
+
+	// 请求已结束：此处若仍传 r.Context()，监听在真实服务器上早已被取消。
+	if len(fake.roots) != 1 {
+		t.Fatalf("建盘后应启动监听，实际 %d 次", len(fake.roots))
+	}
+	if fake.roots[0].ID != created.Root.ID {
+		t.Fatalf("监听目标盘不符: got %s want %s", fake.roots[0].ID, created.Root.ID)
+	}
+	got := fake.ctxs[0]
+	if got == nil {
+		t.Fatal("StartRoot 收到 nil ctx（应传服务级 ctx）")
+	}
+	if v, _ := got.Value(watchCtxKey{}).(string); v != "service-level" {
+		t.Fatalf("StartRoot 必须收到服务级 ctx（收到的是请求 ctx？）: value=%v", got.Value(watchCtxKey{}))
+	}
+	if err := got.Err(); err != nil {
+		t.Fatalf("服务级 ctx 不应因请求结束而取消: %v", err)
+	}
+}
+
+// TestSyncRootCreatePollIntervalFromGlobalSetting 全局同步周期设置（P0 十六轮）：
+// 未显式指定 pollInterval → 取 sync.poll_interval_sec；显式值仍按 10~3600 校验；
+// 设置越界 → 回落默认 300。
+func TestSyncRootCreatePollIntervalFromGlobalSetting(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	ctx := context.Background()
+	if err := a.svc.Store().Settings().Set(ctx, SettingKeyPollIntervalSec, "global", "120"); err != nil {
+		t.Fatalf("写设置失败: %v", err)
+	}
+
+	create := func(cloudRel string, pollInterval int) *httptest.ResponseRecorder {
+		local := filepath.Join(a.dir, cloudRel)
+		if err := os.MkdirAll(local, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := map[string]any{
+			"accountId": a.accID, "cloudPath": cloudRel, "localPath": local,
+			"direction": "bidir",
+		}
+		if pollInterval != 0 {
+			body["pollInterval"] = pollInterval
+		}
+		return a.do(http.MethodPost, "/api/v1/sync-roots", body)
+	}
+	rootOf := func(rec *httptest.ResponseRecorder) model.SyncRoot {
+		t.Helper()
+		data := a.mustStatus(rec, http.StatusCreated)
+		var created struct {
+			Root model.SyncRoot `json:"root"`
+		}
+		if err := json.Unmarshal(data, &created); err != nil {
+			t.Fatalf("创建响应解析失败: %v %s", err, data)
+		}
+		return created.Root
+	}
+
+	// 未指定 → 取全局设置 120。
+	if got := rootOf(create("poll-default", 0)).PollInterval; got != 120 {
+		t.Fatalf("pollInterval=0 应取设置值 120，got %d", got)
+	}
+	// 显式传值优先（900 明显区别于全局 120 与默认 300；<60 的值会被
+	// model.NormalizeIntervals 钳到默认，属既有模型语义，不在本用例断言范围）。
+	if got := rootOf(create("poll-explicit", 900)).PollInterval; got != 900 {
+		t.Fatalf("显式 pollInterval 应保留 900，got %d", got)
+	}
+	// 显式越界仍拒绝（10~3600）。
+	if rec := create("poll-invalid", 5); rec.Code != http.StatusBadRequest {
+		t.Fatalf("pollInterval=5 应 400，got %d %s", rec.Code, rec.Body.String())
+	}
+	// 设置越界（5）→ 回落默认 300（不阻断建盘）。
+	if err := a.svc.Store().Settings().Set(ctx, SettingKeyPollIntervalSec, "global", "5"); err != nil {
+		t.Fatalf("写设置失败: %v", err)
+	}
+	if got := rootOf(create("poll-clamped", 0)).PollInterval; got != DefaultPollIntervalSec {
+		t.Fatalf("设置越界应回落 %d，got %d", DefaultPollIntervalSec, got)
+	}
+}

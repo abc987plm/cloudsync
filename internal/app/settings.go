@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 
 	"github.com/cloudsync/drive/internal/api"
@@ -17,11 +18,16 @@ type settingsBackend struct {
 	ctl *PlaceholderController
 	// store 用于持久化 KV 类设置（如 L1 阈值预下载，P0 十三轮）。
 	store store.Store
+	// logger 记录设置项的容错回落（越界/非法值按默认处理时必须留痕）。
+	logger *slog.Logger
 }
 
 // newSettingsBackend 构造。
-func newSettingsBackend(ctl *PlaceholderController, st store.Store) *settingsBackend {
-	return &settingsBackend{ctl: ctl, store: st}
+func newSettingsBackend(ctl *PlaceholderController, st store.Store, logger *slog.Logger) *settingsBackend {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &settingsBackend{ctl: ctl, store: st, logger: logger}
 }
 
 // Items 返回全量设置项（T-19 占位面）。
@@ -66,6 +72,14 @@ func (s *settingsBackend) Items(_ context.Context) ([]api.SettingItem, error) {
 			Type:        "int",
 			Default:     api.DefaultInlineDownloadMaxMB,
 			Description: "L1 占位模式下按大小阈值预下载：≤ 该值（MB）的云端文件对账后直接下载（双击即可打开）；更大文件保持占位并需手动下载。0 = 全部占位。",
+			Scope:       "global",
+		},
+		{
+			Key:         api.SettingKeyPollIntervalSec,
+			Value:       s.pollIntervalSec(context.Background()),
+			Type:        "int",
+			Default:     api.DefaultPollIntervalSec,
+			Description: "全局同步周期（秒）：未单独指定 pollInterval 的同步盘按该周期与云端对账（本地变更另有实时监听，不受影响）。允许 10~3600，默认 300；越界按默认值处理。",
 			Scope:       "global",
 		},
 		{
@@ -131,6 +145,28 @@ func (s *settingsBackend) Patch(ctx context.Context, patch map[string]any) (
 				return nil, nil, model.E(model.CodeParamInvalid, "%s 必须为 true", k)
 			}
 			applied[k] = s.ctl.Reprobe(ctx) // 回显新探测结论
+		case api.SettingKeyPollIntervalSec:
+			// 全局同步周期（秒）：必须是整数；越界（10~3600）按默认值保存并留痕，
+			// 不让一个笔误把云端收敛彻底关掉（默认 300s 始终可用）。
+			n, ok := toIntValue(v)
+			if !ok {
+				return nil, nil, model.E(model.CodeParamInvalid, "%s 必须是整数（秒）", k)
+			}
+			eff := n
+			if n < api.MinPollIntervalSec || n > api.MaxPollIntervalSec {
+				s.logger.Warn("settings.poll_interval.out_of_range",
+					"key", k, "value", n,
+					"min", api.MinPollIntervalSec, "max", api.MaxPollIntervalSec,
+					"fallback", api.DefaultPollIntervalSec)
+				eff = api.DefaultPollIntervalSec
+			}
+			if s.store == nil || s.store.Settings() == nil {
+				return nil, nil, model.E(model.CodeSysInternal, "settings 存储未装配")
+			}
+			if err := s.store.Settings().Set(ctx, k, "global", strconv.Itoa(eff)); err != nil {
+				return nil, nil, err
+			}
+			applied[k] = eff
 		default:
 			// 未知键忽略
 		}
@@ -151,6 +187,32 @@ func (s *settingsBackend) inlineMaxMB(ctx context.Context) int {
 	n, perr := strconv.Atoi(v)
 	if perr != nil || n < 0 {
 		return api.DefaultInlineDownloadMaxMB
+	}
+	return n
+}
+
+// pollIntervalSec 读取全局同步周期（秒；未设置/非法/越界返回默认 300）。
+func (s *settingsBackend) pollIntervalSec(ctx context.Context) int {
+	if s.store == nil || s.store.Settings() == nil {
+		return api.DefaultPollIntervalSec
+	}
+	v, err := s.store.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global")
+	if err != nil || v == "" {
+		return api.DefaultPollIntervalSec
+	}
+	n, perr := strconv.Atoi(v)
+	if perr != nil {
+		s.logger.Warn("settings.poll_interval.invalid",
+			"key", api.SettingKeyPollIntervalSec, "value", v, "err", perr.Error(),
+			"fallback", api.DefaultPollIntervalSec)
+		return api.DefaultPollIntervalSec
+	}
+	if n < api.MinPollIntervalSec || n > api.MaxPollIntervalSec {
+		s.logger.Warn("settings.poll_interval.out_of_range",
+			"key", api.SettingKeyPollIntervalSec, "value", n,
+			"min", api.MinPollIntervalSec, "max", api.MaxPollIntervalSec,
+			"fallback", api.DefaultPollIntervalSec)
+		return api.DefaultPollIntervalSec
 	}
 	return n
 }

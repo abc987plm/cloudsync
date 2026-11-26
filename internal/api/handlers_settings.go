@@ -46,10 +46,27 @@ const (
 	SettingKeyInlineDownloadMaxMB = "sync.l1.inline_download_max_mb"
 	// SettingKeyUnbindPurgeLocal 是解绑时清空本地目录开关（P0 十五轮，默认 true）。
 	SettingKeyUnbindPurgeLocal = "sync.unbind_purge_local"
+	// SettingKeyPollIntervalSec 是全局同步周期（秒，P0 十六轮，默认 300）：
+	// 建盘时未显式指定 pollInterval 的同步盘按该值周期对账（云端变化收敛；
+	// 本地变化仍走 USN 实时通道）。改设置即时生效（调度器每轮重读）。
+	SettingKeyPollIntervalSec = "sync.poll_interval_sec"
 )
 
 // DefaultInlineDownloadMaxMB 是阈值默认值（20MB）。
 const DefaultInlineDownloadMaxMB = 20
+
+// 全局同步周期（sync.poll_interval_sec）的取值范围与默认值。
+//
+// 下限 10s：低于此值周期对账会与实时通道打架（云端 List 风暴）；
+// 上限 3600s：再长就等于"关闭云端收敛"。越界一律按默认处理（不报错）。
+const (
+	// MinPollIntervalSec 是允许的最小同步周期（秒）。
+	MinPollIntervalSec = 10
+	// MaxPollIntervalSec 是允许的最大同步周期（秒）。
+	MaxPollIntervalSec = 3600
+	// DefaultPollIntervalSec 是全局同步周期默认值（秒），与模型默认一致。
+	DefaultPollIntervalSec = model.DefaultPollIntervalSec
+)
 
 // handleGetSettings 实现 GET /settings：全量设置。
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
