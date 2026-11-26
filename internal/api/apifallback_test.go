@@ -82,31 +82,72 @@ func TestUnknownAPIPathWithFullRoutes(t *testing.T) {
 	}
 }
 
-// TestMethodMismatchStays405 路径存在但方法不对 → 405 + Allow，不得退化成 404。
+// TestMethodMismatchStays405 "路径存在、方法不对"必须是 405 + 非空 Allow，
+// 不得退化成 404，也不得被 SPA 兜底吞成 200。
+//
+// 刻意走完整路由表（newHarness）：只有全路由模式下 `GET /` 这条 SPA 子树才
+// 存在，而它正是"GET 落在只注册了 POST 的子路径上"会把 405 吞成 200 的根因。
+// 用自检模式（newTestServer）跑后两行只会得到 404（/sync-roots 压根没注册），
+// 测不到真正要守的东西。
 func TestMethodMismatchStays405(t *testing.T) {
-	s := newTestServer(t, Options{Port: 0})
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/system/info", nil)
-	req.Header.Set("X-CSD-Request", "1") // 非 GET 必须带 CSRF 头，否则先被 CSRF 中间件挡掉
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, req)
+	h := newHarness(t, harnessOptions{})
+	cases := []struct {
+		method    string
+		path      string
+		wantAllow string // Allow 必须包含该方法；RFC 允许额外列出 HEAD，故用 Contains
+		why       string
+	}{
+		{http.MethodPost, "/api/v1/system/info", http.MethodGet,
+			"只有 GET 的路径 + 非 GET 方法 → 交回 mux 原生 405"},
+		{http.MethodDelete, "/api/v1/system/health", http.MethodGet,
+			"同上，换 DELETE 验探针集不依赖具体方法"},
+		{http.MethodPut, "/api/v1/sync-roots", http.MethodGet,
+			"只有 GET/POST 的路径 + 两者都不是的方法 → Allow 至少含其一"},
+		{http.MethodGet, "/api/v1/sync-roots/sr1/confirm", http.MethodPost,
+			"只注册了 POST 的子路径 + GET → GET 会命中 `GET /` 子树（SPA）"},
+	}
+	for _, c := range cases {
+		rec := h.do(c.method, c.path, nil)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s %s 状态码 = %d，期望 405（%s；body=%s）",
+				c.method, c.path, rec.Code, c.why, rec.Body.String())
+		}
+		allow := rec.Header().Get("Allow")
+		t.Logf("%s %s → 405, Allow=%q", c.method, c.path, allow)
+		// 显式断言非空：把 405 交回 mux 生成 Allow 之后，若哪天 mux 不再生成，
+		// 光靠 Contains 会以"Allow 里没有 GET"这种绕的原因失败。
+		if allow == "" {
+			t.Fatalf("%s %s 的 Allow 头为空（405 必须带 Allow；%s）", c.method, c.path, c.why)
+		}
+		if !strings.Contains(allow, c.wantAllow) {
+			t.Fatalf("%s %s 的 Allow = %q，应包含 %s", c.method, c.path, allow, c.wantAllow)
+		}
+		// 最要命的一种退化：405 被 SPA 兜底接走，回 200 + index.html。
+		if strings.Contains(rec.Body.String(), "<html") {
+			t.Fatalf("%s %s 返回了 HTML（405 被 SPA 吞成 200；%s）", c.method, c.path, c.why)
+		}
+	}
+}
 
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("状态码 = %d，期望 405（body=%s）", rec.Code, rec.Body.String())
+// TestUnknownAPIPathAnyMethodStaysJSON404 未注册的 /api/* 不分方法都是 404 JSON。
+// 404/405 的区分只能看"路径本身在不在"，不能看方法。
+func TestUnknownAPIPathAnyMethodStaysJSON404(t *testing.T) {
+	h := newHarness(t, harnessOptions{})
+	methods := []string{
+		http.MethodGet, http.MethodHead, http.MethodPost,
+		http.MethodPut, http.MethodPatch, http.MethodDelete,
 	}
-	allow := rec.Header().Get("Allow")
-	if !strings.Contains(allow, http.MethodGet) {
-		t.Fatalf("Allow = %q，应包含 GET", allow)
-	}
-	// 未知路径 + 非 GET：依然是 404 JSON（404/405 的区分不能靠方法）。
-	rec2 := httptest.NewRecorder()
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/definitely-not-exists", nil)
-	req2.Header.Set("X-CSD-Request", "1")
-	s.Handler().ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusNotFound {
-		t.Fatalf("未知路径 POST 状态码 = %d，期望 404（body=%s）", rec2.Code, rec2.Body.String())
-	}
-	env := decodeEnvelope(t, rec2.Body.String())
-	if env.Code != string("STORE_NOT_FOUND") {
-		t.Fatalf("code = %v，期望 STORE_NOT_FOUND", env.Code)
+	for _, m := range methods {
+		rec := h.do(m, "/api/v1/definitely-not-exists", nil)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s 未知路径状态码 = %d，期望 404（body=%s）", m, rec.Code, rec.Body.String())
+		}
+		if allow := rec.Header().Get("Allow"); allow != "" {
+			t.Fatalf("%s 未知路径不应带 Allow 头（Allow=%q）", m, allow)
+		}
+		env := decodeEnvelope(t, rec.Body.String())
+		if env.Code != string("STORE_NOT_FOUND") {
+			t.Fatalf("%s code = %v，期望 STORE_NOT_FOUND", m, env.Code)
+		}
 	}
 }
