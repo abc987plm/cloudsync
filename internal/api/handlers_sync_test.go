@@ -836,10 +836,14 @@ func TestSyncRootCreatePollIntervalFromGlobalSetting(t *testing.T) {
 	if got := rootOf(create("poll-default", 0)).PollInterval; got != 120 {
 		t.Fatalf("pollInterval=0 应取设置值 120，got %d", got)
 	}
-	// 显式传值优先（900 明显区别于全局 120 与默认 90；<60 的值会被
-	// model.NormalizeIntervals 钳到默认，属既有模型语义，不在本用例断言范围）。
+	// 显式传值优先（900 明显区别于全局 120 与默认 90）。
 	if got := rootOf(create("poll-explicit", 900)).PollInterval; got != 900 {
 		t.Fatalf("显式 pollInterval 应保留 900，got %d", got)
+	}
+	// P0 十七轮：10~59 也必须原样落库（模型下限已从 60 下调到 10，
+	// 此前 30 会被 NormalizeIntervals 钳成 300 = "接口接受、落库改写"）。
+	if got := rootOf(create("poll-low", 30)).PollInterval; got != 30 {
+		t.Fatalf("显式 pollInterval=30 应保留 30（模型下限已对齐 10），got %d", got)
 	}
 	// 显式越界仍拒绝（10~3600）。
 	if rec := create("poll-invalid", 5); rec.Code != http.StatusBadRequest {

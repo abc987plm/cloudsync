@@ -140,12 +140,18 @@ type SyncRoot struct {
 
 // 同步盘的默认参数（DDL 默认值同源，禁止各处散落字面量）。
 const (
-	// DefaultPollIntervalSec 是云端轮询默认周期（秒），允许 60–3600。
+	// DefaultPollIntervalSec 是云端轮询默认周期（秒）：未设置（0/负数）时的回落值。
 	DefaultPollIntervalSec = 300
 	// DefaultDebounceMs 是本地变更去抖窗口（毫秒）。
 	DefaultDebounceMs = 800
 	// MinPollIntervalSec / MaxPollIntervalSec 是轮询周期边界。
-	MinPollIntervalSec = 60
+	//
+	// 下限 10 秒（P0 十七轮从 60 下调，与 API 的 MinPollIntervalSec=10 对齐）：
+	// 此前 API 接受 10~59 但 NormalizeIntervals 会把它钳成 300，等于"接口接受、
+	// 落库偷偷改写"（用户设 30s 得到 5min 的隐性契约违背）。
+	// 语义：**低于 10（含 0/负数）= 未设置**，回落 DefaultPollIntervalSec（300）；
+	// 10~59 现在是合法值，原样保留。
+	MinPollIntervalSec = 10
 	MaxPollIntervalSec = 3600
 )
 
