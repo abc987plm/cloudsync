@@ -76,7 +76,7 @@ info:
       只比驱动类型并 WARN `sync.restore.legacy_manifest`）；同源判定主键由「`driveId`+`cloudRelPath`」
       更正为「**`accountId`+`cloudRelPath`**」。**非破坏性**：字段集合不变，仅 `reason` 新增一个
       取值 + 描述细化（严格按原 7 值枚举校验的客户端需放行新值）。
-      **第十八轮更正（2026-11-26，代码 `570213c`/`ad56bed`，主理人裁决）**：①**补齐 `GET /sync-roots/{id}`**
+      **第十八轮更正（2026-11-26，代码 `cafd59e`，主理人裁决）**：①**补齐 `GET /sync-roots/{id}`**
       （`data` 直出单个 `SyncRoot`，未找到 → 404，与 `DELETE /{id}`、`GET /{id}/states` 同口径）——
       该操作**本就在契约内**，本轮只是让实现追上声明，故 **操作/path/schema 计数不变（88/77/48）**；
       ②`PATCH /sync-roots/{id}` 明确标 **M3 待实现**（临时口径：解绑 + 重建），`SyncRootUpdate` schema
@@ -134,7 +134,7 @@ info:
       （`sha256(sorted(paths) + count + bytes)`）；影响面已变化时 token 失效并返回
       **409 `SYS_CONFIRM_STALE`**（前端需重新取一次 challenge）。
     - 驱动内部错误（`DRIVER_PANIC*`）统一返回 **503**，见 `components/responses/DriverPanic`。
-    - **未知 API 路径 = JSON 404，绝不回落 UI**（【第十八轮回写 2026-11-26，代码 `ad56bed`】）：
+    - **未知 API 路径 = JSON 404，绝不回落 UI**（【第十八轮回写 2026-11-26，代码 `cafd59e`】）：
       `/api` 与 `/api/*` 命名空间内**没有**任何路由认领的请求，统一返回统一错误壳的 **404**
       （`code=STORE_NOT_FOUND`，`message` 形如 `接口不存在: GET /api/v1/xxx`，带 `traceId`），
       **不再**被 `GET /` 的 SPA 兜底吞成 `200 + text/html`（旧行为让调用方 `resp.ok===true` 却在
@@ -1572,7 +1572,7 @@ paths:
         为落库生效值、`lastReconcileAt`/`state`/`pausedBy` 等字段一字不差），供详情展示与方向切换预览取值。
         不存在时与 `DELETE /sync-roots/{id}`、`GET /sync-roots/{id}/states` **同一口径**：透传 store 的
         未找到错误 → **404**（不另造错误码）。
-        **实现状态**：**P0 已实现（第十八轮，代码 `570213c`）**。此前该路径未注册，会落到 UI 的 SPA 兜底；
+        **实现状态**：**P0 已实现（第十八轮，代码 `cafd59e`）**。此前该路径未注册，会落到 UI 的 SPA 兜底；
         现已随「未知 `/api/*` 不再回落 SPA」一并收口（未知 API 路径统一 JSON 404，见全局约定）。
         批量读取仍推荐 `GET /sync-roots`（一次拿全量，避免 N 次往返）。
       responses:
