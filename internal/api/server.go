@@ -79,6 +79,18 @@ type Options struct {
 	PlaceholderDecider func() (engine model.PlaceholderEngine, creator cloudsync.PlaceholderCreator)
 	// Logger 是根日志器。
 	Logger *slog.Logger
+	// LogLevel 是可调日志级别面（nil = PATCH /system/log-level 返回 501）。
+	// 生产由 app 层用 *logx.Logger 实现；api 刻意不依赖 logx 的具体类型。
+	LogLevel LogLevel
+	// CacheMetrics 是缓存运行态指标来源（nil = /system/metrics 不出现 cache 段）。
+	// 当前生产装配尚无 cache.Manager（T-18 数据面未接入 app），故恒为 nil。
+	CacheMetrics CacheMetrics
+	// DataDir 是数据目录（诊断包落点；空 = 不落盘，仅在响应里内联返回）。
+	DataDir string
+	// DBPath 是索引库文件路径（诊断包报体积；空 = 不报）。
+	DBPath string
+	// DiagConfig 返回配置键值快照（未脱敏；api 按 includePaths 脱敏后写包）。
+	DiagConfig func() (map[string]any, error)
 }
 
 // watchManager 是 USN 实时监听管理器的接口面（生产 = *cloudsync.WatchManager）。
@@ -119,6 +131,10 @@ type Server struct {
 	// TTL 10 分钟（见 confirm.go）；map 由 issueDirectionChallenge 惰性初始化。
 	chMu       sync.Mutex
 	challenges map[string]challengeEntry
+	// 诊断限流（B6）：accountID → 上次诊断时刻。诊断会真实请求云端，
+	// 不做限流会把账号推进风控名单（见 handlers_account_ops.go）。
+	diagMu   sync.Mutex
+	diagLast map[string]time.Time
 }
 
 // New 构造服务（不启动监听）。
@@ -144,6 +160,11 @@ func (s *Server) routes() {
 	// 注册在 svc 早退之前：后端独立注入（handler 自守卫 nil）。
 	mux.HandleFunc("GET "+prefix+"/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH "+prefix+"/settings", s.handlePatchSettings)
+	// 运行时运维三端点（B 组 T-41）：同样注册在 svc 早退之前——
+	// log-level/diagnostics 只依赖 Options 注入面，服务层没装配也该可用。
+	mux.HandleFunc("PATCH "+prefix+"/system/log-level", s.handleSetLogLevel)
+	mux.HandleFunc("GET "+prefix+"/system/metrics", s.handleMetrics)
+	mux.HandleFunc("POST "+prefix+"/system/diagnostics", s.handleDiagnostics)
 
 	if s.svc == nil {
 		return // 服务层未装配（系统自检模式）
@@ -171,6 +192,14 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+prefix+"/accounts/{id}/probe", s.handleTriggerProbe)
 	// T-40：账号并列根（多空间账号页 + mount 只读判定）。
 	mux.HandleFunc("GET "+prefix+"/accounts/{id}/spaces", s.handleAccountSpaces)
+	// B 组 T-41：配额 / 重新授权 / 深度诊断（账号级动作）。
+	// 三者的路径都带 {id} 段，与上面的 /accounts/{id} 不冲突（多一段字面量）。
+	mux.HandleFunc("GET "+prefix+"/accounts/{id}/quota", s.handleAccountQuota)
+	mux.HandleFunc("POST "+prefix+"/accounts/{id}/reauthorize", s.handleReauthorizeAccount)
+	mux.HandleFunc("POST "+prefix+"/accounts/{id}/diagnose", s.handleDiagnoseAccount)
+	// B7：按驱动重置熔断。注意它是 /drivers/{driveId} 的子路径，
+	// ServeMux 按段数区分，不会与 GET /drivers/{driveId} 抢路由。
+	mux.HandleFunc("POST "+prefix+"/drivers/{driveId}/reset-breaker", s.handleResetBreaker)
 	// 文件
 	mux.HandleFunc("GET "+prefix+"/files", s.handleListFiles)
 	mux.HandleFunc("GET "+prefix+"/files/stat", s.handleStatFile)

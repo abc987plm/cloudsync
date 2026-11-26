@@ -248,6 +248,47 @@ func Guard(d Driver, opt GuardOptions) Driver {
 	return &guarded{inner: d, opt: opt}
 }
 
+// ResetBreaker 清除受守护实例的熔断状态（`POST /drivers/{driveId}/reset-breaker`）。
+//
+// 返回 (重置前的连击数, 是否命中了受守护实例)。非 Guard 包装的实例返回 ok=false
+// ——调用方据此区分"这个实例没有熔断器"与"熔断器已清零"，不要静默当成功。
+//
+// 注意熔断器是**per 实例**的（Guard 在未注入 Breaker 时自己 New 一个），
+// 所以"重置某个 driveId"在服务层是"遍历所有该 driveId 的账号实例逐个重置"，
+// 不存在全局开关可清。
+func ResetBreaker(d Driver) (panicCount int, ok bool) {
+	g, isGuarded := d.(*guarded)
+	if !isGuarded {
+		return 0, false
+	}
+	streak, _ := g.opt.Breaker.State()
+	g.opt.Breaker.Reset()
+	return streak, true
+}
+
+// BreakerState 返回受守护实例的熔断状态（open/half_open/closed）与连击数。
+//
+// 语义映射（与 openapi `breakerState` 枚举对齐）：
+//   - 熔断未到期        → open
+//   - 有连击但未熔断    → half_open（下次调用会真正试一次）
+//   - 无连击且未熔断    → closed
+func BreakerState(d Driver) (state string, panicCount int, ok bool) {
+	g, isGuarded := d.(*guarded)
+	if !isGuarded {
+		return "closed", 0, false
+	}
+	streak, until := g.opt.Breaker.State()
+	now := g.opt.Breaker.now()
+	switch {
+	case !until.IsZero() && now.Before(until):
+		return "open", streak, true
+	case streak > 0:
+		return "half_open", streak, true
+	default:
+		return "closed", 0, true
+	}
+}
+
 // GuardedMeta 返回包装器持有的元信息（测试与矩阵导出用）。
 func GuardedMeta(d Driver) (Meta, bool) {
 	if g, ok := d.(*guarded); ok {

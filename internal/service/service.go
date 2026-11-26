@@ -42,6 +42,9 @@ type Options struct {
 	Notifier *notify.Notifier
 	// ProbePolicy 覆盖探测策略（nil = authprobe.DefaultPolicy）。
 	ProbePolicy *authprobe.Policy
+	// Diag189 是 189 深度诊断的注入面（零值 = 生产端点 + 20s 超时；
+	// 测试注入 httptest 地址以避免真的打外网）。
+	Diag189 Diag189Config
 }
 
 // Service 是业务层聚合。

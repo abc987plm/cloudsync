@@ -9,6 +9,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"os"
@@ -269,6 +270,13 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 		Settings:           newSettingsBackend(a.phCtl, a.store, logger.Logger),
 		PlaceholderDecider: a.phCtl.Decider(),
 		Logger:             logger.Logger,
+		// 运行期日志级别（B 组）：app 持有 *logx.Logger（含 30 分钟自动回落），
+		// api 只认 LogLevel 窄接口，不认识 logx 的具体类型。
+		LogLevel: a.log,
+		// 诊断包落点与索引库路径（/system/diagnostics 的数据面）。
+		DataDir:    a.paths.DataDir,
+		DBPath:     a.paths.DBFile,
+		DiagConfig: a.diagnosticConfig,
 	})
 	a.steps = append(a.steps, "api")
 	return a, nil
@@ -454,6 +462,23 @@ func (a *App) systemInfo(ctx context.Context) (api.SystemInfo, error) {
 		LogFile:           a.log.CurrentFile(),
 		LogLevel:          a.log.CurrentLevel(),
 	}, nil
+}
+
+// diagnosticConfig 返回配置快照（未脱敏的键值树，供 /system/diagnostics 使用）。
+//
+// 为什么在这里折成 map 而不是让 api 依赖 config 包：api 不该知道配置的字段
+// 结构（那会把"配置项增减"耦合到 HTTP 层）；脱敏由 api 侧的 logx.Redactor
+// 统一做（敏感键名规则全库只有一份）。
+func (a *App) diagnosticConfig() (map[string]any, error) {
+	raw, err := json.Marshal(a.cfg)
+	if err != nil {
+		return nil, model.Wrap(model.CodeSysInternal, err, "序列化配置快照失败")
+	}
+	out := map[string]any{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, model.Wrap(model.CodeSysInternal, err, "解析配置快照失败")
+	}
+	return out, nil
 }
 
 // tokenValue 返回访问令牌（未启用时为空串）。

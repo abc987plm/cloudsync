@@ -167,6 +167,25 @@ func (e *Engine) Stats() Stats {
 	return e.stats
 }
 
+// QueueDepth 返回待执行任务数（内存队列长度，`GET /system/metrics` 用）。
+//
+// 语义边界：这是**内存队列**深度，不含"已落库为 queued 但尚未装进队列"的
+// 任务（重启后由 Start 的装载阶段一次性入队）。要"库里还有多少没做"请查
+// transfer_tasks 的 state 分布，不要把这个数字当权威。
+func (e *Engine) QueueDepth() int {
+	if e.q == nil {
+		return 0
+	}
+	return e.q.len()
+}
+
+// RunningCount 返回在飞任务数（已取到槽位、正在执行的 worker 条目）。
+func (e *Engine) RunningCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.running)
+}
+
 // addStat 累加计数器。
 func (e *Engine) addStat(fn func(*Stats)) {
 	e.statMu.Lock()

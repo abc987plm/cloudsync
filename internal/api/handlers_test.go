@@ -51,6 +51,9 @@ type harnessOptions struct {
 	fullCatalog bool
 	// authFlow 为 true 时注册带扫码会话的 fake 驱动（授权端点测试用）。
 	authFlow bool
+	// diag189 覆盖 189 深度诊断的端点（零值 = 生产地址；测试必须注入
+	// httptest 地址，否则会真的打外网）。
+	diag189 service.Diag189Config
 }
 
 // newHarness 构造环境并预置一个别名 acc1 的 mock 账号（经真实 CreateAccount 流程）。
@@ -96,6 +99,7 @@ func newHarness(t *testing.T, opt harnessOptions) *apiHarness {
 	}
 	svc, err := service.New(service.Options{
 		Store: db, Secrets: secrets, Registry: reg, SpoolDir: spool,
+		Diag189: opt.diag189,
 	})
 	if err != nil {
 		t.Fatalf("构造服务层失败: %v", err)
