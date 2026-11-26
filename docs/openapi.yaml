@@ -1888,10 +1888,27 @@ paths:
         危险操作（【评审 P0-04 整改】）。**家庭云同步盘（只读空间）本端点直接 400 `PARAM_FAMILY_RO`**，
         不进入确认流——只读空间的可用方向只有 `down_only`，切换到其他方向在语义上不成立
         （【评审 P0-02 整改 2026-11-14】）。
+        **实现状态：P0 已实现（第十九轮，代码 `245e953`）**——本端点同时是「危险操作确认流」
+        的**签发侧首次落地**（`internal/api/confirm.go`）：此前 `ConfirmChallenge` 只有 schema
+        没有 Go 类型、`WriteError` 不带 `data`，任何端点都签发不出挑战。
         未携带 `confirmToken` 时返回 **403 `SYS_CONFIRM_REQUIRED`**，
-        `data` 为 `ConfirmChallenge`，其 `impact` 描述该方向切换将影响的文件数与字节数。
-        前端确认后带 `confirmToken` 重放；token 单次有效 10 分钟、绑定影响面摘要，
-        影响面变化返回 **409 `SYS_CONFIRM_STALE`**。（1.2.0 的 428 语义并入 403。）
+        `data` 为 `ConfirmChallenge`（`impact.files` 为受影响条目数；**`impact.bytes` 当前恒为 0**，
+        见 403 响应的 `⚠️ GAP-01`）；前端确认后带 `confirmToken` 重放；token **单次有效、10 分钟**、
+        绑定影响面摘要，影响面变化 → **409 `SYS_CONFIRM_STALE`**。（1.2.0 的 428 语义并入 403。）
+
+        **`localOnlyStrategy`（本地独有文件处置，三值语义已钉死）**：
+        ①**必填条件**——仅当「从**允许上传**的方向切到**不允许上传**的方向」时必填
+        （`root.direction ∈ {bidir, up_only}` 且 `direction = down_only`）；其余迁移方向缺失时
+        默认 `keep_both`，传了则按传入值。缺失且命中必填条件 → 400 `PARAM_INVALID`。
+        ②**`upload`**：切换**前**先在**旧方向**下跑一次全量对账把本地独有文件上传掉，再落库；
+        上传失败**不阻断**方向切换（记 WARN `sync.direction.preupload_failed`）——方向是用户意图，
+        不该被网络问题卡住。
+        ③**`discard`**：把 `local_only` 与 `pending_upload` 条目置 `ignored`（复用 11 态现成状态，
+        **不新造状态**）。**本地文件一律不删**——这是「不再跟踪」不是「删除本地数据」，
+        与解绑的 `localCleanup`（会清空本地）**语义完全不同**，前端文案禁止混用。
+        ④**`keep_both`**：条目状态原样保留、本地文件留在原处；将来切回 `bidir`/`up_only` 可原样续传。
+        ⑤三者共同硬约束：**本端点不产生任何本地删除动作**。
+        ⑥成功后 `data.estimatedChanged` 回显本次受影响的本地独有条目数（与 403 时 `impact.files` 同源）。
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       requestBody:
@@ -1903,7 +1920,15 @@ paths:
               required: [direction]
               properties:
                 direction: { type: string, enum: [bidir, up_only, down_only] }
-                localOnlyStrategy: { type: string, enum: [upload, discard, keep_both] }
+                localOnlyStrategy:
+                  type: string
+                  enum: [upload, discard, keep_both]
+                  description: |
+                    本地独有文件处置策略。**仅当从允许上传的方向（`bidir`/`up_only`）切到
+                    `down_only` 时必填**（缺失 → 400 `PARAM_INVALID`）；其它迁移方向缺失时默认
+                    `keep_both`。语义：`upload` = 切换前先在旧方向下把本地独有文件上传掉
+                    （失败不阻断切换，仅 WARN）；`discard` = 本地独有条目置 `ignored`（**不删本地文件**）；
+                    `keep_both` = 状态与文件都原样保留（切回可续传）。**任何一值都不删除本地文件。**
                 confirmToken:
                   type: string
                   description: 由 403 响应的 `ConfirmChallenge.confirmToken` 获取；单次有效
@@ -1929,6 +1954,19 @@ paths:
           description: |
             `SYS_CONFIRM_REQUIRED`：需先确认影响面。`data` = `ConfirmChallenge`
             `{confirmToken, expiresAt, impact:{files,bytes,sample[]}, confirmWord?, reason}`
+            （方向切换不下发 `confirmWord`）。
+
+            **⚠️ GAP-01（M3）：`impact.bytes` 当前恒为 0。** 原因：影响面来自
+            `sync.Report`（`internal/sync/reconcile.go`），它**只有条目计数、没有字节聚合**；
+            `model.SyncStateRow`（`internal/model/syncstate.go`）也**没有文件 size 字段**
+            （仅有 `cachedBytes`，语义是**缓存占用**，不能当文件大小用）。因此本端点**不臆造**字节数，
+            `bytes: 0` 是"未知"而非"零字节"。`impact.sample` 由**同一轮预估**采集
+            （`sync.Report.OnlyLocalSample`，与 `impact.files` 同源，至多 5 条 `relPath`），
+            因此样本条数必然 ≤ `impact.files`；预估未给样本时才兜底查状态表
+            （`local_only` + `pending_upload` 两类都算"仅本地"，单查前者会漏）。
+            补救路径（M3）：在 `Estimate` 里增加 `onlyLocalBytes` 聚合（对账扫描时顺带累加 size）后，
+            `impact.bytes` 直接读该值，同时 `Estimate` schema 增加同名可选字段。
+            来源与归属见 SDD §12.2 的 **GAP 待办编号表**（GAP-01）。
           content:
             application/json:
               schema:
@@ -1938,7 +1976,7 @@ paths:
                     properties:
                       data: { $ref: "#/components/schemas/ConfirmChallenge" }
         "409":
-          description: "`SYS_CONFIRM_STALE`：影响面已变化，请重新获取 challenge"
+          description: "`SYS_CONFIRM_STALE`：影响面已变化（期间文件被增删/方向或策略变了）、令牌过期、跨盘重放、或令牌已被使用，请重新获取 challenge"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -3040,17 +3078,24 @@ components:
     ConfirmChallenge:
       type: object
       description: |
-        危险操作（`/files/delete`、`/cache/evict`、`/sync-roots/{id}/direction`）在
-        403 `SYS_CONFIRM_REQUIRED` / 409 `SYS_CONFIRM_STALE` 响应的 `data` 中返回。
-        前端两步闭环：**首次调用拿本对象 → 用户确认 → 带 `confirmToken` 重放**。
+        危险操作在 403 `SYS_CONFIRM_REQUIRED` 响应的 `data` 中返回，前端两步闭环：
+        **首次调用拿本对象 → 用户确认 → 带 `confirmToken` 重放**。
+        **实现状态（第十八轮末实测）**：本 schema 的**唯一生产签发点**是
+        `POST /sync-roots/{id}/direction`（第十九轮落地，`internal/api/confirm.go`）；
+        `/files/delete`、`/cache/evict` **尚未实现**（标 ⚠️ M3，届时复用同一套签发设施）。
+        在本轮之前，本对象**没有任何 Go 实体**（只有本文件与几行注释提到它），
+        「403/428 确认流闭环」曾是**不成立的描述**——完整沿革见 SDD §12.4.6。
       required: [confirmToken, expiresAt, impact]
       properties:
         confirmToken:
           type: string
           description: |
-            单次有效令牌（首次使用后立即失效）。有效期 **10 分钟**。
-            **绑定影响面摘要** `sha256(sorted(paths) + count + bytes)`：
-            重放时若实际影响面与该摘要不符（期间文件被增删），返回 409 `SYS_CONFIRM_STALE`。
+            **单次有效**令牌（成功消费即失效）。有效期 **10 分钟**（服务端内存表 + TTL，
+            进程重启即全部作废——危险操作本就该重新确认）。
+            令牌 = **影响面的确定性摘要**（sha256 前 32 hex）：同影响面 ⇒ 同 token，
+            影响面任何一项变化 ⇒ token 必变；重放时服务端按**当前**影响面重算并与请求值比对，
+            不等即 **409 `SYS_CONFIRM_STALE`**。各端点的摘要输入项不同（方向切换：`rootId`、
+            `direction`、`localOnlyStrategy` 与 6 个影响面计数），逐项定义见 SDD §12.4.6。
         expiresAt: { type: integer, format: int64, description: 过期时刻（Unix 毫秒） }
         impact: { $ref: "#/components/schemas/ConfirmImpact" }
         confirmWord:
@@ -3058,7 +3103,7 @@ components:
           nullable: true
           description: |
             需用户**手工输入**的确认词（SRS FR-24）。仅 `mode=permanent` 删除与
-            `mode=purgeCache` 解绑时下发；为空表示本操作无需手输。
+            `mode=purgeCache` 解绑时下发；为空表示本操作无需手输（方向切换恒为空/缺省）。
             前端**禁止自造确认词文案**，必须原样展示本字段。
         reason:
           type: string
@@ -3071,10 +3116,17 @@ components:
       description: 影响面摘要（UI 用它渲染「将删除 N 个文件 / 释放 M 字节」）
       properties:
         files: { type: integer, description: 受影响文件/目录条目数 }
-        bytes: { type: integer, format: int64, description: 合计字节数；未知为 -1 }
+        bytes:
+          type: integer
+          format: int64
+          description: |
+            合计字节数。**`0` = 未知/未聚合**（不是"零字节"）——当前所有签发点都是 0，
+            因为 `sync.Report` 无字节聚合、`SyncStateRow` 无 size 列（见 **GAP-01**，
+            `/sync-roots/{id}/direction` 的 403 描述与 SDD §12.2 GAP 表）。
+            **历史草案里"未知为 -1"的写法作废**：实现一律给 0，UI 侧对 `bytes<=0` 不展示字节数。
         sample:
           type: array
-          description: 抽样路径（最多 10 条，供 UI 展示「含 xxx.docx」）
+          description: 抽样路径（最多 10 条；方向切换取 `local_only` 前 5 条 `relPath`，供 UI 展示「含 xxx.docx」）
           items: { type: string }
 
     # ---- 1.3.0 新增：SSE 一次性令牌（【评审 P1-01 整改】）----
