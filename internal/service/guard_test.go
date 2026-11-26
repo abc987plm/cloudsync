@@ -56,7 +56,7 @@ func TestGuardGoroutineRecoversPanic(t *testing.T) {
 	}
 
 	out := buf.String()
-	for _, want := range []string{"service.goroutine_panic", "test_worker", "stack"} {
+	for _, want := range []string{"app.goroutine_panic", "test_worker", "stack"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("日志缺少 %q: %s", want, out)
 		}
@@ -78,7 +78,7 @@ func TestGuardGoroutineRunsFnWhenNoPanic(t *testing.T) {
 	if ran != 1 {
 		t.Fatalf("fn 应执行一次，got %d", ran)
 	}
-	if strings.Contains(buf.String(), "service.goroutine_panic") {
+	if strings.Contains(buf.String(), "app.goroutine_panic") {
 		t.Fatalf("无 panic 不应写 panic 日志: %s", buf.String())
 	}
 }

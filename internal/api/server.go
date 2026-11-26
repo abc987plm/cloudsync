@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/service"
 	cloudsync "github.com/cloudsync/drive/internal/sync"
@@ -359,7 +360,10 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 				return rec, nil
 			},
 		})
-		go sched.Run(ctx)
+		// 周期调度是常驻 goroutine：panic 兜底后只让调度自身退出（周期对账停摆，
+		// 由日志 `app.goroutine_panic` + goroutine=scheduler 暴露），进程与其他
+		// 功能（含实时监听）继续存活——比"整客户端消失"好得多。
+		go logx.Guard("scheduler", s.opt.Logger, func() { sched.Run(ctx) })
 		// USN 实时监听装配（P0 十一轮根因）：本地变更 → intake（去抖 800ms/
 		// 写入完成判定）→ StateEngine → 传输任务（端到端 ≤2s）。此前该管线
 		// 从未被装配，本地新建文件只能等 300s 周期对账。
@@ -387,7 +391,9 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 		s.syncLocks = locks
 		s.watchMgr = watchMgr
 		s.mu.Unlock()
-		go watchMgr.Start(s.serviceContext())
+		// 监听管理器也是常驻 goroutine（内部还会派生每盘 watcher）：它炸掉的
+		// 后果是"实时通道全死、只剩周期对账"，但绝不能带走进程。
+		go logx.Guard("watch_manager", s.opt.Logger, func() { watchMgr.Start(s.serviceContext()) })
 	}
 	s.opt.Logger.InfoContext(ctx, "api.started", "addr", ln.Addr().String(), "port", port)
 	return port, nil

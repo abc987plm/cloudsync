@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/cloudsync/drive/internal/driver"
+	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/store"
 )
@@ -223,8 +224,16 @@ func (e *Engine) Start(ctx context.Context) error {
 		e.q.push(queued[i].ID)
 	}
 	// ③ 单 worker。
+	// panic 兜底（P1 十八轮）：worker 是常驻消费循环，且是**云端响应解码**的
+	// 落点（驱动返回异常结构 / 分片位图边界）。它炸掉等于传输停摆，但绝不能
+	// 带走进程：兜住后 drain 完队列就退出，UI 侧表现为"任务不动"，
+	// 日志 app.goroutine_panic 里能拿到 goroutine=transfer_worker 与栈。
+	// 注：logx 是叶子日志门面（零云盘依赖），不破坏本包"只依赖 model/store/
+	// driver"的分层约定（它不属于任何业务层）。Logger 是本地最小接口（见
+	// Logger 定义，为便于测试注入而不直接吃 *slog.Logger），故此处传 nil
+	// 回落 slog.Default()——生产上即装配好的全局日志器。
 	e.wg.Add(1)
-	go e.worker()
+	go logx.Guard("transfer_worker", nil, e.worker)
 	e.opts.Logger.Info("transport.started", "queued", len(queued))
 	return nil
 }

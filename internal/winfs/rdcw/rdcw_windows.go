@@ -30,6 +30,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/cloudsync/drive/internal/logx"
 )
 
 // 动作类型（FILE_NOTIFY_INFORMATION.Action 的语义化）。
@@ -103,7 +105,13 @@ func NewWatcher(dir string) (*Watcher, error) {
 		trig: make(chan Trigger, 4096),
 	}
 	w.wg.Add(1)
-	go w.loop()
+	// panic 兜底（P1 十八轮）：本循环是"读目录变更 → 投递触发"的常驻线程，
+	// FILE_NOTIFY_INFORMATION 解析（变长记录、UTF-16 边界、越界指针）是本仓
+	// 最容易 panic 的地方之一。兜住后 loop 自身的 defer 仍会跑（loopExited
+	// 置位 + wg.Done），因此 Stop() 不会死等；Watcher 降级为"不再触发"，
+	// USN reader 由字节/时间触发兜底，同步不停摆。本包无 logger（纯 winapi
+	// 封装），传 nil 回落 slog.Default()。
+	go logx.Guard("usn_reader", nil, w.loop)
 	return w, nil
 }
 

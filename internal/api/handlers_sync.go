@@ -34,6 +34,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/cloudsync/drive/internal/driver"
+	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/service"
 	"github.com/cloudsync/drive/internal/sync"
@@ -636,7 +637,9 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 
 	// 首次对账异步触发（验收②：创建到对账开始 ≤3s——本进程内起 goroutine
 	// 无调度延迟；报告落 settings KV 供观测）。
-	go s.runFirstReconcile(draft.ID)
+	// 虽是"单次任务"而非循环，但它在后台跑全树对账（最容易踩驱动返回异常
+	// 结构的地方），panic 无人 recover 同样带走整个进程 → 必须兜住。
+	go logx.Guard("first_reconcile", s.opt.Logger, func() { s.runFirstReconcile(draft.ID) })
 	// USN 实时监听（P0 十一轮）：新盘立即开始监听本地变更（失败降级 WARN，
 	// 周期对账兜底）。必须传**服务级** ctx —— P0 十六轮根因：此处原本传
 	// r.Context()，POST 返回即取消，监听从第一毫秒就是死的（解绑重绑后

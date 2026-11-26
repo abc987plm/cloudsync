@@ -53,6 +53,14 @@ func startWriter(baseCtx context.Context, db *sql.DB, log *slog.Logger) *writer 
 		quit:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
+	// 【刻意不接 logx.Guard（P1 十八轮，勿"顺手统一"）】
+	// 本 loop 是**唯一的库写者**：所有 INSERT/UPDATE/DELETE 都经 ch 串行提交。
+	// 若在这里 recover 掉 panic，后果是：写者 goroutine 死亡但进程存活 →
+	// ch 里的请求永远等不到 done（每个写入方都在 select 里被 ctx 超时兜成
+	// "结果未知"）、后续写入全部堆积，DB 事实上不可用而**没有任何崩溃信号**，
+	// 上层把"数据库已死"当成"业务暂时忙"，迟早演成静默数据丢失。
+	// 安全失败形态是相反的：panic 即进程退出（故障显式暴露 + 崩溃日志/转储），
+	// 由常驻进程的看护方重启恢复。因此这里保持裸 `go w.loop()`。
 	go w.loop()
 	return w
 }

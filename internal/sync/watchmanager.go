@@ -31,6 +31,7 @@ import (
 	"time"
 
 	localpkg "github.com/cloudsync/drive/internal/fs/local"
+	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/store"
 )
@@ -177,7 +178,11 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 	// 索引预热：把既有目录树的 FRN 写入 usn_frn_index（事件上溯需要祖先行；
 	// 新建目录/文件的事件行由 intake 自己维护）。后台执行，不阻塞启动；
 	// 跟随 runCtx：盘被停止时预热也应放弃（不写已解绑盘的索引）。
-	go m.primeIndex(runCtx, root.ID, volID, rootFRN, root.LocalPath)
+	// panic 兜底（P1 十八轮）：预热是后台单次任务，炸了不能带走进程；吞掉后
+	// 盘照常监听（只是祖先行要等首条事件后的兜底路径补齐）。
+	go logx.Guard("watch_prime_index", m.opts.Logger, func() {
+		m.primeIndex(runCtx, root.ID, volID, rootFRN, root.LocalPath)
+	})
 
 	reader, closer, err := m.opts.NewReader(root.LocalPath)
 	if err != nil {
@@ -236,9 +241,14 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 	m.roots[root.ID] = wr
 	m.mu.Unlock()
 
-	go func() {
+	// panic 兜底（P1 十八轮）：两条循环各自独立兜住——
+	//   watch_root   外层：watcher 读卷循环（USN 解析 panic 的直接落点）；
+	//   watch_intake 内层：intake 泵（去抖/稳定/配对）。intake 死掉而 watcher
+	//   还活着，正是"实时通道已死"的一种（事件照读、但永不上抛），必须独立
+	//   兜住并各自留一条 app.goroutine_panic，否则两者互相掩盖。
+	go logx.Guard("watch_root", m.opts.Logger, func() {
 		// 两条循环：intake 泵（把去抖/稳定后的变更冲给 Sink）+ watcher 读卷。
-		go intake.Run(runCtx, 0)
+		go logx.Guard("watch_intake", m.opts.Logger, func() { intake.Run(runCtx, 0) })
 		werr := w.Run(runCtx)
 		// 退出归因（P0 十六轮）：只有 StopRoot/StopAll 主动取消才是正常停止；
 		// 其余退出（reader 永久错误、intake 死亡后 watcher 仍跑等）意味着
@@ -258,7 +268,7 @@ func (m *WatchManager) StartRoot(ctx context.Context, root *model.SyncRoot) {
 			}
 			return
 		}
-	}()
+	})
 	m.opts.Logger.Info("sync.watch.started", "root", root.ID, "path", root.LocalPath)
 }
 

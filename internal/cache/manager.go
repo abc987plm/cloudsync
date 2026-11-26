@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/store"
 )
@@ -156,7 +157,10 @@ func NewManager(st store.CacheEntryStore, root string, cfg Config, clock Clock) 
 		return nil, err
 	}
 	m.used.Store(used)
-	go m.flushLoop()
+	// panic 兜底（P1 十八轮）：命中计数落库循环是常驻 goroutine。它炸掉的
+	// 后果只是统计停更（淘汰决策按内存计数仍可继续），绝不能带走进程。
+	// 本包不持有 logger（Manager 只依赖 store/clock），传 nil 回落默认日志器。
+	go logx.Guard("cache_flush", nil, m.flushLoop)
 	return m, nil
 }
 

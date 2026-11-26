@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cloudsync/drive/internal/driver/httpclient"
+	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/notify"
 )
@@ -169,9 +170,14 @@ func (l *Loop) scanRound(ctx context.Context) {
 		}
 		// 各账号独立 goroutine：单账号慢不拖累其他账号的周期（探测池面由
 		// Prober 实现控制并发；M1 账号数小，不加全局池）。
-		go func(id string) {
-			_, _, _ = l.ProbeNow(ctx, id, model.ProbeTriggerSchedule)
-		}(a.ID)
+		// panic 兜底（P1 十八轮）：单账号探测会解云端响应/凭证结构，panic
+		// 不能带走进程（否则一个坏凭证就让整个客户端消失）。兜住后本账号
+		// 本轮无结果，扫描循环下一轮照常推进。本包不持有 logger，传 nil
+		// 回落默认日志器。
+		accountID := a.ID // 显式捕获，避免闭包与循环变量耦合
+		go logx.Guard("auth_probe", nil, func() {
+			_, _, _ = l.ProbeNow(ctx, accountID, model.ProbeTriggerSchedule)
+		})
 	}
 }
 
