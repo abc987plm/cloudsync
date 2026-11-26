@@ -1556,12 +1556,15 @@ paths:
       tags: [sync]
       summary: 同步盘详情
       description: |
-        **⚠️ 实现状态（2026-11-26 实测，待主理人裁决）**：本端点在 M2 **尚未实现**
-        （`registerSyncRoutes` 只注册 list/create/delete/states/confirm/conflict/reconcile）。
-        当前 `GET /api/v1/sync-roots/{id}` 会落到 UI 的 SPA 兜底，返回 **200 + text/html**
-        （不是 JSON，也不会返回 404）——客户端拼错路径同样会被掩盖。**请改用
-        `GET /sync-roots` 列表**读取（元素的 `pollInterval` 即落库生效值）。
-        契约去留见 docs/CONTRACT-DELTA.md #19。
+        **⚠️ 实现状态：M3 待实现（当前未注册路由）**——主理人 2026-11-26 裁定**保留契约、不删声明**，
+        依据 SRS：FR-31「同步盘创建与绑定」把方向/冲突策略/删除策略/排除规则/缓存上限列为同步盘属性
+        （SRS L369），FR-38 要求「**规则变更**后已同步文件不回溯删除」（SRS L438），UAT-11 要求「切换
+        删除策略为安全模式」（SRS L1227），UAT-36 要求「添加排除规则 `node_modules/`」（SRS L1242），
+        UI 规格为「新建/**编辑**抽屉」（SRS L1023）——修改既有同步盘配置是**已被验收的需求**，缺的是实现。
+        现状：`registerSyncRoutes` 只注册 list/create/delete/states/confirm/conflict/reconcile，`GET` 会
+        落到 UI 的 SPA 兜底返回 **200 + text/html**（不是 JSON 也不是 404）——**在此之前请用
+        `GET /sync-roots` 列表**读取（元素的 `pollInterval` 即落库生效值）。补齐计划见
+        docs/CONTRACT-DELTA.md #19（P0：JSON 404 兜底 + 本端点 ≈20 行；PATCH 需 store.Update ≈200 行）。
       responses:
         "200":
           description: OK
@@ -1578,11 +1581,14 @@ paths:
       tags: [sync]
       summary: 修改同步盘（部分更新，【评审 P2-05 整改】改用 SyncRootUpdate）
       description: |
-        **⚠️ 实现状态（2026-11-26 实测，待主理人裁决）**：本端点在 M2 **尚未实现**
-        （无 handler；`service`/`store` 也**没有**通用 Update，只有 `UpdateState` /
-        `UpdateDirection` / `UpdateUSNCursor`）。补齐需新增 `SyncRootStore.Update` +
-        service 层校验复用（≈200 行）。在此之前修改设置请走 `PATCH /settings`（全局项）
-        或「解绑 + 重新创建」（MVP 口径）。契约去留见 docs/CONTRACT-DELTA.md #19。
+        **⚠️ 实现状态：M3 待实现（当前未注册路由）**——主理人 2026-11-26 裁定**保留契约、不删声明**，
+        依据 SRS：FR-32「切换方向需二次确认并给出预估」（SRS L380）、FR-38「规则变更后不回溯删除」
+        （SRS L438）、UAT-11 切换删除策略（SRS L1227）、UAT-36 新增排除规则（SRS L1242）、
+        UI「新建/**编辑**抽屉」（SRS L1023）。现状：无 handler，且 `service`/`store` 也**没有**通用
+        Update（只有 `UpdateState`/`UpdateDirection`/`UpdateUSNCursor`），补齐需新增
+        `SyncRootStore.Update` + service 层校验复用（`PARAM_FAMILY_RO`/嵌套/大小写冲突/
+        `pollInterval` 范围，≈200 行）。在此之前：全局项走 `PATCH /settings`，逐盘改属性走
+        「解绑 + 重新创建」（MVP 口径）。补齐计划见 docs/CONTRACT-DELTA.md #19。
         1.3.0 起请求体为 `SyncRootUpdate`：**全部字段可选**，且**不含** `cloudPath`/`localPath`。
         改路径等于换绑（会产生影响面与数据风险），走独立端点并复用确认流：
         `POST /sync-roots/{id}/direction` 同级的新路径变更端点（V1.x 交付；MVP 内先解绑再创建）。
