@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -196,14 +197,33 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	// ---- errors（条目级失败/冲突计数；读库失败不阻断其它段） ----
 	if s.svc != nil && s.svc.Store() != nil {
-		if byState, err := s.svc.Store().SyncStates().CountByState(r.Context(), ""); err == nil {
-			data["errors"] = map[string]any{
-				string(model.StateFailed):   byState[model.StateFailed],
-				string(model.StateConflict): byState[model.StateConflict],
+		bestEffort(s.opt.Logger, "errors", func() {
+			if byState, err := s.svc.Store().SyncStates().CountByState(r.Context(), ""); err == nil {
+				data["errors"] = map[string]any{
+					string(model.StateFailed):   byState[model.StateFailed],
+					string(model.StateConflict): byState[model.StateConflict],
+				}
 			}
-		}
+		})
 	}
 	WriteOK(w, r, data)
+}
+
+// bestEffort 执行一段**可选**的数据补充：出错（含半装配的 Store 引发的
+// panic）就整段跳过并记一条 WARN，绝不让"多给一个字段"把端点打成 500。
+//
+// 为什么这里明确吞 panic 而不让它冒到 recoverMiddleware：指标与诊断包是用户
+// 在"出故障时"才打开的页面，它们自己 500 等于把唯一的观测手段也砸了。
+// 代价是要能看见跳过——所以每次都记 section 与 panic 文本，且只包住
+// 可选段（真实业务路径不经过这里）。
+func bestEffort(log *slog.Logger, section string, fn func()) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			log.Warn("api.optional_section_skipped",
+				"section", section, "panic", fmt.Sprint(rec))
+		}
+	}()
+	fn()
 }
 
 // diagnosticReport 是诊断包主体（落盘内容与响应内联内容完全相同）。
@@ -307,27 +327,29 @@ func (s *Server) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 同步面摘要（有服务层才有）。
+	// 同步面摘要（有服务层才有；半装配的 Store 缺段而不是 500）。
 	if s.svc != nil && s.svc.Store() != nil {
-		if roots, err := s.svc.Store().SyncRoots().List(ctx); err == nil {
-			byState := map[string]int{}
-			for i := range roots {
-				byState[string(roots[i].State)]++
-			}
-			rep.Sync = map[string]any{"roots": len(roots), "rootsByState": byState}
-		}
-		if byState, err := s.svc.Store().SyncStates().CountByState(ctx, ""); err == nil {
-			entries := map[string]int64{}
-			for st, n := range byState {
-				if st.IsValid() {
-					entries[string(st)] = n
+		bestEffort(s.opt.Logger, "diagnostics.sync", func() {
+			if roots, err := s.svc.Store().SyncRoots().List(ctx); err == nil {
+				byState := map[string]int{}
+				for i := range roots {
+					byState[string(roots[i].State)]++
 				}
+				rep.Sync = map[string]any{"roots": len(roots), "rootsByState": byState}
 			}
-			if rep.Sync == nil {
-				rep.Sync = map[string]any{}
+			if byState, err := s.svc.Store().SyncStates().CountByState(ctx, ""); err == nil {
+				entries := map[string]int64{}
+				for st, n := range byState {
+					if st.IsValid() {
+						entries[string(st)] = n
+					}
+				}
+				if rep.Sync == nil {
+					rep.Sync = map[string]any{}
+				}
+				rep.Sync["entriesByState"] = entries
 			}
-			rep.Sync["entriesByState"] = entries
-		}
+		})
 	}
 
 	// 配置（脱敏后逐键展开；开关关闭则整段不出现）。
