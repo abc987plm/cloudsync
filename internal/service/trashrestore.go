@@ -46,8 +46,11 @@ const SettingKeyRestoreTrashOnRebind = "sync.restore_trash_on_rebind"
 // trashSnapshotManifest 是快照目录内的清单文件名（记录快照来源）。
 const trashSnapshotManifest = ".cloudsync-snapshot.json"
 
-// trashSnapshotVersion 是清单格式版本（后续加字段时用于兼容判断）。
-const trashSnapshotVersion = 1
+// trashSnapshotVersion 是清单格式版本（v2：增加 accountId 账号身份）。
+const trashSnapshotVersion = 2
+
+// trashSnapshotLegacyVersion 是仍可读取的旧版本（v1：只有 driveId，无账号身份）。
+const trashSnapshotLegacyVersion = 1
 
 // RestoreReport 是重绑恢复结果（openapi `localRestore` 字段）。
 type RestoreReport struct {
@@ -75,8 +78,13 @@ const (
 	reasonNoSnapshot = "no_snapshot"
 	// reasonManifestMissing 快照内清单缺失/不可解析（无法判定同源）。
 	reasonManifestMissing = "manifest_missing"
-	// reasonDifferentCloud 清单记录的云盘路径/账号与本次重绑不同 → 拒绝恢复。
+	// reasonDifferentCloud 清单记录的云盘路径（或同一账号下的驱动目标）与本次
+	// 重绑不同 → 拒绝恢复。
 	reasonDifferentCloud = "different_cloud_path"
+	// reasonDifferentAccount 清单记录的**账号身份**（accountId）与本次重绑的
+	// 账号不同 → 拒绝恢复（P1 十七轮：driveId 只是驱动类型，天翼双账号同属
+	// 189，仅比 driveId 会让 A 账号的旧文件灌进 B 账号的云端）。
+	reasonDifferentAccount = "different_account"
 	// reasonAccountUnavailable 账号读取失败 → 无法证明同源 → 拒绝恢复。
 	reasonAccountUnavailable = "account_unavailable"
 )
@@ -84,14 +92,23 @@ const (
 // trashSnapshotManifestData 是 .cloudsync-snapshot.json 的结构。
 //
 // 字段是"快照来源指纹"：恢复时逐项比对，任何一项不符都不恢复。
+//
+// 版本演进：
+//   - v1：只有 cloudRelPath/driveId/alias/localPath。driveId 是**驱动类型**
+//     （189/aliyun/mock），无法区分同驱动的不同账号 → 恢复时只能退回比
+//     driveId，并打 WARN sync.restore.legacy_manifest。
+//   - v2（P1 十七轮）：增加 accountId（账号身份，同源判定主键）。
 type trashSnapshotManifestData struct {
-	// Version 是清单格式版本。
+	// Version 是清单格式版本（当前写 v2；读取兼容 v1）。
 	Version int `json:"version"`
 	// At 是快照创建时刻（RFC3339）。
 	At string `json:"at"`
+	// AccountID 是解绑时账号的 **ID**（v2 起；同源判定主键）。
+	AccountID string `json:"accountId"`
 	// CloudRelPath 是解绑时该同步盘的云端相对路径（同源判定主键）。
 	CloudRelPath string `json:"cloudRelPath"`
-	// DriveID 是解绑时账号的驱动 ID（防"换账号重绑到同路径"污染）。
+	// DriveID 是解绑时账号的驱动 ID（驱动类型，189/aliyun/mock；v1 时代被
+	// 误当作账号身份，v2 起降级为"同一账号下的驱动目标"校验）。
 	DriveID string `json:"driveId"`
 	// Alias 是解绑时账号别名（仅诊断/日志用）。
 	Alias string `json:"alias"`
@@ -129,31 +146,25 @@ func (s *Service) RestoreTrashSnapshot(ctx context.Context, root *model.SyncRoot
 		return rep, nil
 	}
 
-	// ---- 3. 找最新快照（unbind-<ts> 名字字典序最大 = 最新）----
+	// ---- 3+4. 从新到旧找"最新且同源"的快照 ----
+	// 只取最新一个会漏恢复：若最新快照属于另一云盘，同源的旧快照永远回不来
+	// （用户体感"文件回不来"）。因此逐个探测，取第一个同源的。
 	trashBase := filepath.Join(root.LocalPath, unbindTrashDir)
-	snapshotDir, ok := latestTrashSnapshot(trashBase)
+	dirs, ok := listTrashSnapshots(trashBase)
 	if !ok {
 		rep.Skipped = true
 		rep.Reason = reasonNoSnapshot
 		return rep, nil
 	}
-
-	// ---- 4. 同源判定（清单缺失/不可解析/来源不符 → 一个文件都不动）----
-	manifest, merr := readTrashSnapshotManifest(snapshotDir)
-	if merr != nil {
-		rep.Skipped = true
-		rep.Reason = reasonManifestMissing
-		slog.Default().Warn("sync.restore.manifest_unusable",
-			"snapshot", snapshotDir, "err", merr.Error())
-		return rep, nil
-	}
-	if reason := mismatchReason(ctx, s, root, manifest); reason != "" {
+	snapshotDir, reason := pickSameOriginSnapshot(ctx, s, root, dirs)
+	if snapshotDir == "" {
+		// 都不匹配：按**最新那个**快照的原因上报（诊断上最有信息量）。
 		rep.Skipped = true
 		rep.Reason = reason
 		slog.Default().Info("sync.restore.not_same_origin",
-			"snapshot", snapshotDir, "root", root.ID,
-			"reason", reason, "manifest_cloud", manifest.CloudRelPath,
-			"root_cloud", root.CloudRelPath)
+			"root", root.ID, "trash", trashBase, "snapshots", len(dirs),
+			"reason", reason, "root_cloud", root.CloudRelPath,
+			"root_account", root.AccountID)
 		return rep, nil
 	}
 
@@ -190,30 +201,64 @@ func (s *Service) restoreTrashEnabled(ctx context.Context) bool {
 	return !strings.EqualFold(strings.TrimSpace(v), "false") && strings.TrimSpace(v) != "0"
 }
 
-// latestTrashSnapshot 返回回收站下最新的 unbind-* 快照目录（字典序最大）。
-func latestTrashSnapshot(trashBase string) (string, bool) {
+// listTrashSnapshots 返回回收站下所有 unbind-* 快照目录，**从新到旧**排序
+// （unbind-<ts> 名字字典序即时间序，倒序即最新在前）。
+func listTrashSnapshots(trashBase string) ([]string, bool) {
 	entries, err := os.ReadDir(trashBase)
 	if err != nil {
-		return "", false
+		return nil, false
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		if !strings.HasPrefix(e.Name(), "unbind-") {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "unbind-") {
 			continue
 		}
 		names = append(names, e.Name())
 	}
 	if len(names) == 0 {
-		return "", false
+		return nil, false
 	}
-	sort.Strings(names)
-	return filepath.Join(trashBase, names[len(names)-1]), true
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	dirs := make([]string, 0, len(names))
+	for _, n := range names {
+		dirs = append(dirs, filepath.Join(trashBase, n))
+	}
+	return dirs, true
 }
 
-// readTrashSnapshotManifest 读取并解析快照清单。
+// pickSameOriginSnapshot 从新到旧挑第一个"同源"快照，返回其目录。
+//
+// 都不匹配时返回 ("", 原因)，原因是**最新那个**快照的判定结论（诊断上最有
+// 信息量：用户最近一次解绑的是谁）。清单缺失/损坏的快照跳过继续探测。
+func pickSameOriginSnapshot(ctx context.Context, s *Service, root *model.SyncRoot,
+	dirs []string) (string, string) {
+
+	newestReason := ""
+	for _, dir := range dirs {
+		manifest, merr := readTrashSnapshotManifest(dir)
+		if merr != nil {
+			if newestReason == "" {
+				newestReason = reasonManifestMissing
+				slog.Default().Warn("sync.restore.manifest_unusable",
+					"snapshot", dir, "err", merr.Error())
+			}
+			continue
+		}
+		if reason := mismatchReason(ctx, s, root, manifest); reason != "" {
+			if newestReason == "" {
+				newestReason = reason
+			}
+			continue
+		}
+		return dir, ""
+	}
+	if newestReason == "" {
+		newestReason = reasonManifestMissing
+	}
+	return "", newestReason
+}
+
+// readTrashSnapshotManifest 读取并解析快照清单（兼容 v1/v2）。
 func readTrashSnapshotManifest(snapshotDir string) (*trashSnapshotManifestData, error) {
 	raw, err := os.ReadFile(filepath.Join(snapshotDir, trashSnapshotManifest))
 	if err != nil {
@@ -223,10 +268,11 @@ func readTrashSnapshotManifest(snapshotDir string) (*trashSnapshotManifestData, 
 	if uerr := json.Unmarshal(raw, &m); uerr != nil {
 		return nil, uerr
 	}
-	if m.Version != trashSnapshotVersion {
+	if m.Version != trashSnapshotVersion && m.Version != trashSnapshotLegacyVersion {
 		return nil, fmt.Errorf("快照清单版本不支持: %d", m.Version)
 	}
-	if strings.TrimSpace(m.CloudRelPath) == "" && strings.TrimSpace(m.DriveID) == "" {
+	if strings.TrimSpace(m.CloudRelPath) == "" && strings.TrimSpace(m.DriveID) == "" &&
+		strings.TrimSpace(m.AccountID) == "" {
 		return nil, errors.New("快照清单缺少来源字段")
 	}
 	return &m, nil
@@ -235,12 +281,33 @@ func readTrashSnapshotManifest(snapshotDir string) (*trashSnapshotManifestData, 
 // mismatchReason 判定快照是否与本次重绑同源；同源返回 ""。
 //
 // 判定口径（保守优先：任何不确定都视为不同源）：
-//  1. driveId 必须一致——防"换账号重绑到同路径"把 A 账号文件灌进 B 账号；
-//  2. cloudRelPath 必须一致（规范化后逐字节比较）——防重绑到不同云目录；
-//  3. 账号读取失败 → 无法证明同源 → 拒绝。
+//  1. cloudRelPath 必须一致（规范化后逐字节比较）——防重绑到不同云目录；
+//  2. 清单有 accountId（v2）时按**账号身份**判定——driveId 只是驱动类型，
+//     天翼双账号同属 189，只比 driveId 会让 A 账号的旧文件灌进 B 账号；
+//  3. 同一账号下 driveId 也必须一致（换了驱动目标 = 换了云端）；
+//  4. v1 旧清单没有 accountId → 退回比 driveId，且必须 WARN 留痕；
+//  5. 账号读取失败 → 无法证明同源 → 拒绝。
 func mismatchReason(ctx context.Context, s *Service, root *model.SyncRoot,
 	manifest *trashSnapshotManifestData) string {
 
+	// ① 云盘路径。
+	if normalizeSnapshotRelPath(manifest.CloudRelPath) != normalizeSnapshotRelPath(root.CloudRelPath) {
+		return reasonDifferentCloud
+	}
+	mAcc := strings.TrimSpace(manifest.AccountID)
+	legacy := mAcc == ""
+	if legacy {
+		// v1 清单：无法校验账号身份。
+		slog.Default().Warn("sync.restore.legacy_manifest",
+			"root", root.ID, "snapshot_cloud", manifest.CloudRelPath,
+			"manifest_drive", manifest.DriveID,
+			"msg", "v1 旧快照无法校验账号，退回仅比 driveId，存在跨账号恢复风险")
+	} else if mAcc != strings.TrimSpace(root.AccountID) {
+		// ② 账号身份不符：零移动（第 11 轮数据污染护栏）。
+		return reasonDifferentAccount
+	}
+
+	// ③/④ driveId（当前账号的驱动类型）比对。
 	if s.opt.Store == nil || s.opt.Store.Accounts() == nil {
 		return reasonAccountUnavailable
 	}
@@ -248,13 +315,16 @@ func mismatchReason(ctx context.Context, s *Service, root *model.SyncRoot,
 	if err != nil || acc == nil {
 		return reasonAccountUnavailable
 	}
-	// driveId：清单有记录就必须对得上（旧清单无该字段时按 cloudRelPath 判定）。
-	if mDrive := strings.TrimSpace(manifest.DriveID); mDrive != "" {
-		if mDrive != strings.TrimSpace(acc.DriveID) {
-			return reasonDifferentCloud
-		}
+	mDrive := strings.TrimSpace(manifest.DriveID)
+	if mDrive == "" {
+		return "" // 老清单没记 driveId：云路径 + 账号已一致，放行
 	}
-	if normalizeSnapshotRelPath(manifest.CloudRelPath) != normalizeSnapshotRelPath(root.CloudRelPath) {
+	if mDrive != strings.TrimSpace(acc.DriveID) {
+		if legacy {
+			// v1 时代 driveId 被当作身份：不符视为"换了账号/驱动"。
+			return reasonDifferentAccount
+		}
+		// v2：账号相同但驱动目标不同（同一账号被改绑到别的后端）→ 不同云端。
 		return reasonDifferentCloud
 	}
 	return ""
@@ -461,8 +531,15 @@ func writeTrashSnapshotManifest(snapshotDir string, root *model.SyncRoot, acc *m
 		LocalPath:    root.LocalPath,
 	}
 	if acc != nil {
+		m.AccountID = acc.ID
 		m.DriveID = acc.DriveID
 		m.Alias = acc.Alias
+	}
+	// 账号身份缺失时清单**不能**算 v2：恢复端会按 v1 语义退回只比 driveId，
+	// 并告警"无法校验账号"。这里显式降级，避免写出"看起来是 v2、实则无身份"
+	// 的清单。
+	if m.AccountID == "" {
+		m.Version = trashSnapshotLegacyVersion
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {

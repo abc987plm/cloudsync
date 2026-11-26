@@ -230,6 +230,14 @@ func TestUnbindWritesTrashSnapshotManifest(t *testing.T) {
 	if manifest.CloudRelPath != "Docs" {
 		t.Fatalf("清单 cloudRelPath 应为 Docs，got %q", manifest.CloudRelPath)
 	}
+	// P1 十七轮：清单升到 v2，必须带账号**身份**（accountId），否则恢复端只能
+	// 退回比 driveId（驱动类型），挡不住"同驱动换账号重绑"的数据污染。
+	if manifest.Version != trashSnapshotVersion {
+		t.Fatalf("清单应为 v%d，got %d", trashSnapshotVersion, manifest.Version)
+	}
+	if manifest.AccountID != "acc1" {
+		t.Fatalf("清单 accountId 应为 acc1，got %q", manifest.AccountID)
+	}
 	if manifest.DriveID != "mock" || manifest.Alias != "a1" {
 		t.Fatalf("清单账号指纹不符: drive=%q alias=%q", manifest.DriveID, manifest.Alias)
 	}

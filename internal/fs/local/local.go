@@ -76,11 +76,20 @@ func (q *dirQueue) push(rel string) {
 	q.mu.Unlock()
 }
 
-// pop 取一个待处理目录；无工作且全部完成时返回 ok=false。
+// pop 取一个待处理目录；无工作且全部完成（或遍历已被取消）时返回 ok=false。
+//
+// done 检查必须在 len(queue) 之前：ctx 取消时唤醒 goroutine 只置 done 并
+// Broadcast（不会再 push），若这里仍只看 queue/active，被唤醒的 worker 会
+// 因条件不满足而回到 cond.Wait，此后**再无 Broadcast** → 永久挂起，results
+// 永不 close，调用方 `for e := range results` 卡死（P1 十七轮回归：每次解绑
+// 泄漏一个 goroutine）。
 func (q *dirQueue) pop() (string, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for {
+		if q.done {
+			return "", false
+		}
 		if len(q.queue) > 0 {
 			rel := q.queue[0]
 			q.queue = q.queue[1:]
@@ -147,7 +156,14 @@ func Walk(ctx context.Context, root string, opts WalkOptions, fn func(Entry) err
 			defer wg.Done()
 			for {
 				rel, ok := q.pop()
-				if !ok || ctx.Err() != nil {
+				if !ok {
+					return // 队列空且无在途工作（或已被取消）
+				}
+				// pop 成功已 active++：提前退出必须 finish()，否则 active 永久 >0，
+				// 其它 worker 等不到 active==0 → wg.Wait 不返回 → results 不 close
+				// → 消费端卡死（P1 十七轮：ctx 取消路径的计数泄漏）。
+				if ctx.Err() != nil {
+					q.finish()
 					return
 				}
 				abs := filepath.Join(root, filepath.FromSlash(rel))

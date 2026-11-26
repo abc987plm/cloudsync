@@ -7,12 +7,14 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/store"
 )
 
 // seedTrashSnapshot 在本地根下造一个解绑快照目录（用生产写盘函数，保证格式
@@ -51,17 +53,42 @@ func readAt(t *testing.T, abs string) string {
 	return string(b)
 }
 
-// newRestoreFixture 复用解绑夹具（真 sqlite + 账号 acc1/mock/a1 + Service）。
-func newRestoreFixture(t *testing.T) (*Service, *model.SyncRoot, string) {
+// newRestoreFixtureFull 复用解绑夹具（真 sqlite + 账号 acc1/mock/a1 + Service），
+// 额外返回 Store 以便造"第二个账号"（跨账号护栏用例）。
+func newRestoreFixtureFull(t *testing.T) (*Service, store.Store, *model.SyncRoot, string) {
 	t.Helper()
-	svc, _, fixtureRoot := newUnbindFixture(t)
+	svc, db, fixtureRoot := newUnbindFixture(t)
 	local := t.TempDir()
 	// 待重绑的**新**同步盘：云端路径与夹具账号（mock）一致 → 同源。
 	root := &model.SyncRoot{
 		ID: "rebind-root", AccountID: "acc1", CloudRelPath: fixtureRoot.CloudRelPath,
 		LocalPath: local,
 	}
+	return svc, db, root, local
+}
+
+// newRestoreFixture 是 newRestoreFixtureFull 的简化版（不需要第二个账号时用）。
+func newRestoreFixture(t *testing.T) (*Service, *model.SyncRoot, string) {
+	t.Helper()
+	svc, _, root, local := newRestoreFixtureFull(t)
 	return svc, root, local
+}
+
+// seedLegacyManifest 写一份 **v1** 清单（只有 driveId，无 accountId），
+// 模拟升级前留下的旧快照。
+func seedLegacyManifest(t *testing.T, snapshotDir, cloudRel, driveID string) {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"version": 1, "at": "2025-12-01T00:00:00Z",
+		"cloudRelPath": cloudRel, "driveId": driveID,
+		"alias": "a1", "localPath": "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if werr := os.WriteFile(filepath.Join(snapshotDir, trashSnapshotManifest), raw, 0o644); werr != nil {
+		t.Fatal(werr)
+	}
 }
 
 // TestRestoreTrashOnRebind 同源重绑：2 个文件恢复、1 个同名同尺寸丢弃、
@@ -158,23 +185,89 @@ func TestRestoreTrashSkipsDifferentCloud(t *testing.T) {
 	}
 }
 
-// TestRestoreTrashSkipsDifferentAccount 同路径但不同账号（driveId 不同）→ 不恢复。
-func TestRestoreTrashSkipsDifferentAccount(t *testing.T) {
-	svc, root, local := newRestoreFixture(t)
+// TestRestoreTrashCrossAccountSameDriveType 跨账号护栏（P1 十七轮核心）：
+// 账号 A 解绑 → 新建**同驱动类型**的账号 B → 把同一本地目录重绑到 B 的同一
+// 云路径。driveId（189/mock 等）只是驱动类型，挡不住这种情况；必须按
+// accountId 判定 → skipped/different_account，**零移动**，快照原地保留。
+func TestRestoreTrashCrossAccountSameDriveType(t *testing.T) {
+	svc, db, root, local := newRestoreFixtureFull(t)
 	ctx := context.Background()
-	snap := seedTrashSnapshot(t, local, "unbind-20260101-010101", root.CloudRelPath, "other-drive",
-		map[string]string{"a.txt": "AAA"})
+	// 第二个账号：同 driveId（mock），不同账号 ID。
+	if err := db.Accounts().Create(ctx, &model.Account{
+		ID: "acc2", DriveID: "mock", Alias: "a2", Status: model.AccountNormal,
+	}); err != nil {
+		t.Fatalf("建第二个账号失败: %v", err)
+	}
+	snap := seedTrashSnapshot(t, local, "unbind-20260101-010101", root.CloudRelPath, "mock",
+		map[string]string{"from-acc1.txt": "ACC1"})
+	// 快照清单里的 accountId 是 acc1（seedTrashSnapshot 用它写）。
+	root.AccountID = "acc2"
 
 	rep, err := svc.RestoreTrashSnapshot(ctx, root)
 	if err != nil {
 		t.Fatalf("恢复失败: %v", err)
 	}
-	if !rep.Skipped || rep.Reason != reasonDifferentCloud {
-		t.Fatalf("账号不同应跳过 different_cloud_path: %+v", rep)
+	if !rep.Skipped || rep.Reason != reasonDifferentAccount {
+		t.Fatalf("换账号（同驱动类型）应跳过 different_account: %+v", rep)
 	}
-	if _, serr := os.Stat(filepath.Join(snap, "a.txt")); serr != nil {
-		t.Fatal("快照必须原地保留")
+	if rep.Restored != 0 || rep.Renamed != 0 || rep.SkippedSame != 0 {
+		t.Fatalf("跨账号不得移动任何文件: %+v", rep)
 	}
+	if _, serr := os.Stat(filepath.Join(local, "from-acc1.txt")); !os.IsNotExist(serr) {
+		t.Fatal("旧账号文件绝不能被恢复到新账号盘下（第 11 轮数据污染）")
+	}
+	if _, serr := os.Stat(filepath.Join(snap, "from-acc1.txt")); serr != nil {
+		t.Fatalf("快照必须原地保留: %v", serr)
+	}
+}
+
+// TestRestoreTrashLegacyManifestV1 旧清单（v1，无 accountId）：
+// driveId 相同 → 仍恢复（并走 WARN legacy_manifest 分支）；driveId 不同 →
+// different_account（v1 时代 driveId 是唯一身份线索）。
+func TestRestoreTrashLegacyManifestV1(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("同 driveId → 仍恢复", func(t *testing.T) {
+		svc, root, local := newRestoreFixture(t)
+		snap := seedTrashSnapshot(t, local, "unbind-20260101-010101", root.CloudRelPath, "mock",
+			map[string]string{"legacy.txt": "LEGACY"})
+		seedLegacyManifest(t, snap, root.CloudRelPath, "mock")
+
+		rep, err := svc.RestoreTrashSnapshot(ctx, root) // WARN 分支不得 panic
+		if err != nil {
+			t.Fatalf("恢复失败: %v", err)
+		}
+		if rep.Skipped {
+			t.Fatalf("同 driveId 的 v1 清单应放行: %+v", rep)
+		}
+		if rep.Restored != 1 {
+			t.Fatalf("应恢复 1 个文件: %+v", rep)
+		}
+		if got := readAt(t, filepath.Join(local, "legacy.txt")); got != "LEGACY" {
+			t.Fatalf("恢复内容不符: %q", got)
+		}
+	})
+
+	t.Run("driveId 不同 → different_account", func(t *testing.T) {
+		svc, root, local := newRestoreFixture(t)
+		snap := seedTrashSnapshot(t, local, "unbind-20260101-010101", root.CloudRelPath, "mock",
+			map[string]string{"legacy.txt": "LEGACY"})
+		seedLegacyManifest(t, snap, root.CloudRelPath, "other-drive")
+
+		rep, err := svc.RestoreTrashSnapshot(ctx, root)
+		if err != nil {
+			t.Fatalf("恢复失败: %v", err)
+		}
+		if !rep.Skipped || rep.Reason != reasonDifferentAccount {
+			t.Fatalf("v1 清单 driveId 不符应跳过 different_account: %+v", rep)
+		}
+		if _, serr := os.Stat(filepath.Join(local, "legacy.txt")); !os.IsNotExist(serr) {
+			t.Fatal("不同源不得恢复任何文件")
+		}
+		if _, serr := os.Stat(filepath.Join(snap, "legacy.txt")); serr != nil {
+			t.Fatalf("快照必须原地保留: %v", serr)
+		}
+	})
 }
 
 // TestRestoreTrashDisabled 开关关闭 → 不动快照（Reason=disabled）。
@@ -295,5 +388,61 @@ func TestRestoreTrashUsesLatestSnapshot(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(local, "old.txt")); !os.IsNotExist(serr) {
 		t.Fatal("较旧快照不应被恢复")
+	}
+}
+
+// TestRestoreTrashPicksNewestSameOriginSnapshot P2 十七轮：快照选择改为
+// "从新到旧取第一个同源的"。最新快照属于别的云盘时，不能让同源的旧快照
+// 永远回不来（用户体感"文件回不来"）。
+func TestRestoreTrashPicksNewestSameOriginSnapshot(t *testing.T) {
+	svc, root, local := newRestoreFixture(t)
+	ctx := context.Background()
+	// 旧快照：Docs（同源，应被选中）；新快照：Pics（不同源，应被跳过）。
+	seedTrashSnapshot(t, local, "unbind-20251201-000000", root.CloudRelPath, "mock",
+		map[string]string{"docs-file.txt": "DOCS"})
+	newer := seedTrashSnapshot(t, local, "unbind-20260101-000000", "Pics", "mock",
+		map[string]string{"pics-file.txt": "PICS"})
+
+	rep, err := svc.RestoreTrashSnapshot(ctx, root)
+	if err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+	if rep.Skipped {
+		t.Fatalf("存在同源旧快照时不应跳过: %+v", rep)
+	}
+	if rep.Restored != 1 {
+		t.Fatalf("应只恢复同源旧快照的 1 个文件: %+v", rep)
+	}
+	if got := readAt(t, filepath.Join(local, "docs-file.txt")); got != "DOCS" {
+		t.Fatalf("应恢复同源旧快照的文件: %q", got)
+	}
+	if _, serr := os.Stat(filepath.Join(local, "pics-file.txt")); !os.IsNotExist(serr) {
+		t.Fatal("不同源（较新）快照的文件绝不能被恢复")
+	}
+	// 不同源的新快照必须原地保留，等用户重绑该云路径时再恢复。
+	if _, serr := os.Stat(filepath.Join(newer, "pics-file.txt")); serr != nil {
+		t.Fatalf("不同源快照必须保留: %v", serr)
+	}
+}
+
+// TestRestoreTrashNoSameOriginReportsNewestReason 全部快照都不同源时，
+// reason 报**最新那个**的判定结论（诊断上最有信息量）。
+func TestRestoreTrashNoSameOriginReportsNewestReason(t *testing.T) {
+	svc, root, local := newRestoreFixture(t)
+	ctx := context.Background()
+	seedTrashSnapshot(t, local, "unbind-20251201-000000", "Old", "mock",
+		map[string]string{"a.txt": "A"})
+	seedTrashSnapshot(t, local, "unbind-20260101-000000", "Newest", "mock",
+		map[string]string{"b.txt": "B"})
+
+	rep, err := svc.RestoreTrashSnapshot(ctx, root)
+	if err != nil {
+		t.Fatalf("恢复失败: %v", err)
+	}
+	if !rep.Skipped || rep.Reason != reasonDifferentCloud {
+		t.Fatalf("全部不同源应报 different_cloud_path: %+v", rep)
+	}
+	if rep.Restored != 0 {
+		t.Fatalf("不同源不得恢复任何文件: %+v", rep)
 	}
 }

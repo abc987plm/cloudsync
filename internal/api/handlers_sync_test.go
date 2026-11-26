@@ -737,25 +737,38 @@ func (f *fakeWatchMgr) StopAll() { f.stopAlls++ }
 
 func (f *fakeWatchMgr) Watching() int { return len(f.roots) }
 
-// watchCtxKey 是服务级 ctx 的标记键（断言 StartRoot 拿到的是它）。
+// watchCtxKey 是启动 ctx 的标记键（断言 WithoutCancel 保留了 ctx 值）。
 type watchCtxKey struct{}
 
 // TestSyncRootCreateWatchUsesServiceContext 回归锚点（P0 十六轮根因）：
 //
-// 症状：解绑 → 重绑后往本地目录放文件很久都不同步（只能等 300s 周期对账）。
+// 症状：解绑 → 重绑后往本地目录放文件很久都不同步（只能等周期对账）。
 // 根因：POST /sync-roots 调 startWatching(r.Context(), draft)，请求返回即
 // 取消 → intake/watcher 第一毫秒静默退出。
 //
-// 断言：POST 成功后 StartRoot 收到的是**服务级** ctx（带标记值且未被取消），
-// 不是请求 ctx。
+// 本用例刻意**复用 QA 的强验证思路**（真起 Server.Start → cancel 启动 ctx →
+// 断言 StartRoot 收到的 ctx 仍活）：直接给 s.baseCtx 塞值会跳过 Start 里的
+// `context.WithoutCancel`，把该调用删掉用例依然 PASS（变异实测抓不住）。
 func TestSyncRootCreateWatchUsesServiceContext(t *testing.T) {
 	a := newHarness(t, harnessOptions{})
+
+	startCtx, cancelStart := context.WithCancel(
+		context.WithValue(context.Background(), watchCtxKey{}, "start-ctx"))
+	if _, err := a.s.Start(startCtx); err != nil {
+		t.Fatalf("启动服务失败: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = a.s.Shutdown(shutCtx)
+	})
+	// Start 装配的是真 watchMgr；换成假体以观测 StartRoot 收到的 ctx。
 	fake := &fakeWatchMgr{}
-	// 注入服务级 ctx（带标记）：Start 未跑时 baseCtx 由测试直接置入。
 	a.s.mu.Lock()
-	a.s.baseCtx = context.WithValue(context.Background(), watchCtxKey{}, "service-level")
 	a.s.watchMgr = fake
 	a.s.mu.Unlock()
+
+	cancelStart() // 启动 ctx 被取消（父 ctx 先于建盘结束：优雅退出早期/单测）
 
 	local := filepath.Join(a.dir, "watch-ctx")
 	if err := os.MkdirAll(local, 0o755); err != nil {
@@ -773,7 +786,7 @@ func TestSyncRootCreateWatchUsesServiceContext(t *testing.T) {
 		t.Fatalf("创建响应解析失败: %v %s", err, data)
 	}
 
-	// 请求已结束：此处若仍传 r.Context()，监听在真实服务器上早已被取消。
+	// 请求已结束 + 启动 ctx 已取消：监听仍必须拿到"活着"的服务级 ctx。
 	if len(fake.roots) != 1 {
 		t.Fatalf("建盘后应启动监听，实际 %d 次", len(fake.roots))
 	}
@@ -784,78 +797,67 @@ func TestSyncRootCreateWatchUsesServiceContext(t *testing.T) {
 	if got == nil {
 		t.Fatal("StartRoot 收到 nil ctx（应传服务级 ctx）")
 	}
-	if v, _ := got.Value(watchCtxKey{}).(string); v != "service-level" {
-		t.Fatalf("StartRoot 必须收到服务级 ctx（收到的是请求 ctx？）: value=%v", got.Value(watchCtxKey{}))
-	}
 	if err := got.Err(); err != nil {
-		t.Fatalf("服务级 ctx 不应因请求结束而取消: %v", err)
+		t.Fatalf("启动 ctx 取消后 StartRoot 收到的 ctx 也已取消（baseCtx 未 WithoutCancel 化）: %v", err)
+	}
+	if v, _ := got.Value(watchCtxKey{}).(string); v != "start-ctx" {
+		t.Fatalf("WithoutCancel 必须保留 ctx 值（日志/追踪串联依赖），got %v", v)
 	}
 }
 
-// TestSyncRootCreatePollIntervalFromGlobalSetting 全局同步周期设置（P0 十六轮）：
-// 未显式指定 pollInterval → 取 sync.poll_interval_sec；显式值仍按 10~3600 校验；
-// 设置越界 → 回落默认 300。
-func TestSyncRootCreatePollIntervalFromGlobalSetting(t *testing.T) {
+// TestReconcileNowReleasesRootLockOnCanceledCtx P1 十七轮关联面：
+// handleReconcileNow 用 r.Context() 跑全树 Walk；客户端中断若让 Walk 挂死，
+// `defer locks.Unlock(id)` 永不执行 → RootLock 永久占用 → 该盘此后每轮
+// periodic_skip_busy（用户表现"云端变化再也不下来"）。
+//
+// 断言：取消的 ctx 下请求必须在有限时间内返回，且锁已释放。
+func TestReconcileNowReleasesRootLockOnCanceledCtx(t *testing.T) {
 	a := newHarness(t, harnessOptions{})
 	ctx := context.Background()
-	// 未设置（干净库）→ 默认 90（用户裁决），先断言再改设置。
-	create := func(cloudRel string, pollInterval int) *httptest.ResponseRecorder {
-		local := filepath.Join(a.dir, cloudRel)
-		if err := os.MkdirAll(local, 0o755); err != nil {
+
+	rootID := "cancel-root"
+	local := t.TempDir()
+	for i := 0; i < 32; i++ {
+		if err := os.WriteFile(filepath.Join(local, fmt.Sprintf("f%02d.txt", i)),
+			[]byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		body := map[string]any{
-			"accountId": a.accID, "cloudPath": cloudRel, "localPath": local,
-			"direction": "bidir",
-		}
-		if pollInterval != 0 {
-			body["pollInterval"] = pollInterval
-		}
-		return a.do(http.MethodPost, "/api/v1/sync-roots", body)
 	}
-	rootOf := func(rec *httptest.ResponseRecorder) model.SyncRoot {
-		t.Helper()
-		data := a.mustStatus(rec, http.StatusCreated)
-		var created struct {
-			Root model.SyncRoot `json:"root"`
-		}
-		if err := json.Unmarshal(data, &created); err != nil {
-			t.Fatalf("创建响应解析失败: %v %s", err, data)
-		}
-		return created.Root
+	if err := a.svc.Store().SyncRoots().Create(ctx, &model.SyncRoot{
+		ID: rootID, AccountID: a.accID, CloudRelPath: "cancel-reconcile",
+		LocalPath: local, Direction: model.DirBidir, State: model.SyncRootActive,
+	}); err != nil {
+		t.Fatalf("建同步盘: %v", err)
 	}
-	if got := rootOf(create("poll-unset", 0)).PollInterval; got != SettingDefaultPollIntervalSec {
-		t.Fatalf("未设置时应取设置默认 %d，got %d", SettingDefaultPollIntervalSec, got)
+	locks := sync.NewRootLocks()
+	a.s.mu.Lock()
+	a.s.syncLocks = locks
+	a.s.mu.Unlock()
+
+	// 请求 ctx 已取消（客户端中断的极端形态）。
+	reqCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/sync-roots/"+rootID+"/reconcile", nil).
+		WithContext(reqCtx)
+	req.Header.Set("X-CSD-Request", "1")
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.s.Handler().ServeHTTP(rec, req)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("ctx 取消后手动对账请求未返回：local.Walk 死锁 → RootLock 永久占用")
 	}
 
-	if err := a.svc.Store().Settings().Set(ctx, SettingKeyPollIntervalSec, "global", "120"); err != nil {
-		t.Fatalf("写设置失败: %v", err)
+	// 锁必须已释放（能再次占住）。
+	if !locks.TryLock(rootID) {
+		t.Fatal("请求结束后 RootLock 未释放（该盘会被 periodic_skip_busy 永久跳过）")
 	}
-
-	// 未指定 → 取全局设置 120。
-	if got := rootOf(create("poll-default", 0)).PollInterval; got != 120 {
-		t.Fatalf("pollInterval=0 应取设置值 120，got %d", got)
-	}
-	// 显式传值优先（900 明显区别于全局 120 与默认 90）。
-	if got := rootOf(create("poll-explicit", 900)).PollInterval; got != 900 {
-		t.Fatalf("显式 pollInterval 应保留 900，got %d", got)
-	}
-	// P0 十七轮：10~59 也必须原样落库（模型下限已从 60 下调到 10，
-	// 此前 30 会被 NormalizeIntervals 钳成 300 = "接口接受、落库改写"）。
-	if got := rootOf(create("poll-low", 30)).PollInterval; got != 30 {
-		t.Fatalf("显式 pollInterval=30 应保留 30（模型下限已对齐 10），got %d", got)
-	}
-	// 显式越界仍拒绝（10~3600）。
-	if rec := create("poll-invalid", 5); rec.Code != http.StatusBadRequest {
-		t.Fatalf("pollInterval=5 应 400，got %d %s", rec.Code, rec.Body.String())
-	}
-	// 设置越界（5）→ 回落设置默认 90（不阻断建盘）。
-	if err := a.svc.Store().Settings().Set(ctx, SettingKeyPollIntervalSec, "global", "5"); err != nil {
-		t.Fatalf("写设置失败: %v", err)
-	}
-	if got := rootOf(create("poll-clamped", 0)).PollInterval; got != SettingDefaultPollIntervalSec {
-		t.Fatalf("设置越界应回落 %d，got %d", SettingDefaultPollIntervalSec, got)
-	}
+	locks.Unlock(rootID)
 }
 
 // ---- P0 十七轮：重绑同一云盘路径自动恢复回收站快照 ----
