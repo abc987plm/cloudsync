@@ -78,8 +78,8 @@ func (s *settingsBackend) Items(_ context.Context) ([]api.SettingItem, error) {
 			Key:         api.SettingKeyPollIntervalSec,
 			Value:       s.pollIntervalSec(context.Background()),
 			Type:        "int",
-			Default:     api.DefaultPollIntervalSec,
-			Description: "全局同步周期（秒）：未单独指定 pollInterval 的同步盘按该周期与云端对账（本地变更另有实时监听，不受影响）。允许 10~3600，默认 300；越界按默认值处理。",
+			Default:     api.SettingDefaultPollIntervalSec,
+			Description: "全局同步周期（秒）：未单独指定 pollInterval 的同步盘按该周期与云端对账（本地变更另有实时监听，不受影响）。允许 10~3600，默认 90；越界按默认值处理。",
 			Scope:       "global",
 		},
 		{
@@ -147,7 +147,7 @@ func (s *settingsBackend) Patch(ctx context.Context, patch map[string]any) (
 			applied[k] = s.ctl.Reprobe(ctx) // 回显新探测结论
 		case api.SettingKeyPollIntervalSec:
 			// 全局同步周期（秒）：必须是整数；越界（10~3600）按默认值保存并留痕，
-			// 不让一个笔误把云端收敛彻底关掉（默认 300s 始终可用）。
+			// 不让一个笔误把云端收敛彻底关掉（默认 90s 始终可用）。
 			n, ok := toIntValue(v)
 			if !ok {
 				return nil, nil, model.E(model.CodeParamInvalid, "%s 必须是整数（秒）", k)
@@ -157,8 +157,8 @@ func (s *settingsBackend) Patch(ctx context.Context, patch map[string]any) (
 				s.logger.Warn("settings.poll_interval.out_of_range",
 					"key", k, "value", n,
 					"min", api.MinPollIntervalSec, "max", api.MaxPollIntervalSec,
-					"fallback", api.DefaultPollIntervalSec)
-				eff = api.DefaultPollIntervalSec
+					"fallback", api.SettingDefaultPollIntervalSec)
+				eff = api.SettingDefaultPollIntervalSec
 			}
 			if s.store == nil || s.store.Settings() == nil {
 				return nil, nil, model.E(model.CodeSysInternal, "settings 存储未装配")
@@ -191,28 +191,28 @@ func (s *settingsBackend) inlineMaxMB(ctx context.Context) int {
 	return n
 }
 
-// pollIntervalSec 读取全局同步周期（秒；未设置/非法/越界返回默认 300）。
+// pollIntervalSec 读取全局同步周期（秒；未设置/非法/越界返回默认 90）。
 func (s *settingsBackend) pollIntervalSec(ctx context.Context) int {
 	if s.store == nil || s.store.Settings() == nil {
-		return api.DefaultPollIntervalSec
+		return api.SettingDefaultPollIntervalSec
 	}
 	v, err := s.store.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global")
 	if err != nil || v == "" {
-		return api.DefaultPollIntervalSec
+		return api.SettingDefaultPollIntervalSec
 	}
 	n, perr := strconv.Atoi(v)
 	if perr != nil {
 		s.logger.Warn("settings.poll_interval.invalid",
 			"key", api.SettingKeyPollIntervalSec, "value", v, "err", perr.Error(),
-			"fallback", api.DefaultPollIntervalSec)
-		return api.DefaultPollIntervalSec
+			"fallback", api.SettingDefaultPollIntervalSec)
+		return api.SettingDefaultPollIntervalSec
 	}
 	if n < api.MinPollIntervalSec || n > api.MaxPollIntervalSec {
 		s.logger.Warn("settings.poll_interval.out_of_range",
 			"key", api.SettingKeyPollIntervalSec, "value", n,
 			"min", api.MinPollIntervalSec, "max", api.MaxPollIntervalSec,
-			"fallback", api.DefaultPollIntervalSec)
-		return api.DefaultPollIntervalSec
+			"fallback", api.SettingDefaultPollIntervalSec)
+		return api.SettingDefaultPollIntervalSec
 	}
 	return n
 }

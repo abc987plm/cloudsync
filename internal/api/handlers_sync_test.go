@@ -798,10 +798,7 @@ func TestSyncRootCreateWatchUsesServiceContext(t *testing.T) {
 func TestSyncRootCreatePollIntervalFromGlobalSetting(t *testing.T) {
 	a := newHarness(t, harnessOptions{})
 	ctx := context.Background()
-	if err := a.svc.Store().Settings().Set(ctx, SettingKeyPollIntervalSec, "global", "120"); err != nil {
-		t.Fatalf("写设置失败: %v", err)
-	}
-
+	// 未设置（干净库）→ 默认 90（用户裁决），先断言再改设置。
 	create := func(cloudRel string, pollInterval int) *httptest.ResponseRecorder {
 		local := filepath.Join(a.dir, cloudRel)
 		if err := os.MkdirAll(local, 0o755); err != nil {
@@ -827,12 +824,19 @@ func TestSyncRootCreatePollIntervalFromGlobalSetting(t *testing.T) {
 		}
 		return created.Root
 	}
+	if got := rootOf(create("poll-unset", 0)).PollInterval; got != SettingDefaultPollIntervalSec {
+		t.Fatalf("未设置时应取设置默认 %d，got %d", SettingDefaultPollIntervalSec, got)
+	}
+
+	if err := a.svc.Store().Settings().Set(ctx, SettingKeyPollIntervalSec, "global", "120"); err != nil {
+		t.Fatalf("写设置失败: %v", err)
+	}
 
 	// 未指定 → 取全局设置 120。
 	if got := rootOf(create("poll-default", 0)).PollInterval; got != 120 {
 		t.Fatalf("pollInterval=0 应取设置值 120，got %d", got)
 	}
-	// 显式传值优先（900 明显区别于全局 120 与默认 300；<60 的值会被
+	// 显式传值优先（900 明显区别于全局 120 与默认 90；<60 的值会被
 	// model.NormalizeIntervals 钳到默认，属既有模型语义，不在本用例断言范围）。
 	if got := rootOf(create("poll-explicit", 900)).PollInterval; got != 900 {
 		t.Fatalf("显式 pollInterval 应保留 900，got %d", got)
@@ -841,11 +845,11 @@ func TestSyncRootCreatePollIntervalFromGlobalSetting(t *testing.T) {
 	if rec := create("poll-invalid", 5); rec.Code != http.StatusBadRequest {
 		t.Fatalf("pollInterval=5 应 400，got %d %s", rec.Code, rec.Body.String())
 	}
-	// 设置越界（5）→ 回落默认 300（不阻断建盘）。
+	// 设置越界（5）→ 回落设置默认 90（不阻断建盘）。
 	if err := a.svc.Store().Settings().Set(ctx, SettingKeyPollIntervalSec, "global", "5"); err != nil {
 		t.Fatalf("写设置失败: %v", err)
 	}
-	if got := rootOf(create("poll-clamped", 0)).PollInterval; got != DefaultPollIntervalSec {
-		t.Fatalf("设置越界应回落 %d，got %d", DefaultPollIntervalSec, got)
+	if got := rootOf(create("poll-clamped", 0)).PollInterval; got != SettingDefaultPollIntervalSec {
+		t.Fatalf("设置越界应回落 %d，got %d", SettingDefaultPollIntervalSec, got)
 	}
 }

@@ -157,7 +157,7 @@ func (s *Server) conflictService() *sync.ConflictService {
 //
 // 语义（P0 十六轮）：建盘请求未显式指定 pollInterval 时按该值落库，调度器
 // 据此周期跑全树对账（云端变化收敛）。未设置 / 非整数 / 越界
-// [MinPollIntervalSec, MaxPollIntervalSec] → 回落 DefaultPollIntervalSec
+// [MinPollIntervalSec, MaxPollIntervalSec] → 回落 SettingDefaultPollIntervalSec
 // 并记 WARN（越界配置不阻断建盘，但必须可见）。
 func (s *Server) pollIntervalDefault(ctx context.Context) int {
 	const scope = "global"
@@ -173,21 +173,21 @@ func (s *Server) pollIntervalDefault(ctx context.Context) int {
 		}
 	}
 	if raw == "" {
-		return DefaultPollIntervalSec
+		return SettingDefaultPollIntervalSec
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil {
 		s.opt.Logger.Warn("sync.poll_interval.invalid",
 			"key", SettingKeyPollIntervalSec, "value", raw, "err", err.Error(),
-			"fallback", DefaultPollIntervalSec)
-		return DefaultPollIntervalSec
+			"fallback", SettingDefaultPollIntervalSec)
+		return SettingDefaultPollIntervalSec
 	}
 	if n < MinPollIntervalSec || n > MaxPollIntervalSec {
 		s.opt.Logger.Warn("sync.poll_interval.out_of_range",
 			"key", SettingKeyPollIntervalSec, "value", n,
 			"min", MinPollIntervalSec, "max", MaxPollIntervalSec,
-			"fallback", DefaultPollIntervalSec)
-		return DefaultPollIntervalSec
+			"fallback", SettingDefaultPollIntervalSec)
+		return SettingDefaultPollIntervalSec
 	}
 	return n
 }
@@ -463,7 +463,8 @@ type syncRootCreateBody struct {
 	DeletePolicy   model.DeletePolicy   `json:"deletePolicy"`
 	// DryRun true = 只做校验 + 影响面预览，不落库不触发对账。
 	DryRun bool `json:"dryRun"`
-	// PollInterval 是周期对账秒数（0 = 默认 300；可传 60 便于验证反向同步）。
+	// PollInterval 是周期对账秒数（0 = 取全局设置 sync.poll_interval_sec，默认 90；
+	// 可传 60 便于验证反向同步）。
 	PollInterval int `json:"pollInterval"`
 }
 
@@ -543,7 +544,7 @@ func (s *Server) handleCreateSyncRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 未显式指定周期 → 取全局设置（P0 十六轮：sync.poll_interval_sec，默认 300）。
+	// 未显式指定周期 → 取全局设置（P0 十六/十七轮：sync.poll_interval_sec，默认 90）。
 	pollInterval := body.PollInterval
 	if pollInterval == 0 {
 		pollInterval = s.pollIntervalDefault(r.Context())

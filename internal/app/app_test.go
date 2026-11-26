@@ -40,7 +40,7 @@ func (f *fakeStore) Transfers() store.TransferTaskStore { return &f.transfers }
 func (f *fakeStore) SyncRoots() store.SyncRootStore { return fakeSyncRoots{} }
 
 // Settings 实现 store.Store（P0 十六轮：周期调度默认周期从设置读
-// sync.poll_interval_sec；空表 → 调度器回落 model.DefaultPollIntervalSec）。
+// sync.poll_interval_sec；空表 → 设置读不到 → 回落 api.SettingDefaultPollIntervalSec）。
 func (f *fakeStore) Settings() store.SettingStore { return fakeSettings{} }
 
 // fakeSettings 是 SettingStore 的空实现（读不到任何键）。

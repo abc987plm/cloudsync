@@ -64,8 +64,11 @@ const (
 	MinPollIntervalSec = 10
 	// MaxPollIntervalSec 是允许的最大同步周期（秒）。
 	MaxPollIntervalSec = 3600
-	// DefaultPollIntervalSec 是全局同步周期默认值（秒），与模型默认一致。
-	DefaultPollIntervalSec = model.DefaultPollIntervalSec
+	// SettingDefaultPollIntervalSec 是设置项 sync.poll_interval_sec 的默认值
+	// （90 秒，P0 十七轮用户裁决）。注意：它与 model.DefaultPollIntervalSec
+	// （300s，DB/模型层旧默认）**不是同一个东西**——后者是历史常量，多处引用
+	// 与测试断言依赖它，本次刻意不改；90 只用于"设置项未设置/非法"时的回落。
+	SettingDefaultPollIntervalSec = 90
 )
 
 // handleGetSettings 实现 GET /settings：全量设置。

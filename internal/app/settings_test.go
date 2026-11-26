@@ -49,7 +49,15 @@ func TestPollIntervalSettingRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	backend, db := newSettingsTestBackend(t)
 
-	// ① 未设置：Items 回显默认 300（int 类型、global 域）。
+	// ① 未设置：Items 回显默认 90（int 类型、global 域）。
+	// 同时锁死用户裁决：设置默认 90，而 model.DefaultPollIntervalSec 保持 300。
+	if api.SettingDefaultPollIntervalSec != 90 {
+		t.Fatalf("设置项默认应为 90（用户裁决），got %d", api.SettingDefaultPollIntervalSec)
+	}
+	if model.DefaultPollIntervalSec != 300 {
+		t.Fatalf("model.DefaultPollIntervalSec 不应被改动（应保持 300），got %d",
+			model.DefaultPollIntervalSec)
+	}
 	items, err := backend.Items(ctx)
 	if err != nil {
 		t.Fatalf("Items 失败: %v", err)
@@ -58,11 +66,11 @@ func TestPollIntervalSettingRoundTrip(t *testing.T) {
 	if item.Type != "int" || item.Scope != "global" {
 		t.Fatalf("设置项元数据不符: type=%s scope=%s", item.Type, item.Scope)
 	}
-	if v, ok := item.Value.(int); !ok || v != api.DefaultPollIntervalSec {
-		t.Fatalf("默认值应为 %d，got %#v", api.DefaultPollIntervalSec, item.Value)
+	if v, ok := item.Value.(int); !ok || v != api.SettingDefaultPollIntervalSec {
+		t.Fatalf("默认值应为 %d，got %#v", api.SettingDefaultPollIntervalSec, item.Value)
 	}
-	if d, ok := item.Default.(int); !ok || d != api.DefaultPollIntervalSec {
-		t.Fatalf("Default 字段应为 %d，got %#v", api.DefaultPollIntervalSec, item.Default)
+	if d, ok := item.Default.(int); !ok || d != api.SettingDefaultPollIntervalSec {
+		t.Fatalf("Default 字段应为 %d，got %#v", api.SettingDefaultPollIntervalSec, item.Default)
 	}
 
 	// ② PATCH 合法值 → 回显生效 + 落库。
@@ -95,19 +103,19 @@ func TestPollIntervalSettingRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("越界值不应报错（按默认保存）: %v", err)
 	}
-	if v, ok := applied[api.SettingKeyPollIntervalSec].(int); !ok || v != api.DefaultPollIntervalSec {
-		t.Fatalf("越界应回显默认 %d，got %#v", api.DefaultPollIntervalSec, applied[api.SettingKeyPollIntervalSec])
+	if v, ok := applied[api.SettingKeyPollIntervalSec].(int); !ok || v != api.SettingDefaultPollIntervalSec {
+		t.Fatalf("越界应回显默认 %d，got %#v", api.SettingDefaultPollIntervalSec, applied[api.SettingKeyPollIntervalSec])
 	}
-	if raw, _ := db.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global"); raw != "300" {
-		t.Fatalf("越界应落库默认 300，got %q", raw)
+	if raw, _ := db.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global"); raw != "90" {
+		t.Fatalf("越界应落库默认 90，got %q", raw)
 	}
 
 	// ④ 上限越界（99999s）→ 同样回落默认。
 	if _, _, err := backend.Patch(ctx, map[string]any{api.SettingKeyPollIntervalSec: 99999}); err != nil {
 		t.Fatalf("上限越界不应报错: %v", err)
 	}
-	if raw, _ := db.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global"); raw != "300" {
-		t.Fatalf("上限越界应落库 300，got %q", raw)
+	if raw, _ := db.Settings().Get(ctx, api.SettingKeyPollIntervalSec, "global"); raw != "90" {
+		t.Fatalf("上限越界应落库 90，got %q", raw)
 	}
 
 	// ⑤ 非整数 → PARAM_INVALID（类型错误是真错，不静默）。
@@ -143,7 +151,7 @@ func TestPollIntervalSettingHotRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Items 失败: %v", err)
 	}
-	if v, _ := settingItem(t, items, api.SettingKeyPollIntervalSec).Value.(int); v != api.DefaultPollIntervalSec {
-		t.Fatalf("脏数据应回落默认 %d，got %d", api.DefaultPollIntervalSec, v)
+	if v, _ := settingItem(t, items, api.SettingKeyPollIntervalSec).Value.(int); v != api.SettingDefaultPollIntervalSec {
+		t.Fatalf("脏数据应回落默认 %d，got %d", api.SettingDefaultPollIntervalSec, v)
 	}
 }
