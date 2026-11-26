@@ -59,6 +59,16 @@ info:
       设置项新增 `sync.unbind_purge_local`（bool，默认 true）。
       **第十六轮回写（2026-11-25）**：`TransferTask.kind` enum 增内部值 `mkdir`
       （引擎内部产生、不可由客户端创建）。
+      **第十七轮回写（2026-11-26，代码 `ad286b7`/`73b6430`/`9d24fa2`/`cb7b210`，主理人批准）**：
+      ①`POST /sync-roots` 响应新增与 `localCleanup` **平级**的 `localRestore`
+      `{restored,skippedSame,renamed,failed[],skipped,reason}`——重绑到**同一云盘路径且同一账号**
+      时自动恢复上次解绑移入 `.cloudsync-trash\unbind-<ts>\` 的快照（`reason` 取值域见该字段说明）；
+      ②设置项新增 **`sync.poll_interval_sec`**（int，默认 **90**，范围 10~3600，scope=global：
+      未显式指定 `pollInterval` 的同步盘按其周期与云端对账，写入后热生效）与
+      **`sync.restore_trash_on_rebind`**（bool，默认 **true**，scope=global）；
+      ③`pollInterval` 下限 **60 → 10**（`SyncRootCreate` / `SyncRootUpdate` / `SyncRoot` 三处），
+      建盘缺省口径改为「取全局设置 `sync.poll_interval_sec`（默认 90）并固化落库」，
+      原 `default: 300` 作废（模型层 `model.DefaultPollIntervalSec=300` 仅作 0/非法值的回落）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
       `Capability` 增可选 `supportedDeltaKinds`。
@@ -1417,6 +1427,17 @@ paths:
         onlyLocal/onlyCloud/bothDiffer/bothSame/pendingDelete/conflict/skipped/errors/
         listRequests/tasksSubmitted 共 10 项），已替代本文件原占位的 toAdd/toDelete/
         toConflict 三数（【T-16 实测口径回写 2026-11-14，主理人批准】）。
+        **【第十七轮回写 2026-11-26】重绑恢复回收站快照**：落库成功后、**首次对账与
+        实时监听启动之前**同步执行一次 `.cloudsync-trash\unbind-<ts>\` 快照恢复
+        （见响应 `localRestore`），恢复出的文件由随后的全量对账按「仅本地」正常上传。
+        仅当快照清单 `.cloudsync-snapshot.json` 的 `driveId` 与 `cloudRelPath`
+        **双匹配**本次重绑时才移动文件，任一不符则**一个文件都不动**
+        （防「旧文件灌进新云盘」的数据污染）；受设置项 `sync.restore_trash_on_rebind`
+        （默认 true）控制。恢复失败不阻断建盘（降级 WARN，`localRestore.skipped=true`
+        + `reason=error`）。
+        **【第十七轮回写】周期口径**：`pollInterval` 省略或传 0 → 取全局设置
+        `sync.poll_interval_sec`（默认 90s）并**固化落库**；实时同步由 USN 监听保证
+        （秒级），周期对账只是云端变化的兜底通道。
       requestBody:
         required: true
         content:
@@ -1437,6 +1458,50 @@ paths:
                         properties:
                           root: { $ref: "#/components/schemas/SyncRoot" }
                           impact: { $ref: "#/components/schemas/Estimate" }
+                          localRestore:
+                            type: object
+                            description: |
+                              重绑恢复回收站快照的结果（**【第十七轮回写 2026-11-26】**，与
+                              `DELETE /sync-roots/{id}` 的 `localCleanup` **平级**；恒返回，非可选缺省）。
+                              触发点：落库成功后、首次对账与实时监听启动**之前**同步执行。
+                              **同源判定**：快照清单 `.cloudsync-snapshot.json` 的 `driveId` 与
+                              `cloudRelPath` 必须**双匹配**本次重绑，任一不符则**零移动**（防第 11 轮
+                              「旧文件灌进新云盘」的数据污染）；清单缺失/不可解析/账号不可用
+                              一律按「不同源」保守处理。
+                              **同名处理**：目标已存在且尺寸相同 → 丢弃快照副本（`skippedSame`）；
+                              否则改名落地 `name (restored).ext`（再冲突递增 `name (restored 2).ext`，`renamed`）。
+                              **收尾**：只删空目录（`os.Remove` 逐个，**绝不递归删除**）；
+                              有文件未恢复成功时**保留清单与快照**，供下次重绑继续救回。
+                              受设置项 `sync.restore_trash_on_rebind`（bool，默认 true）控制。
+                            properties:
+                              restored:
+                                type: integer
+                                description: 从回收站恢复到同步盘根下的文件数
+                              skippedSame:
+                                type: integer
+                                description: 目标已存在且尺寸相同（且同为常规文件）→ 认定云端已有同一份、丢弃快照副本的文件数
+                              renamed:
+                                type: integer
+                                description: 目标已存在但内容/类型不同 → 改名落地（`name (restored).ext`）的文件数
+                              failed:
+                                type: array
+                                items: { type: string }
+                                description: 恢复失败的相对路径列表（已尽力，**单条失败不中断**、不影响建盘；非空时快照与清单原地保留）
+                              skipped:
+                                type: boolean
+                                description: true = 本次未执行恢复（路径不安全 / 开关关闭 / 无快照 / 非同源 / 账号不可用 / 异常）
+                              reason:
+                                type: string
+                                description: |
+                                  `skipped` 的原因，取值域（闭集）：
+                                  `unsafe_local_root`（本地根为空/`.`/卷根，护栏拒绝）|
+                                  `disabled`（设置项 `sync.restore_trash_on_rebind` 已关闭）|
+                                  `no_snapshot`（回收站内无 `unbind-*` 快照目录）|
+                                  `manifest_missing`（快照清单缺失/不可解析/版本不支持，无法判定同源）|
+                                  `different_cloud_path`（清单 `driveId` 或 `cloudRelPath` 与本次重绑不符）|
+                                  `account_unavailable`（账号读取失败，无法证明同源）|
+                                  `error`（恢复过程异常，已降级 WARN，不影响建盘）。
+                                  `skipped=false`（已执行恢复）时为空串 `""`，故本字段**不设 enum**。
         "400":
           description: |
             `PARAM_LOCAL_NESTED` / `PARAM_LOCAL_SYSTEM_DIR` / `PARAM_LOCAL_NOT_WRITABLE` /
@@ -1445,7 +1510,9 @@ paths:
             父或子 → 拒绝；跨账号云端嵌套**允许**）/
             `PARAM_FAMILY_RO`（【评审 P0-02 整改 2026-11-14】目标空间是**家庭云**（只读）：
             仅允许 `direction=down_only`。选 `bidir`/`up_only` 时**必须在保存前拒绝**，
-            不得静默降级为 `down_only`——SRS FR-1C 明确要求「给明确提示」）
+            不得静默降级为 `down_only`——SRS FR-1C 明确要求「给明确提示」）/
+            `PARAM_INVALID`（【第十七轮回写】`pollInterval` 越界：不在 **10~3600** 秒内
+            且非 0/缺省 → 400 拒绝，**不静默改写成默认值**）
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -2433,6 +2500,19 @@ paths:
         【第十五轮回写 2026-11-18】`items` 含新增设置项 **`sync.unbind_purge_local`**
         （`type=bool`、`default=true`、`scope=global`）：解绑同步盘时是否清空本地目录；
         关闭则只删索引（`DELETE /sync-roots/{id}` 的 `localCleanup.skipped=true`）。
+        **【第十七轮回写 2026-11-26】`items` 追加两个全局设置项**：
+        ①**`sync.poll_interval_sec`**（`type=int`、`default=90`、范围 **10~3600**、`scope=global`）：
+        **周期对账兜底间隔**——未显式指定 `pollInterval` 的同步盘按该周期与云端对账；
+        **实时同步由 USN 监听保证（秒级）**，本项只是「云端变化 / 实时通道失效时」的兜底通道；
+        单盘 `pollInterval`（绑定时可指定，10~3600）仍**优先于**本项；写入后**热生效**
+        （调度器每轮 tick 重读，无需重启）；越界（<10 或 >3600）按默认值 90 保存并 WARN，
+        不让一个笔误把云端收敛彻底关掉。
+        ②**`sync.restore_trash_on_rebind`**（`type=bool`、`default=true`、`scope=global`）：
+        重绑同步盘时是否自动恢复 `.cloudsync-trash\unbind-<ts>\` 快照（**仅同一云盘路径且同一账号**
+        才恢复，见 `POST /sync-roots` 响应的 `localRestore`）；关闭则回收站目录原地保留等人工处理。
+        两者均通过 `PATCH /settings` 修改，`applied` 回显**生效值**（`sync.poll_interval_sec`
+        越界时回显回落后的 90，`sync.restore_trash_on_rebind` 回显布尔值）；`restartRequired` 恒为空
+        （二者均热生效）。
       responses:
         "200":
           description: OK
@@ -2450,6 +2530,12 @@ paths:
     patch:
       tags: [settings]
       summary: 修改设置（返回生效回显与需重启项）
+      description: |
+        【第十七轮回写 2026-11-26】新增可写键：`sync.poll_interval_sec`（int，10~3600，
+        越界回落 90 并以 `applied` 回显、同时 WARN）、`sync.restore_trash_on_rebind`（bool）。
+        两者均 **热生效**（`restartRequired` 不含它们）：同步周期在调度器下一轮 tick 生效，
+        重绑恢复开关在下一次 `POST /sync-roots` 生效。类型不符返回 400 `PARAM_INVALID`；
+        未知键**静默忽略**（向前兼容，响应体 `additionalProperties: true`）。
       requestBody:
         required: true
         content:
@@ -3351,7 +3437,18 @@ components:
         excludeRules: { type: string }
         cacheLimit: { type: integer, format: int64, default: -1 }
         autoStart: { type: boolean, default: true }
-        pollInterval: { type: integer, minimum: 60, maximum: 3600, default: 300 }
+        pollInterval:
+          type: integer
+          minimum: 10
+          maximum: 3600
+          default: 90
+          description: |
+            周期对账间隔（秒）。**【第十七轮回写 2026-11-26】**：
+            ①范围 **10~3600**（下限由 60 下调为 10，与 `model.MinPollIntervalSec` 对齐——
+            10~59 现在**原样落库**，此前被模型层钳成 300，属「接口接受、落库偷改」的隐性契约违背）；
+            ②**省略或传 0** → 取全局设置 `sync.poll_interval_sec`（默认 **90**，未设置/非法时同样回落 90）
+            并**固化落库**（此后改全局设置不影响已建盘）；
+            ③实时同步由 USN 监听保证（**秒级**），本项只是云端变化收敛的**兜底通道**。
         debounceMs: { type: integer, minimum: 200, maximum: 5000, default: 800 }
 
     SyncRootUpdate:
@@ -3368,7 +3465,15 @@ components:
         excludeRules: { type: string }
         cacheLimit: { type: integer, format: int64 }
         autoStart: { type: boolean }
-        pollInterval: { type: integer, minimum: 60, maximum: 3600 }
+        pollInterval:
+          type: integer
+          minimum: 10
+          maximum: 3600
+          description: |
+            周期对账间隔（秒，**10~3600**，【第十七轮回写】下限 60 → 10，10~59 原样落库）。
+            `0`/负数语义 = **未设置**：调度器回落全局设置 `sync.poll_interval_sec`（默认 90），
+            设置不可用时再回落 `model.DefaultPollIntervalSec`（300）。
+            实时同步由 USN 监听保证，本项只影响云端变化的兜底收敛速度。
         debounceMs: { type: integer, minimum: 200, maximum: 5000 }
 
     SyncStateEnum:
@@ -3443,7 +3548,13 @@ components:
             `global` = 被 `POST /sync/pause-all` 全局暂停。`resume-all` 只恢复 `global`。
         # ---- 【评审 P3-01 整改】Create 可设的字段必须可回显，否则 UI 编辑表单无法回填 ----
         autoStart: { type: boolean, description: 开机/启动时自动恢复同步 }
-        pollInterval: { type: integer, description: 云端轮询周期（秒），默认 300 }
+        pollInterval:
+          type: integer
+          description: |
+            周期对账间隔（秒），**落库固化的生效值**（【第十七轮回写 2026-11-26】口径变更）：
+            建盘时显式指定则原样落库（10~3600）；省略/传 0 时建盘阶段即解析为全局设置
+            `sync.poll_interval_sec`（默认 **90**）并落库，故此处读到的恒为实际使用值。
+            历史值 0（旧版本建的盘）由调度器按「全局设置 → `model.DefaultPollIntervalSec`(300)」回落。
         debounceMs: { type: integer, description: 本地变更去抖窗口（毫秒），默认 800 }
         cacheUsed: { type: integer, format: int64 }
         cacheLimit: { type: integer, format: int64 }
