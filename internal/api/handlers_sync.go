@@ -56,6 +56,7 @@ func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
 	// "base 之后恰好一段"的路径，不会抢走子路径——handlers_sync_test.go 的
 	// TestSyncRootGetByID 用真实 mux 锁死了这一点。
 	mux.HandleFunc("GET "+prefix+base+"/{id}", s.handleGetSyncRoot)
+	mux.HandleFunc("PATCH "+prefix+base+"/{id}", s.handleUpdateSyncRoot)
 	mux.HandleFunc("DELETE "+prefix+base+"/{id}", s.handleDeleteSyncRoot)
 	mux.HandleFunc("GET "+prefix+base+"/{id}/states", s.handleListSyncStates)
 	mux.HandleFunc("POST "+prefix+base+"/{id}/confirm", s.handleConfirmSyncRoot)
@@ -78,6 +79,12 @@ func registerSyncRoutes(mux *http.ServeMux, prefix, base string, s *Server) {
 	// （既有行为）。改成拒绝会牵动方向端点既有用例与前端交互，另立任务处理。
 	mux.HandleFunc("POST "+prefix+base+"/{id}/pause", s.handlePauseSyncRoot)
 	mux.HandleFunc("POST "+prefix+base+"/{id}/resume", s.handleResumeSyncRoot)
+	// 对账的进度与暂停/续跑（FR-37）：与上面的"盘级暂停"是**两件事**——
+	// 盘级暂停停的是"还要不要同步"，对账级暂停停的是"这一轮扫描要不要继续"。
+	// 前者落 sync_roots.state=paused，后者只打断当前对账轮次、盘仍是 active。
+	mux.HandleFunc("GET "+prefix+base+"/{id}/reconcile/progress", s.handleReconcileProgress)
+	mux.HandleFunc("POST "+prefix+base+"/{id}/reconcile/pause", s.handlePauseReconcile)
+	mux.HandleFunc("POST "+prefix+base+"/{id}/reconcile/resume", s.handleResumeReconcile)
 }
 
 // ---- 驱动适配层：sync 包窄接口 ← service 层 ----
@@ -120,13 +127,24 @@ func cloudSupportsTrash(ctx context.Context, svc *service.Service, accountID str
 }
 
 // syncReconciler 构造对账器（生产注入：真库 + 驱动列举 + 传输引擎提交 + 占位钩子）。
-func (s *Server) syncReconciler(ctx context.Context) (*sync.Reconciler, error) {
+//
+// progressRootID 为可选参数：传入时把对账器进度绑到该盘的进度登记项
+// （`GET /sync-roots/{id}/reconcile/progress` 的数据源）。做成变参而不是
+// 新函数，是为了让"只要状态不要进度"的既有调用点（方向预览、Estimate）
+// 一个字都不用改——那些路径只需要影响面数字，进度噪声对它们没意义。
+func (s *Server) syncReconciler(ctx context.Context, progressRootID ...string) (*sync.Reconciler, error) {
 	opts := sync.ReconcilerOptions{
 		Store:  s.svc.Store(),
 		Lister: cloudListerAdapter{s.svc},
 		// P0 十轮 Bug 1：经 service 提交器补全完整虚拟路径（/driveId/alias/rel）；
 		// nil = 引擎未装配（只算状态不提交）。
 		Transfers: s.svc.SyncTransfers(),
+	}
+	if len(progressRootID) > 0 && progressRootID[0] != "" {
+		rid := progressRootID[0]
+		opts.ProgressFn = func(p sync.ReconcileProgress) {
+			s.noteReconcileProgress(rid, p)
+		}
 	}
 	// T-19 运行时自适应：占位引擎注入（l1 稀疏 / cfapi 原生 / nil = M2 形态）。
 	if s.opt.PlaceholderDecider != nil {
@@ -1075,14 +1093,13 @@ func reconcileReportKey(rootID string) string { return "reconcile_report:" + roo
 // runFirstReconcile 异步执行首次全量对账并把报告落 settings KV。
 // 失败不重试（后续增量对账与手动 reconcile 兜底），只记日志。
 func (s *Server) runFirstReconcile(rootID string) {
-	ctx := context.Background()
-	rc, err := s.syncReconciler(ctx)
-	if err != nil {
-		s.opt.Logger.Error("sync.first_reconcile_setup_failed", "root", rootID, "err", err.Error())
-		return
-	}
+	// 服务级 ctx：首次对账是建盘后异步跑的，与任何 HTTP 请求无关
+	// （与 handleReconcileNow 同口径，P0 十九轮）。
+	ctx := s.serviceContext()
 	started := time.Now().UnixMilli()
-	rep, err := rc.Run(ctx, rootID, sync.ModeFull)
+	// 带进度登记：建盘后的首轮对账正是用户最想看到进度的那一次
+	// （盘刚绑上、几万个文件要扫），不登记的话进度接口会一直回 idle。
+	rep, _, err := s.trackedReconcile(ctx, rootID, sync.ModeFull)
 	if err != nil {
 		s.opt.Logger.Error("sync.first_reconcile_failed", "root", rootID, "err", err.Error())
 		_ = s.svc.Store().SyncRoots().UpdateState(ctx, rootID,
@@ -1343,18 +1360,23 @@ func (s *Server) handleReconcileNow(w http.ResponseWriter, r *http.Request) {
 		defer locks.Unlock(id)
 	}
 	sctx := s.serviceContext()
-	rc, err := s.syncReconciler(sctx)
-	if err != nil {
-		WriteError(w, r, err)
-		return
-	}
-	rep, rerr := rc.Run(sctx, id, sync.ModeFull)
+	// 走带进度登记的入口：本次对账的进度可被
+	// GET /sync-roots/{id}/reconcile/progress 看到，也能被 pause 打断
+	// （此前直接 new 对账器跑，暂停端点根本无从找到"正在跑的那次"）。
+	rep, track, rerr := s.trackedReconcile(sctx, id, sync.ModeFull)
 	if rerr != nil {
 		WriteError(w, r, rerr)
 		return
 	}
+	paused := false
+	if track != nil {
+		track.mu.Lock()
+		paused = track.paused
+		track.mu.Unlock()
+	}
 	WriteOK(w, r, map[string]any{
-		"mode": "full",
+		"mode":   "full",
+		"paused": paused,
 		"impact": map[string]any{
 			"onlyLocal": rep.OnlyLocal, "onlyCloud": rep.OnlyCloud,
 			"bothDiffer": rep.BothDiffer, "bothSame": rep.BothSame,

@@ -135,6 +135,10 @@ type Server struct {
 	// 不做限流会把账号推进风控名单（见 handlers_account_ops.go）。
 	diagMu   sync.Mutex
 	diagLast map[string]time.Time
+	// 对账进度登记（FR-37，见 handlers_reconcile_progress.go）：
+	// rootID → 本次/最近一轮对账的进度项。由 s.mu 保护 map 本身，
+	// 每个登记项自带锁（进度写入与 HTTP 读取并发）。
+	recTracks map[string]*reconcileTrack
 }
 
 // New 构造服务（不启动监听）。
@@ -160,6 +164,9 @@ func (s *Server) routes() {
 	// 注册在 svc 早退之前：后端独立注入（handler 自守卫 nil）。
 	mux.HandleFunc("GET "+prefix+"/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH "+prefix+"/settings", s.handlePatchSettings)
+	// 代理连通性测试（契约 /proxy/test）：只依赖 net/http，不需要服务层，
+	// 故与上面两个端点一样注册在 svc 早退之前——"代理坏了"时更要能测得动。
+	mux.HandleFunc("GET "+prefix+"/proxy/test", s.handleProxyTest)
 	// 运行时运维三端点（B 组 T-41）：同样注册在 svc 早退之前——
 	// log-level/diagnostics 只依赖 Options 注入面，服务层没装配也该可用。
 	mux.HandleFunc("PATCH "+prefix+"/system/log-level", s.handleSetLogLevel)
@@ -214,7 +221,18 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET "+prefix+"/transfers", s.handleListTransfers)
 	mux.HandleFunc("POST "+prefix+"/transfers", s.handleCreateTransfer)
 	mux.HandleFunc("GET "+prefix+"/transfers/{id}", s.handleGetTransfer)
+	// 并发与限速（契约 /transfers/settings）：字面量段 `settings` 比
+	// `{id}` 更具体，ServeMux 按具体度排序，不会与上一行抢路由
+	// （同 /drivers/capability-matrix 与 /drivers/{driveId} 的既有关系）。
+	mux.HandleFunc("GET "+prefix+"/transfers/settings", s.handleGetTransferSettings)
+	mux.HandleFunc("PATCH "+prefix+"/transfers/settings", s.handlePatchTransferSettings)
 	mux.HandleFunc("POST "+prefix+"/transfers/{id}/cancel", s.handleCancelTransfer)
+	// 任务级控制（契约 /transfers/{taskId}/*）：暂停保留位图与会话、续跑接着传、
+	// 重试重置 Attempt 但不动分片位图；retry-all 是前者的批量化。
+	mux.HandleFunc("POST "+prefix+"/transfers/{id}/pause", s.handlePauseTransfer)
+	mux.HandleFunc("POST "+prefix+"/transfers/{id}/resume", s.handleResumeTransfer)
+	mux.HandleFunc("POST "+prefix+"/transfers/{id}/retry", s.handleRetryTransfer)
+	mux.HandleFunc("POST "+prefix+"/transfers/retry-all", s.handleRetryAllTransfers)
 	// 同步盘（T-16）：主命名走 openapi 契约 /sync-roots，
 	// /syncroots 为派发别名（同一组 handler）。
 	registerSyncRoutes(mux, prefix, "/sync-roots", s)
@@ -226,6 +244,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+prefix+"/sync-entries/{nodeId}/ignore", s.handleIgnoreSyncEntry)
 	mux.HandleFunc("POST "+prefix+"/sync-entries/{nodeId}/unignore", s.handleUnignoreSyncEntry)
 	mux.HandleFunc("GET "+prefix+"/conflicts", s.handleListConflicts)
+	// 按冲突 id 裁决（T-41）：与按盘内路径裁决的
+	// `POST /sync-roots/{id}/conflicts/resolve` **语义同源、并存**——
+	// 列表项直接带 id，前端拿到 id 不必再换算出 relPath。
+	mux.HandleFunc("POST "+prefix+"/conflicts/{conflictId}/resolve", s.handleResolveConflictByID)
 	// 全局暂停/恢复（FR-81）：pause-all 把 active 盘置 pausedBy=global，
 	// resume-all **只**恢复 global（用户单停的盘一个都不动）。
 	mux.HandleFunc("POST "+prefix+"/sync/pause-all", s.handlePauseAllSync)
