@@ -175,17 +175,18 @@ info:
       而非 404**、`POST /transfers/{taskId}/pause` 对在飞任务"先返回后落库"的一致性边界、
       `PATCH /transfers/settings` **全通过才写**（不做半生效配置）、
       `GET /proxy/test` 契约外可选参数 `proxy` 与 socks5 → 503。
-      ⑤**`SyncRootUpdate.direction` 保留字段、标 `deprecated: true`**（`schemas` 数量仍 49，
-      未增删任何 schema）。决策过程：先倾向「直接删字段」，但**删字段会让服务端变成静默 no-op**
-      （JSON 解码对未知字段宽容 → 带 `direction` 不报错也不生效），**比 400 更危险**：
-      用户以为方向改了、实际没改。故改为「字段存在 + 机器可读 `deprecated` + 显式 400」：
-      按 schema 生成客户端的工具会看到 `deprecated: true`，不再把它当合法入参；
-      真带上来了，服务端**显式**回 400 并指引正确端点，既不静默也不误导。
-      理由与正确入口：方向变更的唯一入口是 `POST /sync-roots/{syncRootId}/direction`
-      （FR-32：先估算影响面，再带 `confirmToken` 过 `ConfirmChallenge`）；
-      **服务端行为不变**——带 `direction` 且与当前值不同 → 400 `PARAM_INVALID`；
-      与当前值相同 → 视为无变更放行。全库检索确认 `SyncRootUpdate` **只有**
-      `PATCH /sync-roots/{syncRootId}` 一处 `$ref`（2516 行）。
+      ⑤**`SyncRootUpdate` 删除 `direction` 字段**（`schemas` 数量仍 49——删的是属性、不是 schema）。
+      决策过程（两轮）：先删字段 → 中途考虑改回「保留字段 + `deprecated: true` + 显式 400」
+      （理由是怕删了之后服务端变成静默 no-op，比 400 更危险）→ **最终仍按删除处理**。
+      最终理由：删字段**不会**导致静默 no-op——**服务端行为完全不变**，`direction` 仍在
+      `model.SyncRootUpdate` 里、handler 仍**显式**比较当前值：与当前值不同 → **400 `PARAM_INVALID`**
+      并指引正确端点；与当前值相同 → 视为无变更放行。删除只影响「schema 驱动的客户端」：
+      代码生成工具不再把 `direction` 当合法入参，从源头消掉「按 schema 生成 → 发过来 → 稳定吃 400」
+      这条自相矛盾路径。真有人手写带上，服务端照样显式拒收（JSON 解码对未知字段宽容，不会解码失败），
+      所以「显式拒收越权字段」这道防线在，只是不再对外声明它可写。
+      正确入口：`POST /sync-roots/{syncRootId}/direction`（FR-32：先估算影响面，再带
+      `confirmToken` 过 `ConfirmChallenge`）。全库递归扫确认 `SyncRootUpdate` **只有**
+      `PATCH /sync-roots/{syncRootId}` 一处 `$ref`，删除安全。
       **兼容性说明**：③的 5 处属**契约向实现收敛**。其中 `Metrics` 删掉的 `transfer.upBps`/`downBps`
       与 `cache.hitRate7d`、`DiagnoseReport` 的 `totalMs`/`items[]` 从未有任何实现产出过，
       `reset-breaker` 的 409 从未被返回过，故按旧形状实现的客户端不存在（1.x 未发布阶段）。
@@ -2519,9 +2520,9 @@ paths:
         **空更新**（一个字段都不给）不写库、不动 `updated_at`，直接返回当前对象。
 
         **`direction` 不在部分更新的范围内（必读）**：
-        `SyncRootUpdate.direction` **保留字段但标 `deprecated: true`**（不可写）——
+        `SyncRootUpdate` **已不含** `direction` 字段（本轮回写从 schema 删除）——
         改同步方向**只能**走 `POST /sync-roots/{id}/direction`。服务端行为：
-        请求体里带 `direction` 且**与当前值不同** → **400 `PARAM_INVALID`**，message 指引去
+        请求体里仍带 `direction` 且**与当前值不同** → **400 `PARAM_INVALID`**，message 指引去
         上面那个端点；**与当前值相同 → 视为无变更放行**（从更新里摘掉、不写库）。
         原因：FR-32 要求方向切换先估算影响面、再带 `confirmToken` 过 `ConfirmChallenge` 确认流，
         而 **PATCH 的请求体里没有 `confirmToken`**——在这里接受 `direction` 等于给确认流开一条
@@ -2562,8 +2563,8 @@ paths:
           description: |
             - **`PARAM_INVALID`：请求体带 `direction` 且与当前值不同** → 拒绝，message 指引去
               `POST /sync-roots/{syncRootId}/direction`（需 `ConfirmChallenge` 确认流）。
-              **注意：`direction` 已标 `deprecated: true`（不可写）**，所以这是「显式拒收已废弃的
-              写入」——防止服务端静默 no-op 让用户以为方向改了。
+              **注意：`direction` 已不在 `SyncRootUpdate` 里**，所以这是「**显式拒收越权字段**」，
+              不是「字段合法但取值错」——服务端仍显式比较当前值并拒收，不静默忽略。
               **与当前值相同则视为无变更放行**（不报错、不写库）。
             - `PARAM_INVALID`：枚举字段非法（`conflictPolicy` / `deletePolicy`）。
             - `PARAM_OUT_OF_RANGE`：`cacheLimit` 为负 / `debounceMs` 不在 200~5000
@@ -5079,27 +5080,19 @@ components:
         **第二十一轮回写（2026-11-27，代码 `9cb866f`/`1f8d0e8`）**：`PATCH /sync-roots/{id}`
         **已实现**，此前的「MVP 内暂用解绑 + 重新创建」口径**作废**。
 
-        **⚠️ 方向变更不在部分更新的范围内**：`direction` 字段**保留但标 `deprecated: true`**——
+        **⚠️ 方向变更不在部分更新的范围内**：`direction` **已从本 schema 删除**（本轮回写）。
         改同步方向**必须**走 `POST /sync-roots/{syncRootId}/direction`（FR-32 要求方向切换先估算
         影响面 `Estimate`/`ConfirmImpact`、再带 `confirmToken` 过 `ConfirmChallenge` 确认流）；
         而本 PATCH 的请求体里**没有** `confirmToken`，在此接受 `direction` 等于给确认流开一条
         **静默旁路**（前端只要换个方法名就能绕过「将有 N 个本地独有文件失去上传机会」的确认）。
-        **为什么不直接删字段**：删了之后服务端就变成**静默 no-op**（JSON 解码对未知字段宽容 →
-        带 `direction` 不报错、也不生效），那比 400 更危险——用户以为方向改了、实际没改。
-        故取「字段存在 + 机器可读 `deprecated` + 显式 400」：按 schema 生成客户端的工具会看到
-        `deprecated: true` 而不再把它当合法入参；真带上来了，服务端**显式**回 400 并指引正确端点。
+        **为什么删而不是留 `deprecated: true`**：留着字段等于对外声明它「可写但别写」，
+        按 schema 生成客户端的工具仍会把它当合法入参 → 客户端稳定发过来、稳定吃 400，
+        调用方还会以为是自己参数写错了。删掉后代码生成工具根本不会产出该入参，
+        自相矛盾的路径从源头消失。**服务端行为完全不变**（`direction` 仍在
+        `model.SyncRootUpdate` 里、handler 仍显式比较当前值）：带它与当前值不同 → 400 `PARAM_INVALID`；
+        与当前值相同 → 视为无变更放行。**不是静默 no-op**——JSON 解码对未知字段宽容只影响「能否
+        解码」，拒收逻辑走的是显式比较，不受影响。
       properties:
-        direction:
-          type: string
-          enum: [bidir, up_only, down_only]
-          deprecated: true
-          description: |
-            ⛔ **已废弃，不要使用**。本字段**不可写**：`PATCH /sync-roots/{syncRootId}` 收到它与
-            当前值**不同**时回 **400 `PARAM_INVALID`**，message 指引去
-            `POST /sync-roots/{syncRootId}/direction`（需 `ConfirmChallenge` 确认流）。
-            **与当前值相同则视为无变更放行**（不报错、不写库）。
-            保留在 schema 里只为「显式拒绝」有可表达的入口 —— 删掉它会让服务端静默忽略该参数
-            （no-op），比明确报错更危险。
         conflictPolicy: { type: string, enum: [keep_both, local_win, cloud_win, manual] }
         deletePolicy: { type: string, enum: [mirror, safe, no_delete] }
         excludeRules: { type: string }
