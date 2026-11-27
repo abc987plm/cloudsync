@@ -171,6 +171,13 @@ info:
       而非 404**、`POST /transfers/{taskId}/pause` 对在飞任务"先返回后落库"的一致性边界、
       `PATCH /transfers/settings` **全通过才写**（不做半生效配置）、
       `GET /proxy/test` 契约外可选参数 `proxy` 与 socks5 → 503。
+      ⑤**`SyncRootUpdate` 删除 `direction` 字段**（唯一一处 schema 字段删除；`schemas` 数量仍 49）。
+      理由：schema 声明该字段可写、实现却回 400 拒收，本身就是对外自相矛盾——按 schema 生成的客户端
+      会把 `direction` 当合法输入发过来，然后稳定拿到 400，还会以为是自己参数写错了。
+      方向变更的唯一入口是 `POST /sync-roots/{syncRootId}/direction`（FR-32：先估算影响面，再带
+      `confirmToken` 过 `ConfirmChallenge`）。**服务端行为不变**：请求体仍带 `direction` 且与当前值
+      不同时回 400 `PARAM_INVALID`（JSON 解码对未知字段宽容，不会解码失败），与当前值相同则视为无变更放行。
+      全库检索确认 `SyncRootUpdate` **只有** `PATCH /sync-roots/{syncRootId}` 一处 `$ref`，删除安全。
       **兼容性说明**：③的 5 处属**契约向实现收敛**。其中 `Metrics` 删掉的 `transfer.upBps`/`downBps`
       与 `cache.hitRate7d`、`DiagnoseReport` 的 `totalMs`/`items[]` 从未有任何实现产出过，
       `reset-breaker` 的 409 从未被返回过，故按旧形状实现的客户端不存在（1.x 未发布阶段）。
@@ -1693,6 +1700,15 @@ paths:
            完成后再替换），调用方若需「跳过已存在」须自行 `GET /files/stat` 预判；
         4. 返回 **202 + `{taskId}`**（单任务），不是 **200 + `{batchId, tasks[]}`**。
         本契约**保留不删**（SRS `FR-23` 下载的批量语义依赖它），落地时按上述差异收敛形状。
+
+        **另有一条等价路径（按场景二选一，别用错）**：`GET /files/download?path=…` 是
+        **不排队的直通字节流**（响应头 `Content-Disposition: attachment`，**没有** JSON 壳、
+        **不返回** `taskId`、不进 `GET /transfers` 列表、不受并发闸门限速）——
+        适合「浏览器另存为」与单文件小文件的即时取用；需要「进队列 / 有进度 / 可暂停续传」时
+        才用 `POST /transfers`。两条**都不支持**本契约的 `paths[]` 批量与 `localDir` 目录语义。
+        第二十一轮核对结论：**本条的等价实现标记指向 `POST /transfers`（正确）**——
+        本契约形状产出的是**任务**（`{batchId, tasks[]}`），与 `POST /transfers` 的「建任务」
+        同族；`GET /files/download` 是同步流、不产任务，只能覆盖「单文件取字节」那一半。
       requestBody:
         required: true
         content:
@@ -2486,14 +2502,15 @@ paths:
         **响应 `data` 是更新后的整个 `SyncRoot` 行**（前端不用再 GET 一次）。
         **空更新**（一个字段都不给）不写库、不动 `updated_at`，直接返回当前对象。
 
-        **`direction` 会被拒绝（本实现的取舍，必须知道）**：
-        `SyncRootUpdate` 里**有** `direction` 字段，但**改方向一律 400 `PARAM_INVALID`**，
-        message 指引去 `POST /sync-roots/{id}/direction`。原因：FR-32 要求方向切换先估算影响面、
-        再过 `ConfirmChallenge` 确认流，而 **PATCH 的请求体里没有 `confirmToken`**——
-        在这里直接接受 `direction` 等于给确认流开一个**静默旁路**：前端只要改用 PATCH 就能绕过
-        「将有 N 个本地独有文件失去上传机会」的确认。宁可多一次跳转，也不让已修好的安全缺陷
-        从后门长回来。
-        **例外：与当前值相同的 `direction` 放行**（视为无变更，从更新里摘掉、不写库）。
+        **`direction` 不在部分更新的范围内（必读）**：
+        `SyncRootUpdate` **已不含** `direction` 字段（本轮回写从 schema 删除）——
+        改同步方向**只能**走 `POST /sync-roots/{id}/direction`。服务端行为：
+        请求体里仍带 `direction` 且**与当前值不同** → **400 `PARAM_INVALID`**，message 指引去
+        上面那个端点；**与当前值相同 → 视为无变更放行**（从更新里摘掉、不写库）。
+        原因：FR-32 要求方向切换先估算影响面、再带 `confirmToken` 过 `ConfirmChallenge` 确认流，
+        而 **PATCH 的请求体里没有 `confirmToken`**——在这里接受 `direction` 等于给确认流开一条
+        **静默旁路**：前端只要改用 PATCH 就能绕过「将有 N 个本地独有文件失去上传机会」的确认。
+        宁可多一次跳转，也不让已修好的安全缺陷从后门长回来。
 
         **其余字段的部分更新语义**：
         - `cacheLimit`：**负数 → 400 `PARAM_OUT_OF_RANGE`**（缓存上限 -1 会算出负数水位，
@@ -2527,9 +2544,11 @@ paths:
                       data: { $ref: "#/components/schemas/SyncRoot" }
         "400":
           description: |
-            - `PARAM_INVALID`：**试图改 `direction`（与当前值不同）**——必须走
-              `POST /sync-roots/{id}/direction`（需确认流）；或枚举字段非法
-              （`conflictPolicy` / `deletePolicy`）。
+            - **`PARAM_INVALID`：请求体带 `direction` 且与当前值不同** → 拒绝，message 指引去
+              `POST /sync-roots/{syncRootId}/direction`（需 `ConfirmChallenge` 确认流）。
+              **注意：`direction` 已不在 `SyncRootUpdate` 里**，所以这是「显式拒收未知/越权字段」，
+              不是「字段合法但取值错」。**与当前值相同则视为无变更放行**（不报错、不写库）。
+            - `PARAM_INVALID`：枚举字段非法（`conflictPolicy` / `deletePolicy`）。
             - `PARAM_OUT_OF_RANGE`：`cacheLimit` 为负 / `debounceMs` 不在 200~5000
               （**含 0 与负数**；恢复默认请省略该字段）/ `pollInterval` 为区间外的正数。
             **不含**创建期的五类非法绑定校验（嵌套/重复、本地嵌套、系统目录、不可写、云端为文件）
@@ -5042,18 +5061,18 @@ components:
         必须走独立端点并复用 `ConfirmChallenge` 确认流。
         **第二十一轮回写（2026-11-27，代码 `9cb866f`/`1f8d0e8`）**：`PATCH /sync-roots/{id}`
         **已实现**，此前的「MVP 内暂用解绑 + 重新创建」口径**作废**。
+
+        **⚠️ 方向变更不在部分更新的范围内**：`direction` **已从本 schema 删除**，
+        改同步方向**必须**走 `POST /sync-roots/{syncRootId}/direction`——FR-32 要求方向切换先估算
+        影响面（`Estimate`/`ConfirmImpact`）、再带 `confirmToken` 过 `ConfirmChallenge` 确认流；
+        而本 PATCH 的请求体里**没有** `confirmToken` 这个字段，在此接受 `direction` 等于给确认流开
+        一条**静默旁路**（前端只要换个方法名就能绕过「将有 N 个本地独有文件失去上传机会」的确认）。
+        此前把 `direction` 留在 schema 里（靠 description 说「会被拒绝」）是对外自相矛盾：
+        按 schema 生成的客户端会把 `direction` 当合法输入发过来，然后稳定拿到 400。
+        **删除字段是彻底的修法**；服务端行为不变——请求体里仍带 `direction` 且**与当前值不同**时
+        回 400 `PARAM_INVALID`（JSON 解码对未知字段宽容，所以「带字段」不会解码失败，而是被显式拒绝）；
+        **与当前值相同则视为无变更放行**（服务端从更新里摘掉、不写库）。
       properties:
-        direction:
-          type: string
-          enum: [bidir, up_only, down_only]
-          description: |
-            ⚠️ **本字段会被 `PATCH /sync-roots/{id}` 拒绝（400 `PARAM_INVALID`）**——
-            **改同步方向必须用 `POST /sync-roots/{id}/direction`**。
-            原因：FR-32 要求方向切换先估算影响面、再过 `ConfirmChallenge` 确认流，而 PATCH 的
-            请求体里**没有** `confirmToken`；直接接受 `direction` 等于给确认流开一条静默旁路
-            （前端改个方法名就能绕过「将有 N 个本地独有文件失去上传机会」的确认）。
-            **唯一放行情形：传入值与当前值相同**（视为无变更，服务端从更新里摘掉、不写库）。
-            字段保留在 schema 里是为了「显式拒绝」有可表达的入口，不是因为可写。
         conflictPolicy: { type: string, enum: [keep_both, local_win, cloud_win, manual] }
         deletePolicy: { type: string, enum: [mirror, safe, no_delete] }
         excludeRules: { type: string }
