@@ -170,6 +170,17 @@ type SyncRootStore interface {
 	UpdateState(ctx context.Context, id string, state model.SyncRootState, pausedBy model.PausedBy, code, detail string) error
 	// UpdateDirection 修改同步方向（T-16 方向切换的落库点；校验由 API 层做）。
 	UpdateDirection(ctx context.Context, id string, d model.Direction) error
+	// Update 部分更新同步盘属性（nil 字段不改）。返回更新后的行，便于 API 直出。
+	//
+	// **不碰** state / paused_by / error_* / usn_* / last_reconcile_at —— 那些
+	//
+	//	是运行时状态，由 UpdateState / UpdateUSNCursor 负责；把配置更新与状态
+	//
+	// 更新混在一条 UPDATE 里，会让"改个排除规则"意外清掉错误信息。
+	//
+	// 行不存在时错误可被 errors.Is(err, ErrNodeNotFound) 识别（与 Get 同口径的
+	// CodeStoreNotFound）；空更新（SyncRootUpdate{}）不写库、直接返回当前行。
+	Update(ctx context.Context, id string, u model.SyncRootUpdate) (*model.SyncRoot, error)
 	UpdateUSNCursor(ctx context.Context, id string, journalID uint64, cursor int64, at int64) error
 	Delete(ctx context.Context, id string) error
 }

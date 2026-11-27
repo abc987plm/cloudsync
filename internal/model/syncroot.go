@@ -155,6 +155,117 @@ const (
 	MaxPollIntervalSec = 3600
 )
 
+// MinDebounceMs / MaxDebounceMs 是去抖窗口的可配边界（SRS FR-33：200–5000ms）。
+//
+// 与 internal/sync 的 MinDebounceWindow / MaxDebounceWindow 同源同值，但**不能**
+//
+//	直接复用：model 是最底层包，反向依赖 sync 会形成环（sync 已 import model）。
+//
+// 一致性由 internal/model 的边界测试与 sync 包的常量对拍保证。
+const (
+	// MinDebounceMs 是去抖窗口下限（毫秒）。
+	MinDebounceMs = 200
+	// MaxDebounceMs 是去抖窗口上限（毫秒）。
+	MaxDebounceMs = 5000
+)
+
+// SyncRootUpdate 是 PATCH /sync-roots/{id} 的请求体（openapi SyncRootUpdate）。
+//
+// 全部字段可选：nil 表示"本次不修改该字段"。**刻意不含** CloudRelPath /
+//
+//	LocalPath —— 改路径等于换绑（影响面、删除传播、占位文件全变），必须走
+//
+// 独立端点并复用创建期确认流，不能混进部分更新里悄悄改掉。
+//
+// 同样**刻意不含** state / pausedBy / errorCode / errorDetail / usn* 等运行时
+//
+//	状态：那些由 UpdateState / UpdateUSNCursor 负责，把配置更新与状态更新混在
+//
+// 一条 UPDATE 里，会让"改个排除规则"意外清掉错误信息（见 Update 的注释）。
+type SyncRootUpdate struct {
+	// Direction 同步方向（bidir|up_only|down_only）。
+	Direction *Direction `json:"direction,omitempty"`
+	// ConflictPolicy 冲突策略（keep_both|local_win|cloud_win|manual）。
+	ConflictPolicy *ConflictPolicy `json:"conflictPolicy,omitempty"`
+	// DeletePolicy 删除传播策略（mirror|safe|no_delete）。
+	DeletePolicy *DeletePolicy `json:"deletePolicy,omitempty"`
+	// ExcludeRules 排除规则原文（多行/分隔符语法由上层解析，存储层只存事实）。
+	ExcludeRules *string `json:"excludeRules,omitempty"`
+	// CacheLimit 缓存上限（字节；-1 表示不限）。
+	CacheLimit *int64 `json:"cacheLimit,omitempty"`
+	// AutoStart 是否随应用启动自动挂载。
+	AutoStart *bool `json:"autoStart,omitempty"`
+	// PollInterval 云端轮询周期（秒）。<=0 = 未设置（回落全局默认）。
+	PollInterval *int `json:"pollInterval,omitempty"`
+	// DebounceMs 本地变更去抖窗口（毫秒），必须落在 [MinDebounceMs, MaxDebounceMs]。
+	DebounceMs *int `json:"debounceMs,omitempty"`
+}
+
+// IsEmpty 判断是否有任何一个字段被提供（空更新直接返回当前对象，不写库）。
+func (u SyncRootUpdate) IsEmpty() bool {
+	return u.Direction == nil &&
+		u.ConflictPolicy == nil &&
+		u.DeletePolicy == nil &&
+		u.ExcludeRules == nil &&
+		u.CacheLimit == nil &&
+		u.AutoStart == nil &&
+		u.PollInterval == nil &&
+		u.DebounceMs == nil
+}
+
+// Validate 校验部分更新里的字段取值（nil 字段一律跳过）。
+//
+// 错误码语义：枚举非法 → CodeParamInvalid；数值越界 → CodeParamOutOfRange。
+// API 层与存储层共用本方法，避免"创建拦得住、改完能绕过"（同一套规则只写一次）。
+//
+// 数值边界的两处**非对称**取舍（不是笔误）：
+//
+//   - pollInterval 允许 <=0：0/负数是"清空覆盖、回落全局默认"的既有语义
+//
+//     （见 SyncRoot.PollInterval 与 NormalizeIntervals）。但**区间外的正数**
+//
+//     （如 5、4000）一律报错而不是静默钳制——用户设 5 秒却得到 300 秒是隐性
+//
+//     契约违背（P0 十七轮踩过的坑），宁可 400 让用户知道边界。
+//
+//   - debounceMs 不接受 <=0：它没有"未设置回落"的语义出口（去抖窗口一旦为 0
+//
+//     就是每次都立即触发，与 200ms 下限的意图相反）。若把 0 当作"不修改"，
+//
+//     调用方无法表达也无法区分"我想设成 0"；若当作"回落 800"，则"传 0 变成
+//
+//     800"又是一次静默改写。所以这里直接报错，要求调用方用 null/省略表达
+//
+//     "不改"——歧义留给协议层，语义留给存储层。
+func (u SyncRootUpdate) Validate() error {
+	if u.Direction != nil && !u.Direction.IsValid() {
+		return E(CodeParamInvalid, "非法同步方向: %s", *u.Direction)
+	}
+	if u.ConflictPolicy != nil && !u.ConflictPolicy.IsValid() {
+		return E(CodeParamInvalid, "非法冲突策略: %s", *u.ConflictPolicy)
+	}
+	if u.DeletePolicy != nil && !u.DeletePolicy.IsValid() {
+		return E(CodeParamInvalid, "非法删除策略: %s", *u.DeletePolicy)
+	}
+	if u.PollInterval != nil {
+		p := *u.PollInterval
+		if p > 0 && (p < MinPollIntervalSec || p > MaxPollIntervalSec) {
+			return E(CodeParamOutOfRange,
+				"轮询周期 %d 秒超出允许范围 %d~%d 秒（<=0 表示未设置，回落全局 %d 秒）",
+				p, MinPollIntervalSec, MaxPollIntervalSec, DefaultPollIntervalSec)
+		}
+	}
+	if u.DebounceMs != nil {
+		d := *u.DebounceMs
+		if d < MinDebounceMs || d > MaxDebounceMs {
+			return E(CodeParamOutOfRange,
+				"去抖窗口 %d 毫秒超出允许范围 %d~%d 毫秒（不修改请省略该字段）",
+				d, MinDebounceMs, MaxDebounceMs)
+		}
+	}
+	return nil
+}
+
 // NormalizeIntervals 把轮询周期与去抖窗口钳制到合法区间。
 func (r *SyncRoot) NormalizeIntervals() {
 	if r.PollInterval < MinPollIntervalSec {

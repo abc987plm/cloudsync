@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"github.com/cloudsync/drive/internal/model"
@@ -176,6 +177,106 @@ func (s *syncRootStore) UpdateDirection(ctx context.Context, id string, d model.
 		}
 		return nil
 	})
+}
+
+// Update 实现 store.SyncRootStore：部分更新（PATCH /sync-roots/{id} 的落库点）。
+//
+// 语义要点（与 store.SyncRootStore.Update 的注释对应）：
+//   - 只有非 nil 字段进 SET 子句；空更新不写库、直接读回当前行（不动 updated_at）；
+//   - 绝不写 state / error_code / error_detail / paused_by / usn_* / last_reconcile_at：
+//     这些是运行时状态，混进配置更新会"改个排除规则就把错误信息清空"；
+//   - poll_interval / debounce_ms **只存调用方给的事实**：poll_interval <= 0 落 0
+//     （表示"未设置"），回落全局默认由调度器/API 层按设置项决定。若在这里就地
+//     回落成 300，DB 里就再也分不清"用户设了 300"与"用户清空了覆盖"。
+func (s *syncRootStore) Update(ctx context.Context, id string, u model.SyncRootUpdate) (*model.SyncRoot, error) {
+	if id == "" {
+		return nil, model.E(model.CodeParamInvalid, "同步盘 ID 不得为空")
+	}
+	// 校验放存储层而不是只放 API 层：fake/直连调用方同样受约束，
+	// 避免"绕过 handler 就能写非法值"（校验规则只有 model.SyncRootUpdate.Validate 一份）。
+	if err := u.Validate(); err != nil {
+		return nil, err
+	}
+	if u.IsEmpty() {
+		return s.Get(ctx, id)
+	}
+
+	sets := make([]string, 0, 9)
+	args := make([]any, 0, 10)
+	if u.Direction != nil {
+		sets = append(sets, "direction = ?")
+		args = append(args, string(*u.Direction))
+	}
+	if u.ConflictPolicy != nil {
+		sets = append(sets, "conflict_policy = ?")
+		args = append(args, string(*u.ConflictPolicy))
+	}
+	if u.DeletePolicy != nil {
+		sets = append(sets, "delete_policy = ?")
+		args = append(args, string(*u.DeletePolicy))
+	}
+	if u.ExcludeRules != nil {
+		sets = append(sets, "exclude_rules = ?")
+		args = append(args, *u.ExcludeRules)
+	}
+	if u.CacheLimit != nil {
+		sets = append(sets, "cache_limit = ?")
+		args = append(args, *u.CacheLimit)
+	}
+	if u.AutoStart != nil {
+		sets = append(sets, "auto_start = ?")
+		args = append(args, boolToInt(*u.AutoStart))
+	}
+	if u.PollInterval != nil {
+		// <=0 统一落 0（"未设置"），不在此处回落全局默认。
+		p := *u.PollInterval
+		if p < 0 {
+			p = 0
+		}
+		sets = append(sets, "poll_interval = ?")
+		args = append(args, p)
+	}
+	if u.DebounceMs != nil {
+		sets = append(sets, "debounce_ms = ?")
+		args = append(args, *u.DebounceMs)
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, nowMillis())
+	args = append(args, id)
+
+	q := "UPDATE sync_roots SET " + strings.Join(sets, ", ") + " WHERE id = ?"
+
+	var out *model.SyncRoot
+	err := s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if _, execErr := tx.ExecContext(ctx, q, args...); execErr != nil {
+			return model.Wrap(model.CodeStoreIO, execErr, "更新同步盘失败: %s", id)
+		}
+		// 在**同一事务**里读回整行：跨连接读可能落在写事务提交前的快照上，
+		// 返回旧值会让 API 直出的响应与实际落库不一致。
+		// 这里不用 RowsAffected 判断存在性：行存在但字段值未变时 RowsAffected
+		// 的计数口径依赖驱动，读回反而更确定（ErrNoRows 即"行不存在"）。
+		row := tx.QueryRowContext(ctx,
+			"SELECT "+syncRootColumns+" FROM sync_roots WHERE id = ? LIMIT 1", id)
+		got, scanErr := scanSyncRoot(row)
+		if scanErr != nil {
+			if model.CodeOf(scanErr) == model.CodeStoreNotFound {
+				return syncRootNotFound(id)
+			}
+			return scanErr
+		}
+		out = got
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// syncRootNotFound 构造"同步盘不存在"错误：既保留 CodeStoreNotFound（API 层据此 404），
+// 又用 store.ErrNodeNotFound 兜底，让调用方可以 errors.Is 判别（与 nodes/syncstate 同口径）。
+func syncRootNotFound(id string) error {
+	return model.Wrap(model.CodeStoreNotFound, store.ErrNodeNotFound, "同步盘不存在: %s", id)
 }
 
 // Delete 实现 store.SyncRootStore。
