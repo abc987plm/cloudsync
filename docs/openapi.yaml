@@ -80,7 +80,8 @@ info:
       （`data` 直出单个 `SyncRoot`，未找到 → 404，与 `DELETE /{id}`、`GET /{id}/states` 同口径）——
       该操作**本就在契约内**，本轮只是让实现追上声明，故 **操作/path/schema 计数不变（88/77/48）**；
       ②`PATCH /sync-roots/{id}` 明确标 **M3 待实现**（临时口径：解绑 + 重建），`SyncRootUpdate` schema
-      **保留不动**；③**未知 `/api/*` 改 JSON 404**（原先落到 SPA 兜底返回 200 HTML），方法不匹配仍 405 +
+      **保留不动**（⛔ **此条已被第二十一轮推翻**：该端点已实现，M3 标记已清除，见下方第二十一轮记录）；
+      ③**未知 `/api/*` 改 JSON 404**（原先落到 SPA 兜底返回 200 HTML），方法不匹配仍 405 +
       `Allow`（见「全局约定」）。
       **PATCH 语义**：`/sync-roots/{id}` 改用 `SyncRootUpdate`（全可选、不含路径字段）。
       **枚举收敛**：`state` 入参与字段统一引用 `SyncStateEnum`(11 值) / `CacheStateEnum`(5 值)；
@@ -142,6 +143,37 @@ info:
       **兼容性说明**：②的 `Conflict` 扁平化与⑤的 `CatalogDriver` 属**契约向实现收敛**，
       对按旧写法（嵌套 `local{}`、`DriverDetail`）生成的客户端是**破坏性**的；但两处旧写法
       从未有实现产出，按此实现过的客户端不存在，故实际影响为零（1.x 未发布阶段）。
+      **第二十一轮回写（2026-11-27，B 组 + 本轮 19 端点落地后回写）**：
+      实测 `paths` 81 / `operations` 95 / `schemas` 49 均不变（本轮回写**只改标记与响应形状，
+      不增删任何 path / operation / schema**）。计数变化：
+      `已实现（无标记）` 50 → **69**、`M3 待实现` 44 → **23**、`等价实现` 1 → **3**（69+23+3=95）。
+      ①**清掉 19 条 M3 标记**（B 组 7 条代码 `0522f3f`+`061617a`，本轮 12 条代码
+      `9cb866f`/`783a105`/`408603e`/`1f8d0e8`）：`GET /accounts/{id}/quota`、`GET /system/metrics`、
+      `PATCH /system/log-level`、`POST /accounts/{id}/diagnose`、`POST /accounts/{id}/reauthorize`、
+      `POST /drivers/{driveId}/reset-breaker`、`POST /system/diagnostics`、`GET /proxy/test`、
+      `GET|POST /sync-roots/{id}/reconcile/progress|pause|resume`（3 条）、`GET|PATCH /transfers/settings`（2 条）、
+      `PATCH /sync-roots/{id}`、`POST /conflicts/{conflictId}/resolve`、`POST /transfers/retry-all`、
+      `POST /transfers/{taskId}/pause|resume|retry`（3 条）。**旧叙述同步删除**
+      （「当前未注册该路由，调用得 404」「临时口径：解绑 + 重建」等）——同一份文档不能一边写已实现
+      一边写调不通。
+      ②**C 组 3 条改标「等价实现」**（本轮裁决实现、只改契约）：`POST /uploads` → `POST /files/upload`；
+      `POST /files/delete`（批量）→ `DELETE /files`（单条目，批量需 N 次调用）；`POST /downloads`
+      核对已指向 `POST /transfers`（标注不变）。三者此后**不再计入「M3 待实现」**。
+      ③**按实现回写响应形状（「实现对、契约错」的 5 处）**：`POST /accounts/{id}/diagnose` 的 `data`
+      由 `DiagnoseReport` 更正为 `{accountId, report{…实际 DiagReport…}, verdict, exitCode, nextAllowedAt}`；
+      `POST /accounts/{id}/reauthorize` 的 `data` 由 `{status}` 更正为整个 `Account`；
+      `POST /drivers/{driveId}/reset-breaker` 补 `reset`/`note` 并删掉实现不返回的 409；
+      `Metrics` schema 按 `handleMetrics` 收敛（见该 schema 说明）；
+      `POST /conflicts/{conflictId}/resolve` 的 `SYS_CONFLICT_GONE` 由 **410 → 409**，
+      `data` 由裸 `{state}` 改为 `{state, id, resolution, relPath}`。
+      ④**写进契约的实现边界**：`PATCH /sync-roots/{id}` **拒绝 `direction`**（400，防确认流静默旁路）、
+      `POST /reconcile/pause` 已暂停时 **200 幂等**、`GET /reconcile/progress` 无记录回 **`phase=idle`
+      而非 404**、`POST /transfers/{taskId}/pause` 对在飞任务"先返回后落库"的一致性边界、
+      `PATCH /transfers/settings` **全通过才写**（不做半生效配置）、
+      `GET /proxy/test` 契约外可选参数 `proxy` 与 socks5 → 503。
+      **兼容性说明**：③的 5 处属**契约向实现收敛**。其中 `Metrics` 删掉的 `transfer.upBps`/`downBps`
+      与 `cache.hitRate7d`、`DiagnoseReport` 的 `totalMs`/`items[]` 从未有任何实现产出过，
+      `reset-breaker` 的 409 从未被返回过，故按旧形状实现的客户端不存在（1.x 未发布阶段）。
     - **1.2.0**：ADR-04 改判为「代码复用 + 整体 AGPL-3.0」（用户决定 D1），ADR-05 降级为
       「单进程内置 + 编译期裁剪」，OneDrive 移出 MVP（D3，P0 由 5 驱动降为 4）。
       **删除 3 个 path / 3 个操作**：`/drivers/{driveId}/install`（sidecar 安装语义消失）、
@@ -200,8 +232,8 @@ info:
 
     本契约**同时**承载「已挂牌可直接调」与「已承诺待实现」两类端点，读者不该靠猜。
     标记打在 **operation 级**（不是 path 级）：同一 path 的不同方法可以不同档——
-    例如 `/transfers` 的 `GET` 与 `POST` 都已实现，而 `/files/delete` 的**批量**语义仍在 M3，
-    单文件删除走同族的 `DELETE /files`。
+    例如 `/transfers` 的 `GET` 与 `POST` 都已实现；`/files/delete` 的**批量**语义
+    （`paths[]` + 确认流）**本轮改标「等价实现」**，当前经同族的单条目 `DELETE /files` 逐条调用可用。
 
     | 标记（写在 `description` 首行） | 含义 | 能否直接调 |
     |---|---|---|
@@ -210,10 +242,14 @@ info:
     | `**等价实现：<path>**` | 契约承诺的**形状**未实现，但同等能力经另一条**已实现**端点可用（标记内写明是哪条、请求体怎么填） | ⚠️ 改调等价端点 |
 
     **计数（脚本实测，勿口算；§12.6 有复现命令）**：`paths` **81** / `operations` **95** / `schemas` **49**；
-    其中**已实现（无标记）50**、**`等价实现` 1**（`POST /downloads`）、**`M3 待实现` 44**。
-    45 个零注册操作里那 4 条「能力确实未实现但有 FR 依据」的（`/uploads`、`/downloads`、
-    `/files/delete` 批量、`/conflicts/{conflictId}/resolve`）**保留契约不删**——删契约等于悄悄
-    砍掉 SRS 已承诺的能力；改为逐条写明当前等价物或缺失原因。
+    其中**已实现（无标记）69**、**`等价实现` 3**（`POST /downloads` → `POST /transfers`、
+    `POST /uploads` → `POST /files/upload`、`POST /files/delete` → `DELETE /files`）、
+    **`M3 待实现` 23**。等式：**69 + 3 + 23 = 95 = operation 总数**（第二十一轮实测，脚本见
+    `.workbuddy/` 临时校验脚本，未入库）。
+
+    **剩下 23 条 M3 操作全部「能力确实未实现」，契约保留不删**——删契约等于悄悄砍掉 SRS 已承诺的
+    能力；每条都写明了缺失原因或当前替代路径。`/uploads`、`/files/delete`、`/downloads` 三条
+    能力**已可用**（经另一条已实现端点），故不再计入 M3，改标「等价实现」。
 
     **逐条的里程碑、前置条件与排期状态见 SDD §12.2.1「契约 M3 待实现清单」**。
     这张映射表是**唯一**回答「某条 M3 什么时候能用上」的地方：本文件的标记只说明
@@ -291,9 +327,19 @@ paths:
   /system/metrics:
     get:
       tags: [system]
-      summary: 指标快照（传输/缓存/错误/驱动延迟）
+      summary: 指标快照（运行态/传输/缓存/错误计数）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，B 组代码 `0522f3f` + `061617a`）**。
+        端点面 `GET /system/metrics`（handler `handleMetrics`，`internal/api/handlers_system_ops.go`）。
+
+        **可选段原则（读响应前必看）**：没有数据源的段**整段不出现**，不塞 0、不塞空对象——
+        空对象会被前端渲染成「延迟 0ms」，比缺字段更误导。故本端点**没有任何 required 字段**，
+        客户端必须按「段存在才渲染」处理。各段出现条件见 `Metrics` schema 的说明表。
+
+        **当前生产装配下的实际响应**：`runtime` 恒有；`transfer` 有（引擎已装配）；
+        `cache` **不出现**（`CacheMetrics` 未注入，T-18 内容缓存的数据面尚未接进 app——
+        这是事实，不是漏实现）；`errors` 有（读 `sync_state` 的 `failed`/`conflict` 计数，
+        失败只记 WARN 不阻断其它段）；`drives` **刻意不返回**（驱动延迟直方图缺内核，属 M4）。
       responses:
         "200":
           description: OK
@@ -311,7 +357,18 @@ paths:
       tags: [system]
       summary: 设置日志级别（DEBUG 30 分钟后自动降回 INFO）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，B 组代码 `0522f3f`）**。
+        handler `handleSetLogLevel`（`internal/api/handlers_system_ops.go`）。
+
+        **自动回落（FR-85，必须让用户看见，否则「一小时后级别自己变回 INFO」会被当成 bug）**：
+        切到 `DEBUG` 时进程内 **30 分钟后自动回落 INFO**，响应里的 `revertAt` 就是该时刻
+        （Unix 毫秒；**0 = 不会回退**，切 `ERROR`/`WARN`/`INFO` 恒为 0）。
+        `autoRevertMinutes` 是给 UI 直接展示的口径（「DEBUG 将在 N 分钟后自动恢复」，0 = 不回退）。
+
+        **合法值判定复用 `logx.ParseLevel`**，本包不维护第二份级别清单——非法值返回
+        **400 `PARAM_INVALID`**，message 列出四个合法值。**`LogLevel` 未注入时返回 501
+        `SYS_NOT_BUILT`**（「本构建不含该能力」，不是 500——用 500 会把用户引向「提 bug」而不是
+        「本版本不可用」）。
 
         【评审 P3-04 整改】枚举**不含 `TRACE`**：`TRACE` 属于编译期 tag 才可用的级别
         （需 `-tags trace` 构建，见 SDD §13.6），运行期不可设置。
@@ -337,17 +394,48 @@ paths:
                       data:
                         type: object
                         properties:
-                          level: { type: string }
-                          revertAt: { type: integer, format: int64 }
+                          level: { type: string, description: 已生效的级别（大写，服务端归一化后的值） }
+                          revertAt: { type: integer, format: int64, description: 自动回退时刻（Unix 毫秒）；**0 = 不会回退** }
+                          autoRevertMinutes: { type: integer, format: int64, description: 距自动回退还有几分钟（0 = 不回退）；给 UI 直接展示用 }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "501":
+          description: |
+            `SYS_NOT_BUILT`：**本进程未注入 `LogLevel`**（「日志级别调节未装配」）。
+            501 = 服务端不支持该请求所需的功能，语义是「本版本不可用」，**不要**按 500 重试。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   /system/diagnostics:
     post:
       tags: [system]
       summary: 生成诊断包（脱敏，不含文件内容与凭证明文）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，B 组代码 `0522f3f` + `061617a`）**。
+        handler `handleDiagnostics`（`internal/api/handlers_system_ops.go`）。
+
+        **请求体整体可选**：不带体（`Content-Length == 0`）等价于
+        `{includeConfig: true, includePaths: false}`；两个开关都缺省时取这两个默认值。
+
+        **`includePaths` 的语义（安全边界，别想当然）**：
+        - `false`（默认）：所有路径键交给 `logx.Redactor` 打码（`C:/***/***`），
+          另给每个路径键一个 `<key>Base` **只留末段名**——用户仍能说清「哪个目录」，
+          但贴到 issue 里不泄露用户名；
+        - `true`：原样给出绝对路径（用户显式要求，用于本机自排查）。
+
+        **凭证与文件内容任何开关下都不进包**：配置走 Redactor 的敏感键规则打码，凭证本体存在
+        DPAPI 加密的 `secrets.dat` 里，诊断包根本不去读它（`report.notes` 里有一句原文说明）。
+
+        **响应里的 `archivePath` 是真实路径、不打码**（与 `report.paths` 的脱敏口径**不同**）：
+        UI 要靠它「打开所在文件夹」，打码等于把这个功能弄坏。本 API 只听 `127.0.0.1`（FR-83），
+        返回本机路径没有额外暴露面。`archivePath=""` + `sizeBytes=0` 表示 **`DataDir` 未装配**，
+        此时只内联返回、不写任何文件（不是失败）。
+
+        **507 面**：落盘失败且判定为磁盘满（POSIX `ENOSPC`，或 Windows 的
+        `ERROR_DISK_FULL(112)` / `ERROR_HANDLE_DISK_FULL(39)`——Windows 报的不是 ENOSPC，
+        故两种都判）→ **507 `LOCAL_DISK_FULL`**；其它落盘错误 → 500 `SYS_INTERNAL`。
       requestBody:
+        required: false
         content:
           application/json:
             schema:
@@ -368,9 +456,73 @@ paths:
                       data:
                         type: object
                         properties:
-                          archivePath: { type: string }
-                          sizeBytes: { type: integer, format: int64 }
+                          archivePath:
+                            type: string
+                            description: 落盘文件的**真实绝对路径**（不打码）；空串 = DataDir 未装配、仅内联返回
+                          sizeBytes: { type: integer, format: int64, description: 落盘文件字节数；未落盘为 0 }
+                          report:
+                            type: object
+                            description: |
+                              诊断包主体，与落盘文件内容**完全相同**。是**契约外增量字段**：
+                              UI 可直接展示，不必读磁盘上的文件。字段见下方 properties。
+                            properties:
+                              generatedAt: { type: integer, format: int64 }
+                              version:
+                                type: object
+                                description: 构建信息（`internal/version.Info`）
+                                properties:
+                                  version: { type: string }
+                                  commit: { type: string }
+                                  buildTime: { type: string }
+                                  gitTree: { type: string }
+                              os: { type: string, description: "`GOOS/GOARCH`，如 windows/amd64（Info 可用时取 Info.OS）" }
+                              providerId: { type: string }
+                              dbVersion: { type: integer, description: "DB schema 版本（Info 未装配时为 0）" }
+                              logLevel: { type: string, description: "当前日志级别（Info 未装配时缺省）" }
+                              runtime:
+                                type: object
+                                description: 运行态摘要（真实数字，不含假数据）
+                                properties:
+                                  goroutines: { type: integer }
+                                  heapAllocBytes: { type: integer, format: int64 }
+                                  numGC: { type: integer }
+                                  uptimeHint:
+                                    type: string
+                                    description: 固定文案——进程启动时刻未持久化，故本包**不给 uptime 数字**
+                              sync:
+                                type: object
+                                description: 同步面摘要（`Store` 可用才有；缺数据源则整段不出现）
+                                properties:
+                                  roots: { type: integer, description: 同步盘总数 }
+                                  rootsByState:
+                                    type: object
+                                    additionalProperties: { type: integer }
+                                    description: 盘级状态分布（`sync_roots.state`）
+                                  entriesByState:
+                                    type: object
+                                    additionalProperties: { type: integer }
+                                    description: 条目级状态分布（只计 `IsValid()` 的状态）
+                              paths:
+                                type: object
+                                additionalProperties: { type: string }
+                                description: |
+                                  路径键（`dataDir` / `dbFile` / `cacheRoot` / `logFile`）与
+                                  `dbSizeBytes`（字符串化字节数）。`includePaths=false` 时值是打码串，
+                                  并额外出现 `<key>Base`（只留末段名）。
+                              config:
+                                type: object
+                                additionalProperties: { type: string }
+                                description: 脱敏后的逐键配置（`includeConfig=false` 或未装配配置源则整段不出现）
+                              notes:
+                                type: array
+                                items: { type: string }
+                                description: 人读说明（含「不含凭证/文件内容」与 includePaths 档位提示）
         "507": { $ref: "#/components/responses/LocalDiskFull" }
+        "500":
+          description: "`SYS_INTERNAL`：诊断包序列化或落盘失败（非磁盘满）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   /events:
     get:
@@ -756,9 +908,27 @@ paths:
   /accounts/{id}/diagnose:
     post:
       tags: [accounts]
-      summary: 一键连通性诊断（DNS/TLS/认证/配额/读写，每项 8s 超时）
+      summary: 凭证深度诊断（189 系驱动：网页会话 / PC API 双模式逐项探针，同账号 30s 限一次）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，B 组代码 `0522f3f`）**。
+        handler `handleDiagnoseAccount`（`internal/api/handlers_account_ops.go`），
+        业务判据在 `service/diag189.go`。
+
+        **这里是「凭证深度诊断」，不是「连通性五项体检」**：实际执行的是 189 系凭证的逐项探针
+        （`mode=cookie` 走 `/web/main` 登录态 + API 探测；`mode=token` 走 `getUserInfo` +
+        `listFiles`），产出一个三态结论 `verdict ∈ {ok, partial, invalid}`。**契约原先描述的
+        `dns/tls/auth/quota/readwrite` 五项与实现无关**，本轮回写按实现更正。
+
+        **限流（重要，别当 bug）**：同一账号 **30 秒内只能诊断一次**，超限返回
+        **429 `LIMIT_RATE_429`** + `Retry-After`（秒）。原因：诊断会**真的打云端**
+        （每次 3~4 个请求），不节流的话 UI 上「点两下」就会把账号推进云端风控名单——
+        那是真会导致封号的副作用。`data.nextAllowedAt`（Unix 毫秒）供 UI 直接禁用按钮。
+
+        **429 配额不白吃**：账号不存在（404）/ 驱动不是 189（501）/ 无可用凭证（401）
+        这三类「根本没请求云端」的失败会**归还**本次配额，所以改完配置再点一次不会撞 429。
+
+        **不支持 ≠ 账号失效**：驱动不支持该诊断能力时返回 **501 `DRIVER_UNSUPPORTED`**
+        （状态码被刻意重映射成 501，错误码不变——不新造码，避免前端既有分支失效）。
       parameters:
         - $ref: "#/components/parameters/AccountId"
       responses:
@@ -771,16 +941,78 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { $ref: "#/components/schemas/DiagnoseReport" }
+                      data:
+                        type: object
+                        description: |
+                          **注意**：`verdict` 与 `exitCode` 被提到顶层（UI 直接读，不必知道
+                          `report` 的内部结构）；诊断明细在 `report` 里。
+                        properties:
+                          accountId: { type: string }
+                          report:
+                            type: object
+                            description: |
+                              完整诊断结论（`service.DiagReport`）。**`checks[]` 的 `name` 是驱动的
+                              探针标识**（`web_main` / `api_get_user_size_info` / `pc_get_user_info` …），
+                              **不是**固定的 `dns/tls/auth/quota/readwrite` 枚举——
+                              客户端**不得**按枚举白名单渲染 `checks[]`，未知 `name` 原样展示。
+                            properties:
+                              mode: { type: string, enum: [cookie, token], description: 本次使用的探测模式 }
+                              verdict: { type: string, enum: [ok, partial, invalid], description: 三态结论 }
+                              message: { type: string, description: 给人看的结论句（含下一步动作） }
+                              checks:
+                                type: array
+                                description: 逐项探针结果，顺序即执行顺序
+                                items:
+                                  type: object
+                                  properties:
+                                    name: { type: string, description: 探针标识（驱动自定义，非固定枚举） }
+                                    ok: { type: boolean }
+                                    httpStatus: { type: integer, description: 本次响应状态码；**0 = 请求本身失败**，看 detail }
+                                    reference: { type: boolean, description: true = 该探针**不参与**结论（仅作参考） }
+                                    detail: { type: string, description: 失败线索（响应体截断；**绝不含请求凭证**） }
+                              ipBound: { type: boolean, description: true = API 被登录 IP 绑定拒绝（最常见的「看起来失效」） }
+                              curIp: { type: string, description: IP 绑定时本机出口 IP }
+                              cookiesIp: { type: string, description: IP 绑定时凭证里的登录 IP }
+                              credentialNames:
+                                type: array
+                                items: { type: string }
+                                description: 本次使用的凭证**键名**（值永不出现）
+                              elapsedMs: { type: integer, format: int64, description: 总耗时 }
+                          verdict: { type: string, enum: [ok, partial, invalid], description: = `report.verdict`（顶层便捷字段） }
+                          exitCode: { type: integer, description: "= `report.verdict` 折算的 CLI 退出码（0=ok / 1=partial / 2=invalid）" }
+                          nextAllowedAt: { type: integer, format: int64, description: 下一次允许诊断的时刻（Unix 毫秒），UI 用它禁按钮 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层未装配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "501":
+          description: "`DRIVER_UNSUPPORTED`：该驱动不支持 189 深度诊断（**不是账号失效**）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   /accounts/{id}/reauthorize:
     post:
       tags: [accounts]
-      summary: 用新的授权会话恢复账号
+      summary: 用新的授权会话恢复账号（替换凭证并换掉该账号的驱动实例）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，B 组代码 `0522f3f`）**。
+        handler `handleReauthorizeAccount` + `service.ReauthorizeAccount`。
+
+        **响应 `data` 是更新后的整个 `Account` 对象**（**不是** `{status}`）——契约原先只写了
+        `{status}`，实现直接回账号行，本轮回写按实现更正（前端省一次 `GET /accounts/{id}`）。
+
+        **安全边界（服务层已强制，这里只是不让错误码「降级」）**：`authSessionId` 指向的会话必须
+        属于**该账号的驱动与别名**，否则等于允许「用 A 账号的授权结果覆盖 B 账号」——跨账号凭证
+        替换。这类错误一律 **401 `AUTH_INVALID_GRANT`**，**不得**用 200 或 400 悄悄放过。
+
+        **成功后驱动缓存里的旧实例已被替换**（service 内 `swapDriver` + `Close` 旧实例），
+        否则旧实例会继续握着过期 cookie 跑传输。
       parameters:
         - $ref: "#/components/parameters/AccountId"
       requestBody:
@@ -791,10 +1023,12 @@ paths:
               type: object
               required: [authSessionId]
               properties:
-                authSessionId: { type: string }
+                authSessionId:
+                  type: string
+                  description: 已完成授权（`status=authorized`）的会话 ID，且必须属于该账号的驱动/别名
       responses:
         "200":
-          description: OK
+          description: OK（`data` = 替换凭证后的整个账号行）
           content:
             application/json:
               schema:
@@ -802,18 +1036,35 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { type: object, properties: { status: { type: string } } }
+                      data: { $ref: "#/components/schemas/Account" }
+        "400":
+          description: "`PARAM_INVALID`：`authSessionId` 缺失/空"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /accounts/{id}/quota:
     get:
       tags: [accounts]
-      summary: 配额查询（缓存 10 分钟）
+      summary: 配额查询（按空间，服务端回显 spaceId）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，B 组代码 `0522f3f`）**。
+        handler `handleAccountQuota` + `service.QuotaForAccount`
+        （`internal/api/handlers_account_ops.go` / `internal/service/accountops.go`）。
 
-        【评审 P2-06 整改 2026-11-14】新增可选 `spaceId`（FR-1E「分空间分别展示不合并」）：
-        ① 缺省 = 该账号的**默认空间**（单空间驱动为 `root`，多空间驱动为 `personal`）；
+        **每次调用都真实回源**：实现**没有**配额缓存层（当前装配下无 cache.Manager），
+        所以契约原先「缓存 10 分钟」的说法不成立，本轮回写删掉；`refresh` 参数因此**被忽略**
+        （保留在签名里只为兼容旧客户端，传 0/1 行为相同）。需要节流请在客户端做。
+
+        **不支持配额 ≠ 配额为零**：驱动返回「不支持」时映射 **501 `DRIVER_UNSUPPORTED`**，
+        message 明确写「该驱动不支持配额查询（不是配额为 0）」，**绝不**降级成 200 + 全零
+        （全零会让界面显示 `0 / 0`，用户会以为网盘被清空）。
+
+        【评审 P2-06 整改 2026-11-14】可选 `spaceId`（FR-1E「分空间分别展示不合并」）：
+        ① 缺省 = 该账号的**默认空间**——驱动不支持多空间时为 `root`；支持多空间时为
+        `personal`（该空间不可见时取第一个可见空间）；此时响应带 `defaulted: true`；
         ② 传 `spaceId` 时返回该空间配额，**不做任何合并**；
         ③ 需要一次拿到全部分空间时用 `GET /accounts/{id}/spaces`（本端点不返回数组）。
         多空间驱动下若前端只用本端点且不传 `spaceId`，会拿到默认空间的数值——
@@ -822,6 +1073,8 @@ paths:
         - $ref: "#/components/parameters/AccountId"
         - name: refresh
           in: query
+          description: |
+            **当前实现忽略本参数**（无配额缓存层，每次调用都回源）。保留只为兼容旧客户端。
           schema: { type: integer, enum: [0, 1], default: 0 }
         - name: spaceId
           in: query
@@ -845,10 +1098,20 @@ paths:
                               spaceId:
                                 type: string
                                 description: 本次返回的配额所属空间（回显，便于前端校验）
+                              defaulted:
+                                type: boolean
+                                description: |
+                                  true = `spaceId` 是服务端补的默认值（调用方未指定）。
+                                  **`omitempty`：false 时该字段不出现**，不要按「字段不存在=异常」处理。
+        "400":
+          description: "`PARAM_INVALID`：账号 ID 为空"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "404": { $ref: "#/components/responses/NotFound" }
         "503": { $ref: "#/components/responses/DriverPanic" }
         "501":
-          description: "`DRIVER_UNSUPPORTED`：该云盘不提供配额接口"
+          description: "`DRIVER_UNSUPPORTED`：该云盘不提供配额接口（**不是配额为 0**）"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -1171,22 +1434,32 @@ paths:
       tags: [files]
       summary: 批量删除（>50 项或 >1GB 必须先确认）
       description: |
-        **实现状态：M3 待实现**
-        本端点的**批量**语义（`paths[]` + `mode` + `>50 项 / >1GB` 确认流）**当前未注册该路由**，
-        调用得 404。实现里已上线的是**单文件**删除：`DELETE /files`（body `{path}`，
-        **成功 204 无响应体**）——两者是不同能力（**不是**命名分歧：一个是批量 + 影响面预估 +
-        二次确认，一个是单条立即执行）。
-        本契约**保留不删**：SRS `FR-24` 删除与「危险操作二次确认」有明确要求，删契约等于悄悄
-        砍掉已承诺能力。**确认流基础设施已就绪可复用**——`internal/api/confirm.go` 的签发/校验
-        （单次 token、10 分钟、绑定影响面摘要、`SYS_CONFIRM_STALE`）已在
-        `POST /sync-roots/{id}/direction` 上首次落地并通过回归，本端点实现时直接复用，
-        只需补「批量影响面聚合（files/bytes/sample）」，无需另造一套。下方 403/409 的
-        `SYS_CONFIRM_REQUIRED` / `SYS_CONFIRM_STALE` 契约**保持有效**，实现时必须原样遵守。
+        **等价实现：`DELETE /files`**
+        本端点的**批量**语义（`paths[]` + `mode` + `>50 项 / >1GB` 确认流）**未注册**，
+        调用得 404。同等能力经**单条目删除**可用——批量 = 逐条调用：
 
-        二次确认（【评审 P0-04 整改 2026-11-14】）：`paths` 数量 > 50 **或** 合计字节 > 1GB 时，
-        未携带 `confirmToken` 的请求返回 **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`
-        （含影响面 `files/bytes/sample[]`）。前端确认后带 `confirmToken` 重放；token 单次有效、
-        10 分钟过期、绑定影响面摘要，影响面已变化返回 **409 `SYS_CONFIRM_STALE`**。
+        ```jsonc
+        DELETE /api/v1/files      {"path": "/aliyun/个人盘/需求.docx"}
+        // → 204 No Content（成功无响应体），失败仍是标准 Envelope
+        ```
+
+        差异清单（迁移时逐条看）：
+        1. **没有批量聚合**：`DELETE /files` 一次一条，N 个文件＝N 次往返；
+        2. **没有影响面预估与二次确认流**：本契约的 `>50 项 / >1GB → 403 SYS_CONFIRM_REQUIRED`
+           在 `DELETE /files` 上**不存在**（它不要求 `Idempotency-Key`、也不签发 `ConfirmChallenge`）。
+           因此如下方的 403/409 契约对本端点**当前无效**——它们描述的是**尚未实现**的批量形状；
+        3. **`mode` 语义差异**：本契约的 `trash`/`permanent` 二选一，而 `DELETE /files` 恒走
+           驱动 `Delete(trash=true)`（回收站优先，驱动不支持回收站时按驱动能力降级为永久删除），
+           **调用方无法强制「永久删除」**；
+        4. **目录删除**：`DELETE /files` 支持单条目（文件或目录），无递归确认。
+
+        **第二十一轮裁决：本轮不实现本端点**，改标「等价实现」。批量 + 影响面预估 + 二次确认
+        是 SRS `FR-24` 的明确要求，**契约保留不删**；确认流基础设施（`internal/api/confirm.go`
+        的签发/校验、单次 token、10 分钟、绑定影响面摘要、`SYS_CONFIRM_STALE`）已在
+        `POST /sync-roots/{id}/direction` 上落地可复用，实现时只需补「批量影响面聚合
+        （files/bytes/sample）」。
+        **注意**：批量删除请**不要**靠循环调 `DELETE /files` 来绕开确认流——那是产品设计上
+        刻意保留的一道闸门。
       requestBody:
         required: true
         content:
@@ -1343,17 +1616,25 @@ paths:
       tags: [transfers]
       summary: 创建上传任务（引用本地路径，不传文件内容）
       description: |
-        **实现状态：M3 待实现**
-        契约承诺的是「客户端只报**本机路径**，服务端自己去读文件建任务」（大批量导入/拖拽整棵目录时
-        免去把字节再推一遍）；**当前未注册该路由**，调用得 404。
-        **不能靠改名对齐**：它与实现里的 `POST /files/upload` 是**两种能力**，不是命名分歧——
-        后者由客户端把**文件内容**推进请求体（流式收字节 → 落 spool → 建任务），
-        服务端从不读客户端的本地路径（本地路径对它没有意义，Web UI 也拿不到本机路径）。
-        因此「引用本地路径建任务」这一能力**确实缺失**，而非「实现用了另一个名字」。
-        当前可用替代：客户端自行读文件 → `POST /files/upload?path=<云端目标>`（一次一个文件，
-        多文件需逐次调用，**没有** `batchId` / `overwrite` 策略 / `recursive` 目录递归）。
-        本契约**保留不删**（SRS `FR-22` 上传 / `FR-61` 多线程分片上传的批量与分片语义依赖它），
-        实现落点见 SDD §12.2。
+        **等价实现：`POST /files/upload`**
+        本契约形状（`localPaths[]` + `targetPath` + `overwrite`/`recursive`，响应
+        `{batchId, tasks[]}`）**未注册**，调用得 404。但它承诺的**能力已上线**，只是形状不同——
+        等价调用：
+
+        ```jsonc
+        POST /api/v1/files/upload?path=/aliyun/个人盘/需求.docx
+        <请求体 = 文件字节流>            // → 202 {"code":0,"message":"ok","data":{...}}
+        ```
+
+        差异清单（迁移时逐条看，别假设一一对应）：
+        1. **一次一个文件**：`POST /files/upload` 只接受单个 `path`，**没有** `batchId` 聚合，
+           批量需 N 次调用；
+        2. **不读客户端本地路径**：本契约承诺「客户端只报本机路径，服务端自己去读文件」，
+           而 `POST /files/upload` 是**客户端把文件内容推进请求体**（流式收字节 → 落 spool → 建任务）。
+           Web UI 拿不到本机路径，所以这条「引用本地路径」的语义**确实没有等价物**；
+        3. **没有** `overwrite` 策略（`skip`/`overwrite`/`rename`）与 `recursive` 目录递归；
+        4. 服务端会按需 `mkdir` 补齐缺失的云端父目录（P0 十六轮），但不做整棵目录递归。
+        **第二十一轮裁决：本轮不实现本端点**，改标「等价实现」——批量与递归语义留待需要时再补。
       requestBody:
         required: true
         content:
@@ -1613,7 +1894,20 @@ paths:
       tags: [transfers]
       summary: 暂停（保留位图与会话，可续传）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `783a105`）**。
+        handler `handlePauseTransfer` / `Engine.Pause`（`internal/transport/control.go`）。
+
+        语义（契约）：「保留位图与会话，可续传」。所以暂停**不是**取消——
+        分片位图、已传字节与远端会话（uploadId）**全部保留**，`finished_at` 置 0；
+        续跑时从下一片继续，不重传。允许的来源态：`queued`、`running`（`paused` 幂等）。
+
+        **⚠️ 一致性边界（客户端必须知道，否则会把「毫秒级延迟」当成 bug）**：
+        对**在飞任务**，本接口是「**先返回 `paused`、worker 稍后落库**」——返回值是引擎的执行意图，
+        落库由 worker 在中断后完成，**正常情况下毫秒级内一致**。极端情况下（worker 恰在最后一个
+        分片的收尾指令里）可能先落成 `done` / `failed`，**此时以库里状态为准**（UI 轮询会立刻纠正）。
+        之所以不等待 worker 收尾：等它会把接口拖到「当前分片传完」（可能几十秒），
+        而用户点暂停后看到的第一个反馈不该是转圈。
+        对**队列中的任务**则是 Pause 自己写库，**返回即一致**。
       parameters:
         - name: taskId
           in: path
@@ -1621,7 +1915,10 @@ paths:
           schema: { type: string }
       responses:
         "200": &taskStateResp
-          description: OK
+          description: |
+            OK。`data.state` 是本次操作的**目标态**：`pause` → `paused`、`resume` → `queued`、
+            `cancel` → `canceled`、`retry` → `queued`；`taskId` 为路径参数回显。
+            各端点的精确取值与该端点特有的一致性边界见**各自 operation 的 description**。
           content:
             application/json:
               schema:
@@ -1629,15 +1926,39 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { type: object, properties: { state: { type: string } } }
-        "409": { $ref: "#/components/responses/Conflict" }
+                      data:
+                        type: object
+                        properties:
+                          state:
+                            type: string
+                            enum: [paused, queued, canceled]
+                            description: 本次操作的目标态（`pause`=paused / `resume`=queued / `cancel`=canceled / `retry`=queued）
+                          taskId: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`SYS_INVALID_STATE`：任务已结束（`done`/`failed`/`canceled`），无法暂停"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层或传输引擎未装配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   /transfers/{taskId}/resume:
     post:
       tags: [transfers]
-      summary: 恢复
+      summary: 恢复（仅 `paused` → `queued` 并重新入队）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `783a105`）**。
+        handler `handleResumeTransfer` / `Engine.Resume`。
+
+        **本端点是同步写库的**：先落库 `queued`、再入队（顺序保证「库里是 queued」时队列里一定
+        已经有它），返回 `state=queued` 即一致——**没有** `pause` 那样的「先返回后落库」窗口。
+
+        **不动进度字段**：分片位图 / 已传字节 / 远端会话原样保留，它们正是「从哪儿接着传」的依据。
+        **仅接受 `paused`**：其它状态（含 `queued`/`running`/已结束）→ **409 `SYS_INVALID_STATE`**。
       parameters:
         - name: taskId
           in: path
@@ -1645,6 +1966,17 @@ paths:
           schema: { type: string }
       responses:
         "200": *taskStateResp
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`SYS_INVALID_STATE`：任务当前不是 `paused`（只有已暂停的任务可以续跑）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层或传输引擎未装配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   /transfers/{taskId}/cancel:
     post:
@@ -1664,24 +1996,80 @@ paths:
   /transfers/{taskId}/retry:
     post:
       tags: [transfers]
-      summary: 重试（重置 retry_count）
+      summary: 重试（重置 retry_count，保留分片位图）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `783a105`）**。
+        handler `handleRetryTransfer` / `Engine.Retry`。
+
+        契约的「重置 `retry_count`」落在 **`attempt=0`** 与 **`next_retry_at=nil`** 上，
+        并顺带清 `error_code`/`error_detail`；**分片位图不清**——重试的语义是「再试一次没传完的
+        部分」，不是「从头再来」（所以重试即续传）。
+
+        **允许的来源态：`failed` **和** `canceled`**。`canceled` 也允许：用户「取消错了」不该逼
+        用户重新拖一次文件，而取消时位图与会话同样没被清掉。
+        其它状态 → **409 `SYS_INVALID_STATE`**。
+
+        **写库顺序固定**：先 `SaveProgress(attempt=0, next=nil)` 再 `SetState(queued)`。
+        反过来的话，中间窗口里别的读者（`retry-all` 的扫描、UI 轮询）会看到
+        「queued 但 attempt 还是旧值」。
       parameters:
         - name: taskId
           in: path
           required: true
           schema: { type: string }
       responses:
-        "200": *taskStateResp
+        "200":
+          description: OK，`state` 恒为 `queued`（已重新入队，进度保留）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          state: { type: string, enum: [queued] }
+                          taskId: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: "`SYS_INVALID_STATE`：只有 `failed` 或 `canceled` 的任务可以重试"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层或传输引擎未装配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   /transfers/retry-all:
     post:
       tags: [transfers]
-      summary: 批量重试失败任务
+      summary: 批量重试失败任务（**不带请求体 = 重试全部失败任务**）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `783a105`）**。
+        handler `handleRetryAllTransfers` / `Engine.RetryAll`。
+
+        **请求体不是必需的**：`requestBody` **不是 required**——不带体（`Content-Length == 0`）
+        等价于 `{}`，语义是「**重试全部失败任务**」。所以服务端不能对空体直接 400
+        （实现先判 `ContentLength` 再解码）。
+
+        **过滤口径**：
+        - `filter.accountId`：按账号过滤（空串 = 不按账号过滤）；
+        - `filter.code`：**匹配任务的 `error_code`**（不是 `code` 字段名所指的「响应码」，
+          而是失败任务的错误码字符串，如 `NET_TIMEOUT`）；空串 = 不按错误码过滤。
+          这一层**在内存里筛**（`store` 只有账号/状态过滤；为它加索引列不值得）。
+
+        **扫描范围与上限**：只扫 `state=failed` 的任务，单次上限 **1000** 条
+        （与引擎 `Start` 装载队列的上限一致）；`error_code` 过滤在此基础上二次收窄。
+
+        **单条失败不中断**：批量操作的价值是「能成的都成」，一条坏行不该让其余 999 条白等一次
+        用户点击。失败原因记 WARN（`transport.retry_all_item_failed`），
+        **`retried` 是成功条数，可能小于命中条数**（`retried ≤ 命中数`）。
       requestBody:
+        required: false
         content:
           application/json:
             schema:
@@ -1690,11 +2078,11 @@ paths:
                 filter:
                   type: object
                   properties:
-                    accountId: { type: string }
-                    code: { type: string }
+                    accountId: { type: string, description: 按账号过滤；空 = 全部账号 }
+                    code: { type: string, description: 按任务的 `error_code` 过滤；空 = 全部错误码 }
       responses:
         "200":
-          description: OK
+          description: OK（`retried` = 成功重试条数，**可能小于命中数**）
           content:
             application/json:
               schema:
@@ -1702,14 +2090,49 @@ paths:
                   - $ref: "#/components/schemas/Envelope"
                   - type: object
                     properties:
-                      data: { type: object, properties: { retried: { type: integer } } }
+                      data:
+                        type: object
+                        properties:
+                          retried: { type: integer, description: 成功重新入队的任务数（单条失败只记 WARN、不中断，故可能小于命中数） }
+        "400":
+          description: "`PARAM_INVALID`：请求体不是合法 JSON"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层或传输引擎未装配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   /transfers/settings:
     get:
       tags: [transfers]
       summary: 并发与限速配置（含各账号实际生效值）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f`）**。
+        handler `handleGetTransferSettings` + `loadTransferSettings`
+        （`internal/api/handlers_transfers_control.go`）。
+
+        **读取是「尽力而为」，不会因单项坏值失败**：设置项缺失/非法/越界时**回落默认值并记
+        WARN**（`transfer.settings.invalid`），不 500——设置表是用户手改也会碰的地方，
+        一个越界值不该让「读取传输设置」整个崩掉，否则用户连改回来的入口都没了。
+
+        **`globalConcurrency` 是只读汇总**（= `upConcurrency + downConcurrency`），
+        写入时被忽略，见 `TransferSettings` schema。
+
+        **`effective[]` 的计算口径（关键，别误解 `limitedBy`）**：
+        有效并发 = `min(全局方向闸门, 账号闸门, 驱动能力)`（SDD §4.3）。**本端点刻意不调
+        `svc.Driver`**——那是懒装配，未命中缓存时会真的去 `Init` 驱动（建连接池、探能力、
+        甚至发网络请求），一个「看设置」的只读 GET 不该把全账号驱动都 `Init` 一遍。
+        改用**账号行里的能力快照** `accounts.caps_override`（探测时写入）：
+        **快照为 `nil`（从未探测）时，`limitedBy` 只会出现 `global` / `perAccount`**，
+        不会出现 `driverCap`——这是如实体现「不知道驱动能力」，而不是假装知道。
+        `limitedBy` 取上传/下载两个方向里**更受限**的那个；同级时**偏向上传**
+        （报 `global` 比报 `perAccount` 更可操作）。
+
+        **派生段可缺席**：列举账号失败时 `effective` 整段不出现（记 WARN
+        `transfer.settings.effective_skipped`），GET 本身仍 200。
       responses:
         "200":
           description: OK
@@ -1723,16 +2146,50 @@ paths:
                       data: { $ref: "#/components/schemas/TransferSettings" }
     patch:
       tags: [transfers]
-      summary: 修改并发与限速（3 秒内生效）
+      summary: 修改并发与限速（**全通过才写**，一次生效）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f`）**。
+        handler `handlePatchTransferSettings`。
+
+        **校验策略：全通过才写（硬约束）**——先跑完所有字段的校验，**只要一个字段越界就整单
+        400、一个键都不落库**。理由：部分写入会让用户拿到「一半生效」的配置，而 UI 又无法知道
+        哪一半生效了。**不做「跳过坏字段、写好的字段」这种「尽力而为」**。
+
+        **取值边界（越界一律 400 `PARAM_OUT_OF_RANGE`，message 带当前值与区间）**：
+        - 四类并发闸门 `upConcurrency` / `downConcurrency` / `perAccountConcurrency` /
+          `chunkConcurrency`：**1 ~ 16**（上限 16 不是拍脑袋：单线程引擎之外再乘账号与分片两级，
+          16×16 已足够把家用带宽与云盘风控打到上限，再大只会更快触发限流）；
+        - `chunkSizeDefault`：**256KB(262144) ~ 64MB(67108864)** 字节（下限 256KB：再小的分片会让
+          大文件的请求数爆炸，4GB/256KB=16384 片；上限 64MB：多数云盘单分片上限在 4~64MB 之间）；
+        - 三个限速 `upLimitKBps` / `downLimitKBps` / `taskLimitKBps`：**不得为负**（`0` = 不限速，合法）。
+
+        **生效时机**：引擎**下一次派发任务时**读新值即生效（契约给 UI 的「3 秒内生效」是宽松承诺）。
+
+        **响应 = 写入后的全量设置**（与 `GET` 同形），前端不必再 GET 一次。
+
+        **`globalConcurrency` 写入被忽略**：请求体里带它不会报错（`decodeJSON` 对未知字段宽容），
+        但**不生效**——`transferSettingsPatch` 结构里刻意没有这个字段。
       requestBody:
+        required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/TransferSettings" }
+            schema:
+              type: object
+              description: |
+                全字段可选（`nil` = 不改该键）。**`globalConcurrency` / `effective` 传了也不生效**
+                （前者是只读汇总、后者是派生段）。
+              properties:
+                upConcurrency: { type: integer, minimum: 1, maximum: 16 }
+                downConcurrency: { type: integer, minimum: 1, maximum: 16 }
+                perAccountConcurrency: { type: integer, minimum: 1, maximum: 16 }
+                chunkConcurrency: { type: integer, minimum: 1, maximum: 16 }
+                upLimitKBps: { type: integer, format: int64, minimum: 0, description: KB/s；0 = 不限速 }
+                downLimitKBps: { type: integer, format: int64, minimum: 0 }
+                taskLimitKBps: { type: integer, format: int64, minimum: 0 }
+                chunkSizeDefault: { type: integer, format: int64, minimum: 262144, maximum: 67108864 }
       responses:
         "200":
-          description: OK
+          description: OK（返回写入后的全量设置，与 `GET` 同形）
           content:
             application/json:
               schema:
@@ -1741,7 +2198,17 @@ paths:
                   - type: object
                     properties:
                       data: { $ref: "#/components/schemas/TransferSettings" }
-        "400": { $ref: "#/components/responses/BadRequest" }
+        "400":
+          description: |
+            `PARAM_OUT_OF_RANGE`（任一字段越界 → **整单失败、零写入**）/ `PARAM_INVALID`（请求体非法）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层未装配 / 设置存储未装配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   # ============================== sync ==============================
   /sync/pause-all:
@@ -2008,27 +2475,47 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
     patch:
       tags: [sync]
-      summary: 修改同步盘（部分更新，【评审 P2-05 整改】改用 SyncRootUpdate）
+      summary: 修改同步盘配置（部分更新，【评审 P2-05 整改】请求体 `SyncRootUpdate`）
       description: |
-        **实现状态：M3 待实现（当前未注册路由；临时口径：解绑 + 重建）**——契约**保留**（主理人 2026-11-26
-        裁决），需求依据：FR-31 把方向/冲突策略/删除策略/排除规则/缓存上限列为同步盘属性（SRS L369）、
-        FR-32 方向切换需二次确认与预估（SRS L380）、FR-38「**规则变更**后不回溯删除」（SRS L438）、
-        UAT-11 切换删除策略（SRS L1227）、UAT-36 新增排除规则（SRS L1242）、UI「新建/**编辑**抽屉」
-        （SRS L1023）。补齐需新增 `SyncRootStore.Update`（现仅 `UpdateState`/`UpdateDirection`/
-        `UpdateUSNCursor`）+ 复用创建期的**五类非法绑定校验**（嵌套/重复、本地嵌套、系统目录、不可写、
-        云端为文件）与 `PARAM_FAMILY_RO`/`PARAM_CASE_COLLISION`/`pollInterval` 范围校验（≈200 行）。
-        在此之前：全局项走 `PATCH /settings`，逐盘改属性走「**解绑 + 重新创建**」。计划见
-        docs/CONTRACT-DELTA.md #19。
-        1.3.0 起请求体为 `SyncRootUpdate`：**全部字段可选**，且**不含** `cloudPath`/`localPath`。
-        改路径等于换绑（会产生影响面与数据风险），走独立端点并复用确认流：
-        `POST /sync-roots/{id}/direction` 同级的新路径变更端点（V1.x 交付；MVP 内先解绑再创建）。
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `1f8d0e8`/`eabf14d`）**。
+        handler `handleUpdateSyncRoot`（`internal/api/handlers_sync_edit.go`）+ 存储层
+        `SyncRootStore.Update`（部分更新，只 SET 请求体里出现的列）。
+        **此前的「临时口径：解绑 + 重新创建」已作废**，不必再解绑。
+
+        **响应 `data` 是更新后的整个 `SyncRoot` 行**（前端不用再 GET 一次）。
+        **空更新**（一个字段都不给）不写库、不动 `updated_at`，直接返回当前对象。
+
+        **`direction` 会被拒绝（本实现的取舍，必须知道）**：
+        `SyncRootUpdate` 里**有** `direction` 字段，但**改方向一律 400 `PARAM_INVALID`**，
+        message 指引去 `POST /sync-roots/{id}/direction`。原因：FR-32 要求方向切换先估算影响面、
+        再过 `ConfirmChallenge` 确认流，而 **PATCH 的请求体里没有 `confirmToken`**——
+        在这里直接接受 `direction` 等于给确认流开一个**静默旁路**：前端只要改用 PATCH 就能绕过
+        「将有 N 个本地独有文件失去上传机会」的确认。宁可多一次跳转，也不让已修好的安全缺陷
+        从后门长回来。
+        **例外：与当前值相同的 `direction` 放行**（视为无变更，从更新里摘掉、不写库）。
+
+        **其余字段的部分更新语义**：
+        - `cacheLimit`：**负数 → 400 `PARAM_OUT_OF_RANGE`**（缓存上限 -1 会算出负数水位，
+          UI 的「剩余空间」直接变负）；`0` = 不限，合法。
+        - `debounceMs`：合法区间 **200 ~ 5000**；**传 `0` 或负数 → 400 `PARAM_OUT_OF_RANGE`**
+          （去抖窗口为 0 与「200ms 下限」的意图相反，且它**没有**「未设置回落」的语义出口）。
+          **要恢复默认值请省略该字段**，不要传 0——传 0 是报错，不是「改回默认」。
+        - `pollInterval`：**`0` / 负数合法**（语义 = 未设置，调度器回落全局
+          `sync.poll_interval_sec`，再回落 `model.DefaultPollIntervalSec`）；**区间外的正数**
+          （如 5、4000）→ 400 `PARAM_OUT_OF_RANGE`，**不静默钳制**（用户设 5 秒却得到 300 秒
+          是隐性契约违背）。
+
+        **不含路径字段**：`cloudPath` / `localPath` 与 `state` / `pausedBy` / `errorCode` / `usn*`
+        等运行时状态**刻意不在请求体里**——改路径等于换绑（影响面、删除传播、占位文件全变），
+        配置更新与状态更新混在一条 UPDATE 里会让「改个排除规则」意外清掉错误信息。
+        盘级暂停/恢复走 `POST /sync-roots/{id}/pause|resume`。
       requestBody:
         content:
           application/json:
             schema: { $ref: "#/components/schemas/SyncRootUpdate" }
       responses:
         "200":
-          description: OK
+          description: OK（`data` = 更新后的整行 `SyncRoot`）
           content:
             application/json:
               schema:
@@ -2039,10 +2526,19 @@ paths:
                       data: { $ref: "#/components/schemas/SyncRoot" }
         "400":
           description: |
-            与创建同源：`PARAM_LOCAL_NESTED` / `PARAM_CLOUD_NESTED` / `PARAM_FAMILY_RO` /
-            `PARAM_CASE_COLLISION` / `PARAM_OUT_OF_RANGE`。
-            **`PARAM_FAMILY_RO`（【评审 P0-02 整改】）**：家庭云同步盘只允许 `down_only`，
-            把 `direction` 改成 `bidir`/`up_only` 时必须 400 拒绝，**不得静默降级**。
+            - `PARAM_INVALID`：**试图改 `direction`（与当前值不同）**——必须走
+              `POST /sync-roots/{id}/direction`（需确认流）；或枚举字段非法
+              （`conflictPolicy` / `deletePolicy`）。
+            - `PARAM_OUT_OF_RANGE`：`cacheLimit` 为负 / `debounceMs` 不在 200~5000
+              （**含 0 与负数**；恢复默认请省略该字段）/ `pollInterval` 为区间外的正数。
+            **不含**创建期的五类非法绑定校验（嵌套/重复、本地嵌套、系统目录、不可写、云端为文件）
+            与 `PARAM_FAMILY_RO`——那些属于「换绑」面，本端点不接受路径字段，故无从触发。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层未装配"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -2320,14 +2816,30 @@ paths:
   /sync-roots/{syncRootId}/reconcile/progress:
     get:
       tags: [sync]
-      summary: 对账进度
+      summary: 对账进度（无记录回 `phase=idle`，**不是 404**）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `408603e`）**。
+        handler `handleReconcileProgress`（`internal/api/handlers_reconcile_progress.go`），
+        结构化上报在 `internal/sync/reconcile.go`。
+
+        **无对账记录时回 `phase=idle`、`total=-1`、`errors=[]`，不是 404**——
+        「这个盘还没扫过」是正常工作状态，不是资源缺失。（盘 ID 本身不存在仍照旧 **404**。）
+
+        **进度按盘登记、跨调用存活**：对账器是每轮新建的（没有跨调用的身份），故由 api 侧按
+        `rootID` 挂一张登记表，对账器经 `ProgressFn` 推快照；登记项**不随本次结束而删除**
+        （留最后一轮快照给 UI 展示 `done`/`failed`/`paused`）。
+
+        **`etaMs` 只在「运行中且已知总数、且已扫一部分」时出现**（`!done && !paused &&
+        total > 0 && scanned > 0 && scanned < total`）；已完成/已暂停还给 ETA 是误导。
+        **没有该字段 = 无法估算**，不要当成 0。
+
+        **`errors[]` 上限 20 条**（超出丢弃，`sync.progressErrorLimit`）：进度面是观测用的，
+        满屏失败时逐条透出既撑内存也让 UI 无意义膨胀；**总计数不受此限**（见对账报告）。
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       responses:
         "200":
-          description: OK
+          description: OK（`phase=idle` 表示该盘从未对账 / 无在飞轮次）
           content:
             application/json:
               schema:
@@ -2336,22 +2848,44 @@ paths:
                   - type: object
                     properties:
                       data: { $ref: "#/components/schemas/ReconcileProgress" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层未装配"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   /sync-roots/{syncRootId}/reconcile/pause:
     post:
       tags: [sync]
       summary: 暂停对账（【评审 P0-03 整改】FR-37「对账可暂停/续跑」+ UI-5 暂停按钮）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `408603e`）**。
+        handler `handlePauseReconcile`（`internal/api/handlers_reconcile_progress.go`）。
 
         语义：不再开始新的对账批次，当前批次（按目录）执行完后挂起。
         **已完成的扫描进度被保留**（`ReconcileProgress.phase=paused`），
-        续跑时从断点继续，不重新扫描已完成目录（重复扫描请求数差异 ≤5%）。
+        续跑时从断点继续，不重新扫描已完成目录（重复扫描请求数差异 ≤5%）——
+        断点由 `reconcile_round:<rootID>` 这个 settings 游标持久化，续跑时 `Run` 自动只补
+        未完成的目录。这不是靠「别扫了」，是靠已有的轮次游标。
+
+        **实现方式：取消 ctx 而非置标志位**。对账器已在每个目录边界检查 ctx
+        （`scanCloud` 的 BFS pop、`diffAndApply` 的遍历循环），取消即「批次边界挂起」。
+        `paused` 这个相位由 API 层判定并写入登记表——对账器无法区分「用户按了暂停」和
+        「进程要退出」，所以 ctx 取消时它一律不报 failed。
+
+        **幂等边界（连点两次不该报错）**：
+        - **已暂停 → 200 幂等**，返回当前进度快照（第二次点击的真实语义是「我确认它停着」）；
+        - **没有在飞对账 / 本轮已结束 → 409 `SYS_INVALID_STATE`**（两种情形同一个码，
+          message 区分「当前没有运行中的对账」/「上一轮已结束」）。
+
+        **与「盘级暂停」是两件事**：本端点只打断**这一轮扫描**，盘仍是 `active`；
+        「还要不要同步」走 `POST /sync-roots/{id}/pause`（落 `sync_roots.state=paused`）。
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       responses:
         "200":
-          description: OK
+          description: OK（含**已暂停时重复调用**——幂等）
           content:
             application/json:
               schema:
@@ -2360,8 +2894,16 @@ paths:
                   - type: object
                     properties:
                       data: { $ref: "#/components/schemas/ReconcileProgress" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: "`SYS_INVALID_STATE`：当前没有运行中的对账"
+          description: |
+            `SYS_INVALID_STATE`：**当前没有运行中的对账**，或**本轮已结束**。
+            注意：**已暂停状态不是 409**（那是 200 幂等）。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层未装配"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -2371,12 +2913,24 @@ paths:
       tags: [sync]
       summary: 续跑对账（【评审 P0-03 整改】）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f` + `408603e`）**。
+        handler `handleResumeReconcile`。
+
+        **只接受 paused 状态**：非 paused（从未对账 / 已在跑 / 已结束）→ **409 `SYS_INVALID_STATE`**，
+        message 区分「当前不是暂停状态（无对账记录）」与「当前不是暂停状态」。
+
+        **续跑在后台执行，接口只回进度快照（不阻塞）**：整树对账可能跑几十秒，同步等待会让前端
+        等到超时。返回前已把登记项从 `paused` 置为 `scan_cloud`，所以**响应里的 `phase` 不会是
+        `paused`**（否则前端会以为「点续跑没反应」）。
+
+        **续跑用服务级 ctx，不用请求 ctx**（请求返回后续跑必须继续活着）；
+        且与周期对账 / USN 溢出自愈**共用单盘锁**——拿不到锁说明别的路径正在扫，
+        这一轮续跑放弃并回落到 `paused`，由下一轮 tick 自然接手（不硬闯、不叠加两个扫描器）。
       parameters:
         - $ref: "#/components/parameters/SyncRootId"
       responses:
         "200":
-          description: OK
+          description: OK（`phase` 为续跑开始后的即时快照，通常 `scan_cloud`）
           content:
             application/json:
               schema:
@@ -2385,8 +2939,14 @@ paths:
                   - type: object
                     properties:
                       data: { $ref: "#/components/schemas/ReconcileProgress" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "409":
-          description: "`SYS_INVALID_STATE`：当前不是 paused 状态"
+          description: "`SYS_INVALID_STATE`：**当前不是 paused 状态**（含无对账记录的情形）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层未装配"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -2680,26 +3240,37 @@ paths:
   /conflicts/{conflictId}/resolve:
     post:
       tags: [sync]
-      summary: 裁决冲突
+      summary: 按冲突 id 裁决冲突
       description: |
-        **实现状态：M3 待实现**
-        本端点承诺的是**按冲突 id** 裁决（`conflictId` 来自 `GET /conflicts` 的列表项）。
-        **当前未注册该路由**，调用得 404。
-        **已实现的等价能力**：`POST /sync-roots/{syncRootId}/conflicts/resolve`
-        （body `{relPath, resolution}`）——**按同步盘内相对路径**裁决，语义与参数取值
-        （`local_win` / `cloud_win` / `keep_both` / `ignore`）完全一致，且带有悬空冲突自愈分支。
-        差别只在**寻址方式**（id vs 盘内路径）：前端若已持有 `conflictId`，需先用
-        `GET /sync-roots/{id}/states`（`state=conflict`）或 `GET /conflicts`（`syncRootId=…`）
-        换出 `relPath` 再调用；M3 落地时两端口径需保持一致（同一 `ConflictResolution` 枚举），
-        避免出现「按 id 能裁、按路径不能裁」的双实现。
-        本契约**保留不删**（SRS `FR-35` 冲突检测与解决）。
-        **注**：列表端点 `GET /conflicts` **已实现**（游标分页，元素含 `id` 与 `relPath`），
-        所以本条缺的只是「把 id 直接交给服务端」这一步，取数不受影响。
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f`）**。
+        handler `handleResolveConflictByID`（`internal/api/handlers_conflicts.go`）。
+        **此前的「当前未注册该路由，调用得 404」已作废**。
+
+        本端点承诺的是**按冲突 id** 裁决（`conflictId` 来自 `GET /conflicts` 的列表项，
+        或 `GET /sync-roots/{id}/states?state=conflict` 换出的路径再去查）。
+        与既有的 `POST /sync-roots/{syncRootId}/conflicts/resolve`（body `{relPath, resolution}`，
+        按**盘内相对路径**裁决）**是两条并存端点，语义与枚举完全同源**——都落到
+        `sync.ConflictService.Resolve`，裁决取值都是 `local_win` / `cloud_win` / `keep_both` /
+        `ignore`。差别只在**寻址方式**（id vs 盘内路径）。
+
+        **不做「按 id 查路径再转调按路径那条」**：那样要先 Get 出 `relPath` 再走一遍
+        `GetOpenByPath`，多一次可失败的查库，还会在「记录存在但状态行缺失」时走进悬空自愈分支，
+        把一次正常的按 id 裁决变成「自愈成功」。直接调 `ConflictService.Resolve` 最短也最不易跑偏。
+
+        **裁决语义**：`ignore` → 记录落 `ignored`；其余三种 → 落 `resolved`。
+        是否需要云端回收站（`cloud_win` 类的旧版本回收）按该盘账号的驱动能力判定，
+        读不到盘行时按「不支持回收站」处理（让 `Resolve` 自己报更清楚的 root 缺失错误）。
+
+        **状态码 `SYS_CONFLICT_GONE` 是 409，不是 410**（本轮回写更正）：
+        全局错误码表 `model.CodeSysConflictGone` 映射 **409**，且按路径裁决的既有端点
+        `POST /sync-roots/{id}/conflicts/resolve` 一直是 409。同一个业务码在两条端点上一个 409
+        一个 410，前端要写两套分支，收益为零。**契约原先写的 410 已删除**。
       parameters:
         - name: conflictId
           in: path
           required: true
           schema: { type: string }
+          description: 冲突 ID（来自 `GET /conflicts` 的 `items[].id`）
       requestBody:
         required: true
         content:
@@ -2708,11 +3279,39 @@ paths:
               type: object
               required: [resolution]
               properties:
-                resolution: { type: string, enum: [local_win, cloud_win, keep_both, ignore] }
+                resolution:
+                  type: string
+                  enum: [local_win, cloud_win, keep_both, ignore]
+                  description: 裁决方式。**刻意不接受 relPath / groupId 之类的补充寻址**——按 id 裁决的前提就是 id 足够定位，多给一个路径会在「id 与路径指向不同冲突」时产生歧义。
       responses:
-        "200": *taskStateResp
-        "410":
-          description: "`SYS_CONFLICT_GONE`：冲突已被其他操作消除"
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          state: { type: string, enum: [resolved, ignored], description: "`ignore` → `ignored`；其余三种 → `resolved`" }
+                          id: { type: string, description: 被裁决的冲突 ID }
+                          resolution: { type: string, enum: [local_win, cloud_win, keep_both, ignore], description: 本次裁决方式（回显） }
+                          relPath: { type: string, description: 该冲突的盘内相对路径（回显，供 UI 定位提示；**不是**请求参数） }
+        "400":
+          description: "`PARAM_INVALID`：`resolution` 缺失或不在枚举内（**先校验再查库**）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "409":
+          description: "`SYS_CONFLICT_GONE`：冲突不存在，或已不是 `open`（被其他操作消除）。**不是 410**。"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "500":
+          description: "`SYS_INTERNAL`：服务层未装配 / 冲突服务构造失败"
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -3350,19 +3949,57 @@ paths:
   /proxy/test:
     get:
       tags: [settings]
-      summary: 代理连通性测试
+      summary: 代理连通性测试（代理不可用也回 200，`ok=false`）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，代码 `9cb866f`）**。
+        handler `handleProxyTest`（`internal/api/handlers_proxy.go`）。只依赖 `net/http`，
+        **不需要服务层装配**。
+
+        为什么需要这个端点：代理配错时产品侧表现为「所有云盘都连不上」，用户无从判断是账号失效、
+        云盘故障还是代理不通。一次真实请求把「网络层」从「业务层」里切出来。
+
+        **返回语义（别当成接口错误）**：`ok = 请求成功且状态码 < 400`。
+        **代理本身不可用也回 200**（`ok=false` + `statusCode=0` + `error`），因为「测试失败」
+        是本端点的**正常业务结果**；用 5xx 表达会让前端难以区分「测试没跑起来」和「测试结果是不通」。
+
+        **契约外扩展参数 `proxy`（必需知道）**：契约原先只给了 `mode` + `url`，但 `mode=custom`
+        必须知道代理地址。账号行里虽有 `proxyUrl`，可本端点要测的是「**这个代理**通不通」，
+        而不是「某个账号通不通」——所以由调用方显式传 `proxy`。
+        **`mode=custom` 且缺 `proxy` → 400 `PARAM_INVALID`**（message 给出示例 `http://127.0.0.1:7890`）。
+
+        **socks5 明确不支持**：`proxy` 协议是 `socks5`/`socks5h` 时返回
+        **503 `DRIVER_UNSUPPORTED`**（「驱动侧支持，本端点未接」）。**绝不静默降级成直连**——
+        那会让「配了 socks5 但没生效」表现成「代理可用」，是最坏的一种假阳性。
+        `proxy` 协议为其它值 → 400 `PARAM_INVALID`。
+
+        **不跟随跳转**：`CheckRedirect` 直接返回 `ErrUseLastResponse`。代理劫持的常见形态就是
+        302 到广告页，跟随会把「被劫持」测成 `ok=true`；因此 3xx 时响应带 `location` 供识别。
+
+        **每次都新建连接**（`DisableKeepAlives`）：复用连接池会把「上一次成功的连接」算成
+        这一次的成功，代理已挂也测不出来。单次总超时 **8 秒**。
+
+        默认目标 `url` = `https://www.baidu.com/`（国内可直连、响应极小且稳定；用云盘地址会让
+        「云盘在维护」被误读成「代理坏了」）。`url` 必须是 `http`/`https` 绝对地址，否则 400。
       parameters:
         - name: mode
           in: query
-          schema: { type: string, enum: [system, custom, direct] }
+          description: 缺省 = `system`（读系统/环境变量代理）
+          schema: { type: string, enum: [system, custom, direct], default: system }
         - name: url
           in: query
+          description: 探测目标；必须是 http/https 绝对地址。缺省 = `https://www.baidu.com/`
+          schema: { type: string }
+        - name: proxy
+          in: query
+          required: false
+          description: |
+            **契约外扩展参数**。`mode=custom` 时**必填**（缺失 → 400 `PARAM_INVALID`）；
+            其它模式忽略。协议只支持 `http`/`https`；`socks5`/`socks5h` → **503**（不降级为直连）。
           schema: { type: string }
       responses:
         "200":
-          description: OK
+          description: |
+            测试已执行（**无论通不通都是 200**）。判据是 `data.ok`，不是状态码。
           content:
             application/json:
               schema:
@@ -3373,10 +4010,27 @@ paths:
                       data:
                         type: object
                         properties:
-                          ok: { type: boolean }
-                          statusCode: { type: integer }
-                          durMs: { type: integer, format: int64 }
-                          target: { type: string }
+                          ok: { type: boolean, description: "= 请求成功且 `statusCode < 400`；代理不通时 false" }
+                          statusCode: { type: integer, description: "HTTP 状态码；**0 = 请求本身失败**（见 `error`）" }
+                          durMs: { type: integer, format: int64, description: 单次请求耗时（毫秒） }
+                          target: { type: string, description: 实际探测目标（缺省补全后的值） }
+                          mode: { type: string, enum: [system, custom, direct], description: 本次实际使用的模式（**契约外回显字段**） }
+                          error: { type: string, description: "**仅失败时出现**：底层错误原文（如 `dial tcp …: connectex: No connection could be made`）——排障就靠它，不要吞掉" }
+                          location: { type: string, description: "**仅响应带 `Location` 头时出现**（通常 3xx）：不跟随跳转，暴露出来作为「代理劫持」判据" }
+        "400":
+          description: |
+            `PARAM_INVALID`：`url` 非 http/https 绝对地址 / `mode` 非法 /
+            **`mode=custom` 缺 `proxy`** / `proxy` 非法或协议不是 http(s) / 构造请求失败
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "503":
+          description: |
+            `DRIVER_UNSUPPORTED`：`proxy` 协议为 `socks5`/`socks5h`——**本端点未接 socks5 探测**，
+            明确报错而**不静默降级成直连**。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
 
   # ===================== drivers / hosts / spaces（v1.1.0 追加） =====================
   /drivers/{driveId}:
@@ -3416,16 +4070,31 @@ paths:
       tags: [accounts]
       summary: 手动清除驱动熔断（替代 1.1.0 的「重启宿主」）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十一轮回写，B 组代码 `0522f3f`）**。
+        handler `handleResetBreaker` + `service.ResetBreakers`。
 
         驱动连续 3 次 panic 后被熔断 30 分钟（增量设计 §4.4 C2）。
         用户可在此手动清除熔断，下一次调用会重新尝试；若再次 panic 则重新计数。
         该端点是 1.2.0 删除 `/driver-hosts/{hostId}/restart` 后的功能等价物。
+
+        **熔断器是 per 驱动实例的**（按账号缓存在 `service.drivers` 里），所以「重置某个驱动的
+        熔断」只能是**遍历该 `driveId` 的全部缓存实例逐个重置**，返回 `reset` = 本次被重置的实例数；
+        不存在一个可以一键清零的全局开关。归属判定用**账号行里的 `drive_id`（落库事实）**，
+        不用驱动自报的 `Meta().ID`——驱动把 ID 报成注册名以外的值时会静默漏掉实例，
+        「点了重置但没生效」是最难排查的一类故障。
+
+        **`reset=0` 是正常结果，不是失败**：目录里有这个驱动、但当前没有任何已实例化账号
+        （用户点「清除熔断」最常遇到的正是这个状态），返回 **200** 且 `note` 写明
+        「该驱动当前没有已实例化的账号，无需重置（不是失败）」。**只有 `driveId` 在目录里根本
+        不存在时才 404**（`CLOUD_NOT_FOUND`，与「驱动未知一律用此码」的全局口径一致）。
+
+        **本端点不会返回 409**：契约原先列了 409，但实现没有任何分支会走到它（重置是幂等的
+        「清计数」动作，重复调用无副作用），本轮回写删掉该响应码，避免前端写无用分支。
       parameters:
         - $ref: "#/components/parameters/DriveId"
       responses:
         "200":
-          description: OK
+          description: OK（**`reset=0` 也是 200**，表示该驱动当前无已实例化账号）
           content:
             application/json:
               schema:
@@ -3437,10 +4106,19 @@ paths:
                         type: object
                         properties:
                           driveId: { type: string }
-                          breakerState: { type: string, enum: [closed, open, half_open] }
-                          panicCount: { type: integer }
+                          reset: { type: integer, description: 本次被重置的实例数（**0 = 该驱动当前没有已实例化的账号，正常结果**） }
+                          panicCount: { type: integer, description: 被重置实例累计的连击数（重置前读数，「确实清掉了 N 次」） }
+                          breakerState:
+                            type: string
+                            enum: [closed, open, half_open]
+                            description: 重置后的状态（**恒 `closed`**，除非实例不受 `Guard` 保护）
+                          note: { type: string, description: 给 UI 直接展示的一句话解释（`reset=0` 时说明「不是失败」） }
+        "400":
+          description: "`PARAM_INVALID`：缺少 `driveId`"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
 
   # ============================== compliance (1.2.0 新增) ==============================
   /compliance/source:
@@ -3900,25 +4578,67 @@ components:
 
     Metrics:
       type: object
+      description: |
+        `GET /system/metrics` 的响应体。**【第二十一轮回写 2026-11-27，代码 `0522f3f`+`061617a`
+        按 `handleMetrics` 收敛】**——契约原先的 `transfer.upBps`/`downBps` 与 `cache.hitRate7d`
+        从未有任何实现产出过（进程内计数器没有历史落库，7 日命中率算不出来），已删除。
+
+        **可选段原则（读响应前必看）**：没有数据源的段**整段不出现**，不塞 0、不塞空对象——
+        空对象会被前端渲染成「延迟 0ms」，比缺字段更误导。故本 schema **没有任何 required 字段**，
+        客户端必须按「段存在才渲染」处理。
+
+        | 段 | 出现条件 |
+        |---|---|
+        | `runtime` | **恒有** |
+        | `transfer` | 传输引擎已装配（`svc.Engine() != nil`） |
+        | `cache` | `CacheMetrics` 已注入（**当前生产未装配 → 实际不出现**，T-18 数据面尚未接进 app） |
+        | `errors` | `Store` 可用且 `GROUP BY` 查询成功（失败只记 WARN，不阻断其它段） |
+        | `drives` | **当前实现刻意不返回**（驱动延迟直方图缺内核，属 M4）——字段保留在 schema 里
+          是标记「已承诺未实现」，不是「可能会给」 |
       properties:
+        runtime:
+          type: object
+          description: 进程运行态（真实数字，来自 `runtime` 包）
+          properties:
+            goroutines: { type: integer, description: 当前协程数 }
+            heapAllocBytes: { type: integer, format: int64 }
+            heapInuseBytes: { type: integer, format: int64 }
+            sysBytes: { type: integer, format: int64 }
+            numGC: { type: integer }
+            goVersion: { type: string, description: 如 `go1.22.5` }
         transfer:
           type: object
+          description: 传输引擎累计计数 + 队列深度（引擎自己维护；**不含带宽**——没有速率采样内核）
           properties:
-            upBps: { type: integer, format: int64 }
-            downBps: { type: integer, format: int64 }
-            queueDepth: { type: integer }
-            running: { type: integer }
+            done: { type: integer, description: 累计完成任务数 }
+            failed: { type: integer, description: 累计失败任务数 }
+            canceled: { type: integer, description: 累计取消任务数 }
+            retried: { type: integer, description: 累计重试次数 }
+            queueDepth: { type: integer, description: 当前排队任务数 }
+            running: { type: integer, description: 当前在飞任务数 }
         cache:
           type: object
+          description: |
+            内容缓存计数（**当前生产未装配 → 整段不出现**）。命中率口径是**进程内累计**
+            （`hits/(hits+misses)`），不是 7 日滚动。
           properties:
             usedBytes: { type: integer, format: int64 }
             limitBytes: { type: integer, format: int64 }
-            hitRate7d: { type: number }
+            hits: { type: integer }
+            misses: { type: integer }
+            evictions: { type: integer }
+            hitRate: { type: number, description: "`hits/(hits+misses)`；**仅在 hits+misses > 0 时出现**（0 次采样时不给 0，避免「命中率 0%」的误导）" }
         errors:
           type: object
-          additionalProperties: { type: integer }
+          description: 条目级失败/冲突计数（一条 SQL 读 `sync_state` 的 `GROUP BY state`）
+          properties:
+            failed: { type: integer, description: "`sync_state.state='failed'` 的条目数" }
+            conflict: { type: integer, description: "`sync_state.state='conflict'` 的条目数" }
         drives:
           type: array
+          description: |
+            ⚠️ **当前实现不返回本段**（驱动延迟直方图 / 错误率 / 限流计数缺采样内核，属 M4）。
+            契约保留字段以标记「已承诺未实现」，客户端不要假设它会出现。
           items:
             type: object
             properties:
@@ -4088,6 +4808,14 @@ components:
 
     DiagnoseReport:
       type: object
+      description: |
+        ⚠️ **本 schema 自第二十一轮（2026-11-27）起无任何端点引用**，**保留不删**。
+        原先只有 `POST /accounts/{id}/diagnose` 引用它，而该端点实现产出的其实是
+        `service.DiagReport`（`mode`/`verdict`/`message`/`checks[]`/`ipBound`/…），
+        与这里描述的 `totalMs` + `items[]`（`step ∈ dns/tls/auth/quota/readwrite`）**完全不同**——
+        那套「五项体检」形状从未有任何实现。本轮回写把该端点的响应改为内联真实形状，
+        本 schema 作为「D1 设计稿形状」留档（非破坏性：从未有客户端按它实现过）。
+        引用请以 `POST /accounts/{id}/diagnose` 的内联 schema 为准。
       properties:
         totalMs: { type: integer, format: int64 }
         items:
@@ -4252,7 +4980,15 @@ components:
             写入时被忽略；保留字段是为了 1.0.0/1.1.0 客户端不因缺字段报错。
         effective:
           type: array
-          description: 各账号实际生效值（按 2×2 闸门计算后的结果，供 UI 展示「受谁限制」）
+          description: |
+            各账号实际生效值（按 2×2 闸门计算后的结果，供 UI 展示「受谁限制」）。
+            **第二十一轮回写补充**：`limitedBy` 的第三级 `driverCap` 取自**账号行里的能力快照**
+            `accounts.caps_override`（探测时写入），**不是**实时调驱动——`GET /transfers/settings`
+            刻意不调 `svc.Driver`（那是懒装配，会真的 `Init` 驱动、建连接池、发网络请求）。
+            **快照为 `null`（从未探测）时，`limitedBy` 只会出现 `global` / `perAccount`**——
+            这是如实体现「不知道驱动能力」，不是 bug。`limitedBy` 取上传/下载两方向里更受限的一个
+            （`driverCap` > `perAccount` > `global`），同级时偏向上传。
+            派生段可缺席：列举账号失败时本字段整体不出现（GET 仍 200）。
           items:
             type: object
             properties:
@@ -4299,15 +5035,30 @@ components:
       type: object
       description: |
         【评审 P2-05 整改 2026-11-14】`PATCH /sync-roots/{id}` 的请求体。
-        **全部字段可选**（部分更新），且**不含** `cloudPath` / `localPath`：
-        改路径等于换绑（影响面、删除传播、占位文件全部变化），必须走独立端点并复用
-        `ConfirmChallenge` 确认流；MVP 内暂用「解绑 + 重新创建」实现，V1.x 补专用端点。
+        **全部字段可选**（部分更新，只 SET 请求体里出现的列；空更新不写库），且**不含**
+        `cloudPath` / `localPath`——改路径等于换绑（影响面、删除传播、占位文件全部变化），
+        必须走独立端点并复用 `ConfirmChallenge` 确认流。
+        **第二十一轮回写（2026-11-27，代码 `9cb866f`/`1f8d0e8`）**：`PATCH /sync-roots/{id}`
+        **已实现**，此前的「MVP 内暂用解绑 + 重新创建」口径**作废**。
       properties:
-        direction: { type: string, enum: [bidir, up_only, down_only] }
+        direction:
+          type: string
+          enum: [bidir, up_only, down_only]
+          description: |
+            ⚠️ **本字段会被 `PATCH /sync-roots/{id}` 拒绝（400 `PARAM_INVALID`）**——
+            **改同步方向必须用 `POST /sync-roots/{id}/direction`**。
+            原因：FR-32 要求方向切换先估算影响面、再过 `ConfirmChallenge` 确认流，而 PATCH 的
+            请求体里**没有** `confirmToken`；直接接受 `direction` 等于给确认流开一条静默旁路
+            （前端改个方法名就能绕过「将有 N 个本地独有文件失去上传机会」的确认）。
+            **唯一放行情形：传入值与当前值相同**（视为无变更，服务端从更新里摘掉、不写库）。
+            字段保留在 schema 里是为了「显式拒绝」有可表达的入口，不是因为可写。
         conflictPolicy: { type: string, enum: [keep_both, local_win, cloud_win, manual] }
         deletePolicy: { type: string, enum: [mirror, safe, no_delete] }
         excludeRules: { type: string }
-        cacheLimit: { type: integer, format: int64 }
+        cacheLimit:
+          type: integer
+          format: int64
+          description: 缓存上限（字节）；**负数 → 400 `PARAM_OUT_OF_RANGE`**，`0` = 不限制
         autoStart: { type: boolean }
         pollInterval:
           type: integer
@@ -4316,9 +5067,18 @@ components:
           description: |
             周期对账间隔（秒，**10~3600**，【第十七轮回写】下限 60 → 10，10~59 原样落库）。
             `0`/负数语义 = **未设置**：调度器回落全局设置 `sync.poll_interval_sec`（默认 90），
-            设置不可用时再回落 `model.DefaultPollIntervalSec`（300）。
+            设置不可用时再回落 `model.DefaultPollIntervalSec`（300）。**`0`/负数合法**，
+            区间外的正数（如 5、4000）报 400 而非静默钳制。
             实时同步由 USN 监听保证，本项只影响云端变化的兜底收敛速度。
-        debounceMs: { type: integer, minimum: 200, maximum: 5000 }
+        debounceMs:
+          type: integer
+          minimum: 200
+          maximum: 5000
+          description: |
+            本地变更去抖窗口（毫秒），**200~5000**。**传 `0` 或负数 → 400 `PARAM_OUT_OF_RANGE`**：
+            去抖窗口为 0 与「200ms 下限」的意图相反，且它没有「未设置回落」的语义出口
+            （把 0 当「不修改」则无法表达「我想设成 0」，当「回落默认」则又是一次静默改写）。
+            **要恢复默认值请省略本字段**（或传 `null`），不要传 0。
 
     SyncStateEnum:
       type: string
