@@ -63,6 +63,53 @@ const (
 	ModeRepair Mode = "repair"
 )
 
+// ReconcileError 是对账过程中单个目录的失败条目（openapi ReconcileProgress.errors）。
+type ReconcileError struct {
+	Dir  string `json:"dir"`
+	Code string `json:"code"`
+}
+
+// ReconcileProgress 是一次对账的可观测进度快照（openapi ReconcileProgress）。
+//
+// 相位口径（与 openapi enum 一致）：
+//
+//	scan_cloud   云端目录树 BFS 列举（Total 未知 = -1）
+//	scan_local   本地快照遍历 + 逐条比对（Total = 云端索引条目数，已知下界）
+//	diff         比对完成、开始批量落库
+//	placeholders 状态行落库完成、进入占位创建/任务提交
+//	done         本轮成功收尾（Total = Scanned）
+//	failed       真实错误中止（ctx 取消**不**报此相位，见 reportFailure）
+//
+// idle / paused 不在对账器职责内：由 API 层按会话状态给出（对账器无权断言
+// "用户暂停"还是"进程退出"）。
+type ReconcileProgress struct {
+	Phase   string           `json:"phase"`
+	Scanned int64            `json:"scanned"`
+	Total   int64            `json:"total"` // -1 = 未知
+	ETAms   *int64           `json:"etaMs,omitempty"`
+	Errors  []ReconcileError `json:"errors,omitempty"`
+}
+
+// progressErrorLimit 是进度快照里失败目录明细的条数上限（超出丢弃）。
+//
+// 进度面是观测用的：满屏失败时逐条透出既撑内存也让 UI 无意义地膨胀，
+// 故明细截断到 20 条；**总计数**不受此限（见 Report.Errors）。
+const progressErrorLimit = 20
+
+// progressReportEvery 是本地遍历阶段的进度上报粒度（每处理这么多条目报一次）。
+const progressReportEvery = 200
+
+// errCode 取错误的稳定错误码（无法识别时兜底 SYS_INTERNAL，保证 code 非空）。
+func errCode(err error) string {
+	if err == nil {
+		return string(model.CodeSysInternal)
+	}
+	if c := model.CodeOf(err); c != "" {
+		return string(c)
+	}
+	return string(model.CodeSysInternal)
+}
+
 // Report 是一次对账的差异报告（四类差异 + 附加计数，SDD §9.3）。
 type Report struct {
 	// OnlyLocal 仅本地存在。
@@ -103,6 +150,39 @@ type Report struct {
 	// `pending_upload`，甚至**尚无行**（文件刚落地、本轮对账还没跑过）——
 	// 按 state 查会稳定漏样，实测"影响面 3 个文件、样本 0 条"。见 P0 十九轮。
 	OnlyLocalSample []string
+	// ErrorDirs 是本轮失败目录明细（至多 progressErrorLimit 条），内部传递用：
+	// 上层读它填 openapi ReconcileProgress.errors。不参与序列化（Report 本身
+	// 也从不整体序列化，这里显式 `json:"-"` 只是防止将来误用）。
+	//
+	// 语义与 Errors 的关系：Errors 是**计数**（含拿不到目录名的聚合计数，
+	// 例如本地 Walk 的逐条跳过、任务提交失败），ErrorDirs 是**有目录名的明细**，
+	// 因此 len(ErrorDirs) ≤ Errors 只在下限意义上成立——明细被截断或某处只有
+	// 计数时会更少，二者不要求相等。
+	ErrorDirs []ReconcileError `json:"-"`
+	// errMu 保护 ErrorDirs：scanCloud 的多个 BFS worker 会并发上报失败目录。
+	errMu stdsync.Mutex
+	// errSink 是实时副本的接收方（由 Run/PollOnce 接到 Reconciler.noteErr）。
+	errSink func(ReconcileError)
+}
+
+// noteErrorDir 记录一条失败目录明细（超限丢弃，不报错、不改计数）。
+//
+// 为什么双写两处（Report.ErrorDirs + errSink → Reconciler.errs）：
+//   - Report.ErrorDirs 是"本轮聚合结果"，Run 返回后由上层一次性读取，可安全
+//     带上限截断；
+//   - 进度快照（snapshot）可能在**任意时刻被任意 worker 触发**，不能去读正在
+//     被并发写的 Report，因此对账器自己持有一份同样截断的实时副本，由
+//     Reconciler 的锁保护（见 Reconciler.errs）。两处内容同源、上限相同。
+func (rep *Report) noteErrorDir(dir, code string) {
+	e := ReconcileError{Dir: dir, Code: code}
+	rep.errMu.Lock()
+	if len(rep.ErrorDirs) < progressErrorLimit {
+		rep.ErrorDirs = append(rep.ErrorDirs, e)
+	}
+	rep.errMu.Unlock()
+	if rep.errSink != nil {
+		rep.errSink(e)
+	}
 }
 
 // onlyLocalSampleSize 是 OnlyLocalSample 的条数上限（与 openapi
@@ -147,8 +227,16 @@ type ReconcilerOptions struct {
 	LocalConcurrency int
 	// Logger 可注入日志；nil 用 slog.Default()。
 	Logger *slog.Logger
-	// Progress 可选进度回调（phase ∈ {scan_cloud, scan_local, done}）。
+	// Progress 可选进度回调（phase ∈ {scan_cloud, scan_local, diff,
+	// placeholders, done, failed}；done = 该相位已处理的条目数）。
+	//
+	// 保留给既有调用方（旧口径：只有相位名 + 计数），新代码请用 ProgressFn。
 	Progress func(phase string, done int64)
+	// ProgressFn 上报结构化进度（openapi ReconcileProgress）；与 Progress 并存，
+	// 后者保留给既有调用方，两条 hook 内容同源、互不影响。
+	//
+	// 回调可能来自多个并发 worker，实现方需自行保证线程安全。
+	ProgressFn func(ReconcileProgress)
 	// Conflicts 是冲突服务（T-15，P0 十二轮）：对账检出的冲突在此建 conflict
 	// 记录行（含策略执行）。此前对账完全没接它 → sync_state 标 conflict 但
 	// conflicts 表无行，用户无法裁决（悬空冲突）。
@@ -168,6 +256,16 @@ type Reconciler struct {
 	// 活动任务判活缓存（P0 十轮陈旧活动态自愈；单账号键集 2s TTL）。
 	actMu    stdsync.Mutex
 	actCache map[string]activeKeyEntry
+
+	// ---- 进度快照状态（openapi ReconcileProgress）----
+	//
+	// startedAt/total/errs 会被 scanCloud 的多个 worker 并发读写，统一由
+	// progMu 保护；snapshot 在锁内拷贝、锁外回调（用户 hook 可能重入对账器，
+	// 持锁调用等于给自己埋死锁）。
+	progMu    stdsync.Mutex
+	startedAt time.Time        // 本轮起始时刻（ETA 基准）
+	total     int64            // 本轮待处理条目总数；-1 = 未知
+	errs      []ReconcileError // 本轮失败目录明细（实时副本，上限 progressErrorLimit）
 }
 
 // NewReconciler 构造对账器。
@@ -193,14 +291,85 @@ func NewReconciler(opts ReconcilerOptions) (*Reconciler, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Reconciler{opts: opts}, nil
+	return &Reconciler{opts: opts, total: -1}, nil
 }
 
-// progress 触发进度回调（nil 安全）。
+// beginProgress 重置本轮进度基线（Run / PollOnce 开头调用）。
+//
+// total 先置 -1（未知）：云端扫描阶段没人知道总条目数，谎报 0 会让 UI 的
+// 进度条看起来"已满"（openapi 明确 -1 表示未知）。
+func (r *Reconciler) beginProgress() {
+	r.progMu.Lock()
+	r.startedAt = time.Now()
+	r.total = -1
+	r.errs = nil
+	r.progMu.Unlock()
+}
+
+// setTotal 设置本轮待处理条目总数（未知用 -1）。
+func (r *Reconciler) setTotal(total int64) {
+	r.progMu.Lock()
+	r.total = total
+	r.progMu.Unlock()
+}
+
+// noteErr 记录一条失败目录明细到实时副本（进度快照的数据源）。
+func (r *Reconciler) noteErr(e ReconcileError) {
+	r.progMu.Lock()
+	if len(r.errs) < progressErrorLimit {
+		r.errs = append(r.errs, e)
+	}
+	r.progMu.Unlock()
+}
+
+// snapshot 按当前状态生成一条结构化进度快照。
+//
+// ETA 是线性外推：elapsed × (total-done) / done。三项任一非正一律给 nil
+// （未知不足以外推：done=0 除零、total 未知无从外推、elapsed 为 0 也无意义）。
+func (r *Reconciler) snapshot(phase string, done int64) ReconcileProgress {
+	r.progMu.Lock()
+	total := r.total
+	started := r.startedAt
+	errs := make([]ReconcileError, len(r.errs))
+	copy(errs, r.errs)
+	r.progMu.Unlock()
+
+	if phase == "done" {
+		total = done // 收尾：总数 = 已扫数（进度条走满）
+	}
+	p := ReconcileProgress{Phase: phase, Scanned: done, Total: total, Errors: errs}
+	if total > 0 && done > 0 {
+		if elapsed := time.Since(started); elapsed > 0 {
+			eta := elapsed.Milliseconds() * (total - done) / done
+			if eta < 0 {
+				eta = 0 // 本地条目数超过云端下界时 total-done 为负
+			}
+			p.ETAms = &eta
+		}
+	}
+	return p
+}
+
+// progress 触发进度回调（nil 安全）。两条 hook 同源：旧的 Progress 保相位/
+// 计数口径不变，新的 ProgressFn 收结构化快照。
 func (r *Reconciler) progress(phase string, done int64) {
 	if r.opts.Progress != nil {
 		r.opts.Progress(phase, done)
 	}
+	if r.opts.ProgressFn != nil {
+		r.opts.ProgressFn(r.snapshot(phase, done))
+	}
+}
+
+// reportFailure 上报 failed 相位——**仅当 ctx 未被取消**。
+//
+// ctx 取消既可能是"用户暂停对账"也可能是"进程退出"，对账器无权断言这是失败；
+// paused / failed 的判定留给 API 层（它才知道会话是被暂停还是被中止）。
+func (r *Reconciler) reportFailure(ctx context.Context, done int64) {
+	if ctx.Err() != nil {
+		return
+	}
+	r.progress("failed", done)
 }
 
 // ---- 断点续跑的轮次游标（settings KV） ----
@@ -235,7 +404,9 @@ func (r *Reconciler) Run(ctx context.Context, rootID string, mode Mode) (*Report
 		return nil, model.Wrap(model.CodeStoreNotFound, err, "同步盘不存在: %s", rootID)
 	}
 
-	rep := &Report{}
+	rep := &Report{errSink: r.noteErr}
+	r.beginProgress()
+	r.progress("scan_cloud", 0)
 	// 排除规则匹配器（FR-38）：一次解析，云端剪枝与本地比对共用同一口径。
 	ex := NewExcludeMatcher(root.ExcludeRules)
 	round := r.loadRound(ctx, rootID)
@@ -256,11 +427,19 @@ func (r *Reconciler) Run(ctx context.Context, rootID string, mode Mode) (*Report
 	// ---- 阶段 1：云端目录树（BFS + 断点续跑）----
 	cloudIdx, err := r.scanCloud(ctx, root, round, rep, ex)
 	if err != nil {
-		return rep, err // ctx 取消：断点已落，直接返回（续跑接手）
+		// ctx 取消：断点已落，直接返回（续跑接手）；非取消的真实错误才报 failed。
+		r.reportFailure(ctx, 0)
+		return rep, err
 	}
 
 	// ---- 阶段 2+3：本地快照 + 差异计算 + 批量落库 ----
+	//
+	// total 取**云端索引条目数**：本地条目数是流式遍历出来的，事前未知，这是
+	// 目前唯一已知的下界（允许后续被本地条目数超过，ETA 只是粗估，不做保证）。
+	r.setTotal(int64(len(cloudIdx)))
+	r.progress("scan_local", 0)
 	if err := r.diffAndApply(ctx, root, cloudIdx, rep, false, ex); err != nil {
+		r.reportFailure(ctx, rep.BothSame+rep.OnlyLocal+rep.OnlyCloud+rep.BothDiffer)
 		return rep, err
 	}
 
@@ -368,6 +547,19 @@ func (r *Reconciler) scanCloud(ctx context.Context, root *model.SyncRoot, round 
 	// 扫描期计数（多 worker 并发累加，收尾合并进 rep）。
 	var cntMu stdsync.Mutex
 	var listReqs, skipped, errs int64
+
+	// 云端进度（scan_cloud 相位的 scanned）：原口径是"本目录列举条目数"，
+	// 逐目录上报会让 scanned 在目录间忽大忽小（进度条倒退）。改为**累计**口径，
+	// 并把"累加 + 回调"一起串行化——多个 worker 各自算出累计值后脱离锁上报，
+	// 观测侧仍会看到乱序。契约：进度回调不得回调对账器本身。
+	var cloudProgMu stdsync.Mutex
+	var cloudScanned int64
+	reportCloud := func(listed int64) {
+		cloudProgMu.Lock()
+		cloudScanned += listed
+		r.progress("scan_cloud", cloudScanned)
+		cloudProgMu.Unlock()
+	}
 
 	// 根行必须先落库：目录标记与子项挂父都按 rel_path 定位到它
 	//（子项挂父的父行查找 = 根行/父目录行；行缺失会让挂父子查询返回 NULL）。
@@ -486,6 +678,9 @@ func (r *Reconciler) scanCloud(ctx context.Context, root *model.SyncRoot, round 
 				cntMu.Lock()
 				errs++
 				cntMu.Unlock()
+				// 失败目录明细（进度面）：此处只递增聚合计数（errs 是 worker
+				// 局部计数器，收尾才合并进 rep.Errors），故在计数点同点登记明细。
+				rep.noteErrorDir(cloudRel, errCode(lerr))
 				r.opts.Logger.Warn("sync.reconcile.list_failed", "dir", cloudRel, "err", lerr)
 				return nil
 			}
@@ -550,7 +745,7 @@ func (r *Reconciler) scanCloud(ctx context.Context, root *model.SyncRoot, round 
 		if it.rel != "" {
 			idxPut(it.rel, cloudMeta{IsDir: true, Mtime: it.dirMtime})
 		}
-		r.progress("scan_cloud", listed)
+		reportCloud(listed)
 		return nil
 	}
 
@@ -566,13 +761,24 @@ func (r *Reconciler) scanCloud(ctx context.Context, root *model.SyncRoot, round 
 			defer wg.Done()
 			for {
 				it, ok := bfs.pop()
-				if !ok || ctx.Err() != nil {
+				if !ok {
+					return
+				}
+				if ctx.Err() != nil {
+					// 取消发生在"已领到任务"之后：pop 已把 active++（租约），
+					// 不归还的话 active 永远不减 → 队列空 + active>0 的其它
+					// worker 会在 pop 里 Cond.Wait 到进程结束（wg.Wait 死锁，
+					// 实测：云端扫描中途暂停必现）。故先 finish 再退出。
+					bfs.finish()
 					return
 				}
 				if err := processDir(it); err != nil {
 					cntMu.Lock()
 					errs++
 					cntMu.Unlock()
+					// 失败目录明细（进度面）：dir 用账号级云端路径，
+					// 与 openapi errors[].dir 口径一致（上层直接展示）。
+					rep.noteErrorDir(joinCloudPath(root.CloudRelPath, it.rel), errCode(err))
 					r.opts.Logger.Warn("sync.reconcile.dir_failed", "dir", it.rel, "err", err)
 				}
 				bfs.finish()
@@ -726,6 +932,27 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 
 	stateStore := r.opts.Store.SyncStates()
 	now := r.opts.Now()
+
+	// 进度计数（scan_local 相位的 scanned）：本地遍历 worker 并发回调，
+	// 故自备互斥；每 progressReportEvery 条上报一次（不逐条刷 UI）。
+	//
+	// 回调在锁内调用：多个 worker 若各自算出计数再脱离锁上报，观测侧会看到
+	// "400 → 200"这种倒退（进度条回跳）。契约：进度回调不得回调对账器本身。
+	var doneMu stdsync.Mutex
+	var doneN int64
+	bumpDone := func() {
+		doneMu.Lock()
+		defer doneMu.Unlock()
+		doneN++
+		if doneN%progressReportEvery == 0 {
+			r.progress("scan_local", doneN)
+		}
+	}
+	doneCount := func() int64 {
+		doneMu.Lock()
+		defer doneMu.Unlock()
+		return doneN
+	}
 
 	var rows []model.SyncStateRow
 	var pendings []pendingTask
@@ -1007,9 +1234,14 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			walkMu.Lock()
 			walkErrs++
 			walkMu.Unlock()
+			// 失败明细（进度面）：本地条目级失败（权限/symlink 等）。
+			// 这里的错误只有单条路径，故 Report.Errors 的计数在下面统一合并，
+			// 明细逐条登记——两者语义不同（计数含聚合项，明细必须有目录名）。
+			rep.noteErrorDir(relPath, errCode(err))
 			r.opts.Logger.Debug("sync.reconcile.walk_skip", "path", relPath, "err", err)
 		},
 	}, func(e local.Entry) error {
+		bumpDone()
 		return applyOne(e.RelPath, &e)
 	})
 	if werr != nil {
@@ -1022,13 +1254,18 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		bumpDone()
 		if err := applyOne(rel, nil); err != nil {
 			return err
 		}
 	}
+	// 比对全部完成、开始批量落库：相位进 diff（此后只剩写库与提交）。
+	r.progress("diff", doneCount())
 	if err := flush(); err != nil {
 		return err
 	}
+	// 状态行落库完成 → 相位进 placeholders（占位创建/任务提交阶段）。
+	r.progress("placeholders", doneCount())
 
 	// 内置临时项陈旧行清理（P0 十四轮）：历史版本曾把 *.part 等当普通文件写入
 	// sync_state；本轮起不再产生，但旧行需删除，否则 UI 永远残留"待上传"。
@@ -1063,6 +1300,9 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 		}
 		if err := r.opts.Transfers.Submit(ctx, p.task); err != nil {
 			rep.Errors++
+			// 失败明细（进度面）：条目级提交失败，dir 取同步盘相对路径
+			//（此处无"目录"概念，路径本身即定位信息）。
+			rep.noteErrorDir(p.rel, errCode(err))
 			r.opts.Logger.Warn("sync.reconcile.submit_failed", "path", p.rel, "err", err)
 		}
 	}
@@ -1233,7 +1473,8 @@ func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, erro
 	if err != nil {
 		return nil, model.Wrap(model.CodeStoreNotFound, err, "同步盘不存在: %s", rootID)
 	}
-	rep := &Report{}
+	rep := &Report{errSink: r.noteErr}
+	r.beginProgress()
 	round := r.opts.Now()
 	ex := NewExcludeMatcher(root.ExcludeRules)
 
@@ -1262,6 +1503,7 @@ func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, erro
 					continue // 目录已不存在
 				}
 				rep.Errors++
+				rep.noteErrorDir(cloudRel, errCode(nerr))
 				continue
 			}
 			dirNode = n
@@ -1281,6 +1523,7 @@ func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, erro
 			}, page)
 			if lerr != nil {
 				rep.Errors++
+				rep.noteErrorDir(cloudRel, errCode(lerr))
 				r.opts.Logger.Warn("sync.reconcile.poll_list_failed", "dir", cloudRel, "err", lerr)
 				break
 			}
@@ -1304,11 +1547,13 @@ func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, erro
 					queue = append(queue, bfsItem{rel: childRel, dirMtime: e.Mtime})
 					if err := r.pollDirEntry(ctx, root, childRel, e); err != nil {
 						rep.Errors++
+						rep.noteErrorDir(childRel, errCode(err))
 					}
 					continue
 				}
 				if err := r.pollFileEntry(ctx, root, childRel, e, rep); err != nil {
 					rep.Errors++
+					rep.noteErrorDir(childRel, errCode(err))
 				}
 			}
 			if !res.HasMore {
@@ -1320,11 +1565,13 @@ func (r *Reconciler) PollOnce(ctx context.Context, rootID string) (*Report, erro
 		// 删除检测：DB 子项中不在本次列举里的 → 云端已删。
 		if err := r.pollDetectDeletes(ctx, root, dirNode, seen, rep); err != nil {
 			rep.Errors++
+			rep.noteErrorDir(cloudRel, errCode(err))
 		}
 		// 标记扫描时刻（下轮跳过判定的 DirLoadedAt 依据）。
 		if err := r.opts.Store.Nodes().UpdateChildCount(ctx, dirNode.ID,
 			int64(len(seen)), round, "poll"); err != nil {
 			rep.Errors++
+			rep.noteErrorDir(cloudRel, errCode(err))
 		}
 	}
 	r.progress("done", rep.OnlyCloud+rep.OnlyLocal)
