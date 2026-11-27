@@ -2131,8 +2131,9 @@ paths:
         `limitedBy` 取上传/下载两个方向里**更受限**的那个；同级时**偏向上传**
         （报 `global` 比报 `perAccount` 更可操作）。
 
-        **派生段可缺席**：列举账号失败时 `effective` 整段不出现（记 WARN
-        `transfer.settings.effective_skipped`），GET 本身仍 200。
+        **派生段可缺席**：列举账号失败时 `effective` 段为 **`null`**（Go 里是无 `omitempty` 的
+        nil slice，JSON 序列化结果是 `null` 而不是字段消失），GET 本身仍 200 并记 WARN
+        `transfer.settings.effective_skipped`。客户端要按 `null` 与 `[]` 都当「没有数据」处理。
       responses:
         "200":
           description: OK
@@ -4988,7 +4989,8 @@ components:
             **快照为 `null`（从未探测）时，`limitedBy` 只会出现 `global` / `perAccount`**——
             这是如实体现「不知道驱动能力」，不是 bug。`limitedBy` 取上传/下载两方向里更受限的一个
             （`driverCap` > `perAccount` > `global`），同级时偏向上传。
-            派生段可缺席：列举账号失败时本字段整体不出现（GET 仍 200）。
+            派生段可缺席：列举账号失败时本字段为 **`null`**（不是空数组、也不是字段消失）——
+            GO 侧是无 `omitempty` 的 nil slice，客户端要按 `null`/`[]` 都当「没有数据」处理。
           items:
             type: object
             properties:
