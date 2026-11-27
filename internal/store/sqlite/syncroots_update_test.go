@@ -310,6 +310,22 @@ func TestSyncRootUpdateNotFound(t *testing.T) {
 	}
 }
 
+// TestSyncRootUpdateNotFoundEmptyBody 空 body + 不存在的 id 也必须返回同一类 not-found
+// （否则 API 层对"空更新"和"有字段更新"要写两套 404 判定）。
+func TestSyncRootUpdateNotFoundEmptyBody(t *testing.T) {
+	db := openTestDB(t)
+	_, err := db.SyncRoots().Update(context.Background(), "no-such-root", model.SyncRootUpdate{})
+	if err == nil {
+		t.Fatal("空更新 + 不存在的同步盘应报错")
+	}
+	if !errors.Is(err, store.ErrNodeNotFound) {
+		t.Fatalf("错误应可被 errors.Is(err, store.ErrNodeNotFound) 识别，got %v", err)
+	}
+	if code := model.CodeOf(err); code != model.CodeStoreNotFound {
+		t.Fatalf("错误码应为 %s，got %s", model.CodeStoreNotFound, code)
+	}
+}
+
 // TestSyncRootUpdateEmptyID 空 ID 属于参数错误（不是"没找到"）。
 func TestSyncRootUpdateEmptyID(t *testing.T) {
 	db := openTestDB(t)

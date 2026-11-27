@@ -198,7 +198,17 @@ func (s *syncRootStore) Update(ctx context.Context, id string, u model.SyncRootU
 		return nil, err
 	}
 	if u.IsEmpty() {
-		return s.Get(ctx, id)
+		// 空更新：只读不写（Get 的 not-found 码是 CodeStoreNotFound，这里补挂
+		// store.ErrNodeNotFound，让"空 body + 不存在 id"与"带字段 + 不存在 id"
+		// 返回**同一类**错误——否则 API 层的 404 判定要写两套）。
+		got, err := s.Get(ctx, id)
+		if err != nil {
+			if model.CodeOf(err) == model.CodeStoreNotFound {
+				return nil, syncRootNotFound(id)
+			}
+			return nil, err
+		}
+		return got, nil
 	}
 
 	sets := make([]string, 0, 9)
