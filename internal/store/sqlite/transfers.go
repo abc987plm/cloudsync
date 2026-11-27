@@ -149,20 +149,27 @@ func (t *transferStore) NextQueued(ctx context.Context, now int64) (*model.Trans
 
 // MarkRunning 实现 store.TransferTaskStore。
 //
-// 加了 state <> 'running' 的守卫：单线程引擎不会重入，但"取消后立即重跑"可能
-// 触发两次 MarkRunning，守卫让第二次静默失败（影响 0 行），避免 started_at 被覆盖。
+// 加 state = 'queued' 的守卫（不是 state <> 'running'）：
+//  1. 语义正确——引擎的 runTask 只对"从队列里取出、库里仍是 queued"的任务调它；
+//  2. 挡住"暂停被 running 抢回"的竞态——用户暂停一个刚被 worker 取出、尚未
+//     MarkRunning 的任务时，行已被写成 paused；用 <> 'running' 的旧守卫这次
+//     UPDATE 会成功并把 paused 抢回 running，用户看到"暂停成功"但任务还在跑。
+//     收紧成 = 'queued' 后，这次 UPDATE 影响 0 行，返回 ErrConcurrentModified，
+//     runTask 随即退出，paused 得以保留。
+//
+// 影响 0 行仍返回 ErrConcurrentModified（调用方据此判断"任务已不是我的了"）。
 func (t *transferStore) MarkRunning(ctx context.Context, id string, startedAt int64) error {
 	return t.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx,
 			`UPDATE transfer_tasks SET state = ?, started_at = ?, updated_at = ?
-			 WHERE id = ? AND state <> ?`,
-			string(model.TransferRunning), startedAt, startedAt, id, string(model.TransferRunning))
+			 WHERE id = ? AND state = ?`,
+			string(model.TransferRunning), startedAt, startedAt, id, string(model.TransferQueued))
 		if err != nil {
 			return model.Wrap(model.CodeStoreIO, err, "标记任务运行中失败 id=%s", id)
 		}
 		if n, raErr := res.RowsAffected(); raErr == nil && n == 0 {
 			return model.Wrap(model.CodeStoreNotFound, store.ErrConcurrentModified,
-				"任务已处于运行中或不存在 id=%s", id)
+				"任务已不是排队态或不存在 id=%s", id)
 		}
 		return nil
 	})

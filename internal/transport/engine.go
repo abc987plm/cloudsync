@@ -96,8 +96,15 @@ type Engine struct {
 	opts Options
 	q    *queue
 
-	mu       sync.Mutex
-	running  map[string]context.CancelFunc
+	mu      sync.Mutex
+	running map[string]context.CancelFunc
+	// pausing 记录"这次取消是暂停而不是取消"的意图（键为任务 ID）。
+	//
+	// 为什么需要它：暂停与取消在**执行层**是同一个动作（取消 ctx），
+	// 区别只在收尾时落哪个状态。意图必须由发起方（Pause）先登记、
+	// 由收尾方（runTask 的 finishInterrupted）在**同一把锁内**读出并清除，
+	// 否则并发 Cancel 会把暂停误判成取消（或反之）。
+	pausing  map[string]bool
 	started  bool
 	stopping bool
 	root     context.Context
@@ -150,6 +157,7 @@ func New(opts Options) (*Engine, error) {
 		opts:    opts,
 		q:       newQueue(),
 		running: make(map[string]context.CancelFunc, 8),
+		pausing: make(map[string]bool, 8),
 		events:  make(chan Event, eventBuffer),
 	}, nil
 }
@@ -333,9 +341,14 @@ func (e *Engine) Submit(ctx context.Context, t *model.TransferTask) error {
 //
 // 两种情形：正在跑 → 取消其 ctx，由 worker 落 canceled 状态；
 // 还在排队/未开始 → 直接落 canceled 并从队列摘除。
+//
+// 与 Pause 的关系：两者在执行层都是"取消 ctx"，靠 e.pausing 区分收尾状态。
+// 这里先清掉暂停意图再取消——用户显式取消的优先级高于一条尚未收尾的暂停
+// （否则"先暂停、后取消"会落成 paused，取消看起来失效了）。
 func (e *Engine) Cancel(ctx context.Context, id string) error {
 	e.mu.Lock()
 	cancel := e.running[id]
+	delete(e.pausing, id)
 	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -381,7 +394,16 @@ func (e *Engine) runTask(parent context.Context, id string) {
 	defer func() {
 		e.mu.Lock()
 		delete(e.running, id)
+		// 暂停意图若还在，说明没有任何一条收尾路径读到它：任务在"已取出 →
+		// 未 MarkRunning"的窗口里自己退出了（陈旧队列 ID / 读任务失败）。
+		// 这时库里的状态由那条路径决定，Pause 已返回 paused，UI 轮询会纠正；
+		// 这里只清理 + 告警，绝不补写（补写会盖掉可能的终态）。
+		lostPause := e.pausing[id]
+		delete(e.pausing, id)
 		e.mu.Unlock()
+		if lostPause {
+			e.opts.Logger.Warn("transport.pause_intent_lost", "id", id)
+		}
 	}()
 
 	task, err := e.opts.Store.Transfers().Get(ctx, id)
@@ -389,7 +411,7 @@ func (e *Engine) runTask(parent context.Context, id string) {
 		// Get 的等待被取消打断：行还是 queued（终态缺失），按取消收尾，
 		// 否则 Cancel 已返回 200 而任务永远停在 queued（幽灵态，同 T-16 flaky）。
 		if ctx.Err() != nil {
-			e.finishCanceled(parent, id)
+			e.finishInterrupted(parent, id)
 			return
 		}
 		if !errors.Is(err, store.ErrTransferNotFound) {
@@ -408,7 +430,7 @@ func (e *Engine) runTask(parent context.Context, id string) {
 		//      按取消收尾（SetState canceled 幂等覆盖 running）。
 		//   b) 写者真故障——保持现状，由重启恢复（running→queued）兜底。
 		if ctx.Err() != nil {
-			e.finishCanceled(parent, id)
+			e.finishInterrupted(parent, id)
 		} else {
 			e.opts.Logger.Warn("transport.mark_running_failed", "id", id, "err", err.Error())
 		}
@@ -431,16 +453,45 @@ func (e *Engine) runTask(parent context.Context, id string) {
 		}
 		// 用户取消：落 canceled（用 parent 的"不带取消"副本去写库，否则写不进去）。
 		if ctx.Err() != nil {
-			e.finishCanceled(parent, id)
+			e.finishInterrupted(parent, id)
 			return
 		}
 		decision := Decide(err, attempt)
-		if !e.applyDecision(parent, task, decision, attempt) {
+		if !e.applyDecision(ctx, parent, task, decision, attempt) {
+			// 负分支的两种来源：
+			//   a) 已经写好状态（failed / 账号停用后回队列）——什么都不用做；
+			//   b) PolicyBackoff 的退避等待被取消/暂停打断——那一支是静默返回的，
+			//      此刻行还停在 running。不补收尾就留下幽灵 running：暂停/取消
+			//      接口都说成功了，UI 里任务却一直在跑（重启恢复前永远不结束）。
+			e.settleInterruptedIfRunning(ctx, parent, id)
 			return
 		}
 		// applyDecision 返回 true 表示"还应继续尝试"，循环继续。
 		task.Attempt = attempt
 	}
+}
+
+// settleInterruptedIfRunning 在"任务已被打断、且行仍停在 running"时补一次收尾。
+//
+// 只补 running：applyDecision 的退避等待被打断时它没有写库，那一支靠这里兜底；
+// 而其它负分支（failed / 回队列）已经写好了状态，无条件补写会把终端态覆盖掉
+// （例如"失败退避中用户点了暂停"会把 failed 改成 paused，任务从此既不能续跑
+// 也不能重试——状态机被破坏）。
+func (e *Engine) settleInterruptedIfRunning(taskCtx, parent context.Context, id string) {
+	if taskCtx.Err() == nil {
+		return
+	}
+	ctx := context.WithoutCancel(parent)
+	got, err := e.opts.Store.Transfers().Get(ctx, id)
+	if err != nil {
+		// 读不到就无从判断，交给重启恢复（running→queued）兜底。
+		e.opts.Logger.Warn("transport.settle_load_failed", "id", id, "err", err)
+		return
+	}
+	if got.State != model.TransferRunning {
+		return
+	}
+	e.finishInterrupted(parent, id)
 }
 
 // execute 按任务类型分发；M1 只支持上传与下载。
@@ -469,9 +520,29 @@ func (e *Engine) finishOK(parent context.Context, id string, t *model.TransferTa
 	e.emit(Event{Kind: EventDone, TaskID: id, Bytes: t.Size, Total: t.Size})
 }
 
-// finishCanceled 落取消态。
-func (e *Engine) finishCanceled(parent context.Context, id string) {
+// finishInterrupted 是"执行被打断"的统一收尾：按 e.pausing 的意图落 paused 或 canceled。
+//
+// 为什么读与删必须在同一把锁里：暂停意图是一次性的，两个并发控制调用
+// （Pause + Cancel）都依赖"谁读到谁负责"的语义；分两次加锁会出现
+// 读到 true 之后 Cancel 已经删掉、于是双方都按自己的理解写库的窗口。
+func (e *Engine) finishInterrupted(parent context.Context, id string) {
 	ctx := context.WithoutCancel(parent)
+	e.mu.Lock()
+	paused := e.pausing[id]
+	delete(e.pausing, id)
+	e.mu.Unlock()
+
+	if paused {
+		// 暂停：不动 uploaded_bytes / chunk_bitmap / remote_session —— 这三样
+		// 就是"可续传"的全部家当。finished_at 传 0，因为暂停不是终态。
+		if err := e.opts.Store.Transfers().SetState(ctx, id, model.TransferPaused,
+			"", "", 0); err != nil {
+			e.opts.Logger.Warn("transport.finish_paused_failed", "id", id, "err", err)
+		}
+		e.emit(Event{Kind: EventPaused, TaskID: id})
+		return
+	}
+
 	now := e.now().UnixMilli()
 	if err := e.opts.Store.Transfers().SetState(ctx, id, model.TransferCanceled,
 		string(model.CodeNetCanceled), "用户取消", now); err != nil {
@@ -482,7 +553,12 @@ func (e *Engine) finishCanceled(parent context.Context, id string) {
 }
 
 // applyDecision 执行失败策略；返回 true 表示"继续尝试"，false 表示任务已结束。
-func (e *Engine) applyDecision(parent context.Context, t *model.TransferTask, d Decision, attempt int) bool {
+//
+// taskCtx 是任务自己的 ctx（可被 Pause/Cancel 取消），parent 是引擎根 ctx。
+// 为什么要两个：写库必须用不可取消的副本（否则 Stop/取消时最后一步写不进去），
+// 而**退避等待必须可取消**——否则用户点暂停后还要等最长 30s 的退避睡完，
+// 表现为"接口说暂停了，任务还在跑"。
+func (e *Engine) applyDecision(taskCtx, parent context.Context, t *model.TransferTask, d Decision, attempt int) bool {
 	ctx := context.WithoutCancel(parent)
 	now := e.now().UnixMilli()
 	// 先按策略更新账号状态（这一步与任务成败无关，必须做）。
@@ -511,8 +587,10 @@ func (e *Engine) applyDecision(parent context.Context, t *model.TransferTask, d 
 		e.addStat(func(s *Stats) { s.Retried++ })
 		e.emit(Event{Kind: EventRetry, TaskID: t.ID, Attempt: attempt, Code: d.Code,
 			Detail: d.Message, Delay: delay})
-		if sleepErr := sleepCtx(parent, delay); sleepErr != nil {
-			return false // 等待期间被取消；runTask 的外层已处理 canceled
+		// 必须用任务自己的 ctx（不是 ctx/parent）：这里等的是"退避到点了没"，
+		// 但用户暂停/取消的意图不该被一段 30s 的退避挡在外面。
+		if sleepErr := sleepCtx(taskCtx, delay); sleepErr != nil {
+			return false // 等待期间被打断；runTask 的 settleInterruptedIfRunning 补收尾
 		}
 		return true
 

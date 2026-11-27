@@ -31,6 +31,12 @@ const (
 	EventFailed EventKind = "failed"
 	// EventCanceled 任务被取消。
 	EventCanceled EventKind = "canceled"
+	// EventPaused 任务被暂停（保留断点，可续跑）。
+	//
+	// 与 EventCanceled 的区别：paused 之后任务还可以回到 queued（Resume/Retry），
+	// canceled 是"用户不想再要这个任务了"。载荷 shape 与其它事件一致
+	// （openapi `/events` 的 kind 是开放取值，新增种类不需要改契约结构）。
+	EventPaused EventKind = "paused"
 )
 
 // Event 是引擎发出的一条事件。

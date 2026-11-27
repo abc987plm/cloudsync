@@ -384,6 +384,16 @@ func TestTransferTaskLifecycle(t *testing.T) {
 	}
 
 	// 重启降级：running → queued。
+	//
+	// 注意：`MarkRunning` 的守卫已收紧为 `state = 'queued'`（任务级暂停需要，
+	// 见 internal/transport/control.go）。真实重启时任务本就在 queued，或
+	// 由 ResetRunningToQueued 把幽灵 running 降级；**不存在"从 done 直接标
+	// running"这条路径**（引擎的 runTask 在调 MarkRunning 之前就断言了
+	// state==queued）。旧守卫 `state <> 'running'` 让这个非法迁移静默成功，
+	// 本用例因此长期"绿"着——先拉回 queued 才是它真正想测的场景。
+	if err := db.Transfers().SetState(ctx, "t-1", model.TransferQueued, "", "", 0); err != nil {
+		t.Fatalf("重置为排队失败: %v", err)
+	}
 	if err := db.Transfers().MarkRunning(ctx, "t-1", now+20); err != nil {
 		t.Fatalf("重新标记运行失败: %v", err)
 	}
