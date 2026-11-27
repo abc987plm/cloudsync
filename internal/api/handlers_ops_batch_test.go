@@ -61,12 +61,18 @@ func urlEncode(s string) string { return url.QueryEscape(s) }
 //
 // 只用于 failed / paused / done 这些**引擎不会主动消费**的状态；
 // 落 queued 会被单 worker 立刻领走，用例就变成测时序了。
+//
+// MaxAttempt 刻意设为 1：retry / resume 会把任务推回 queued，worker 随即真的
+// 去执行它（mock 驱动必然失败）。若沿用默认的 5 次，失败后要按指数退避
+// **睡最多 30 秒**——那个 goroutine 会活得比测试久，等 t.TempDir 关掉库之后
+// 它还在写，于是在 database/sql 的 Rows.close 里崩（并行跑全仓时随机触发）。
+// 设成 1 让首次失败即成终态：状态迁移测到了，退避睡眠不会发生。
 func seedTransfer(t *testing.T, a *apiHarness, id string, st model.TransferState) *model.TransferTask {
 	t.Helper()
 	task := &model.TransferTask{
 		ID: id, Kind: model.TransferDownload, AccountID: a.accID,
 		SrcPath: a.vpath("src.bin"), DstPath: "/tmp/" + id,
-		State: st, Attempt: 3, MaxAttempt: 5,
+		State: st, Attempt: 3, MaxAttempt: 1,
 		Size: 1024, ErrorCode: "NET_TIMEOUT", ErrorDetail: "seed",
 	}
 	if err := a.svc.Store().Transfers().Create(context.Background(), task); err != nil {
