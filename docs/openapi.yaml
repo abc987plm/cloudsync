@@ -146,7 +146,7 @@ info:
       **第二十一轮回写（2026-11-27，B 组 + 本轮 19 端点落地后回写）**：
       实测 `paths` 81 / `operations` 95 / `schemas` 49 均不变（本轮回写**只改标记与响应形状，
       不增删任何 path / operation / schema**）。计数变化：
-      `已实现（无标记）` 50 → **69**、`M3 待实现` 44 → **23**、`等价实现` 1 → **3**（69+23+3=95）。
+      `已实现（无标记）` 50 → **69**、`M3 待实现` 44 → **24**、`等价实现` 1 → **2**（69+24+2=95）。
       ①**清掉 19 条 M3 标记**（B 组 7 条代码 `0522f3f`+`061617a`，本轮 12 条代码
       `9cb866f`/`783a105`/`408603e`/`1f8d0e8`）：`GET /accounts/{id}/quota`、`GET /system/metrics`、
       `PATCH /system/log-level`、`POST /accounts/{id}/diagnose`、`POST /accounts/{id}/reauthorize`、
@@ -156,9 +156,13 @@ info:
       `POST /transfers/{taskId}/pause|resume|retry`（3 条）。**旧叙述同步删除**
       （「当前未注册该路由，调用得 404」「临时口径：解绑 + 重建」等）——同一份文档不能一边写已实现
       一边写调不通。
-      ②**C 组 3 条改标「等价实现」**（本轮裁决实现、只改契约）：`POST /uploads` → `POST /files/upload`；
-      `POST /files/delete`（批量）→ `DELETE /files`（单条目，批量需 N 次调用）；`POST /downloads`
-      核对已指向 `POST /transfers`（标注不变）。三者此后**不再计入「M3 待实现」**。
+      ②**C 组裁决：1 条转等价实现 + 1 条明确留在 M3 + 1 条维持原标注**（本轮只改契约）：
+      - `POST /uploads` → **等价实现 `POST /files/upload`**（能力成立，但**有性能代价**，见该端点说明）；
+      - `POST /files/delete`（批量）→ **仍为 `M3 待实现`**。`DELETE /files` 只删**单条目**，
+        **不是**本端点的等价实现：本端点承诺的「批量 + `>50` 项 / `>1GB` 必须先确认」是**安全要求**，
+        而「批量 = 逐条循环」恰恰是它要防的行为。标成等价实现会让这条安全要求从待办里消失。
+      - `POST /downloads` → **等价实现 `POST /transfers`**（维持原标注，本轮只核对，不改指向）。
+      因此本轮 M3 只减 1 条（`/uploads`），不是减 3 条。
       ③**按实现回写响应形状（「实现对、契约错」的 5 处）**：`POST /accounts/{id}/diagnose` 的 `data`
       由 `DiagnoseReport` 更正为 `{accountId, report{…实际 DiagReport…}, verdict, exitCode, nextAllowedAt}`；
       `POST /accounts/{id}/reauthorize` 的 `data` 由 `{status}` 更正为整个 `Account`；
@@ -171,13 +175,17 @@ info:
       而非 404**、`POST /transfers/{taskId}/pause` 对在飞任务"先返回后落库"的一致性边界、
       `PATCH /transfers/settings` **全通过才写**（不做半生效配置）、
       `GET /proxy/test` 契约外可选参数 `proxy` 与 socks5 → 503。
-      ⑤**`SyncRootUpdate` 删除 `direction` 字段**（唯一一处 schema 字段删除；`schemas` 数量仍 49）。
-      理由：schema 声明该字段可写、实现却回 400 拒收，本身就是对外自相矛盾——按 schema 生成的客户端
-      会把 `direction` 当合法输入发过来，然后稳定拿到 400，还会以为是自己参数写错了。
-      方向变更的唯一入口是 `POST /sync-roots/{syncRootId}/direction`（FR-32：先估算影响面，再带
-      `confirmToken` 过 `ConfirmChallenge`）。**服务端行为不变**：请求体仍带 `direction` 且与当前值
-      不同时回 400 `PARAM_INVALID`（JSON 解码对未知字段宽容，不会解码失败），与当前值相同则视为无变更放行。
-      全库检索确认 `SyncRootUpdate` **只有** `PATCH /sync-roots/{syncRootId}` 一处 `$ref`，删除安全。
+      ⑤**`SyncRootUpdate.direction` 保留字段、标 `deprecated: true`**（`schemas` 数量仍 49，
+      未增删任何 schema）。决策过程：先倾向「直接删字段」，但**删字段会让服务端变成静默 no-op**
+      （JSON 解码对未知字段宽容 → 带 `direction` 不报错也不生效），**比 400 更危险**：
+      用户以为方向改了、实际没改。故改为「字段存在 + 机器可读 `deprecated` + 显式 400」：
+      按 schema 生成客户端的工具会看到 `deprecated: true`，不再把它当合法入参；
+      真带上来了，服务端**显式**回 400 并指引正确端点，既不静默也不误导。
+      理由与正确入口：方向变更的唯一入口是 `POST /sync-roots/{syncRootId}/direction`
+      （FR-32：先估算影响面，再带 `confirmToken` 过 `ConfirmChallenge`）；
+      **服务端行为不变**——带 `direction` 且与当前值不同 → 400 `PARAM_INVALID`；
+      与当前值相同 → 视为无变更放行。全库检索确认 `SyncRootUpdate` **只有**
+      `PATCH /sync-roots/{syncRootId}` 一处 `$ref`（2516 行）。
       **兼容性说明**：③的 5 处属**契约向实现收敛**。其中 `Metrics` 删掉的 `transfer.upBps`/`downBps`
       与 `cache.hitRate7d`、`DiagnoseReport` 的 `totalMs`/`items[]` 从未有任何实现产出过，
       `reset-breaker` 的 409 从未被返回过，故按旧形状实现的客户端不存在（1.x 未发布阶段）。
@@ -240,7 +248,9 @@ info:
     本契约**同时**承载「已挂牌可直接调」与「已承诺待实现」两类端点，读者不该靠猜。
     标记打在 **operation 级**（不是 path 级）：同一 path 的不同方法可以不同档——
     例如 `/transfers` 的 `GET` 与 `POST` 都已实现；`/files/delete` 的**批量**语义
-    （`paths[]` + 确认流）**本轮改标「等价实现」**，当前经同族的单条目 `DELETE /files` 逐条调用可用。
+    （`paths[]` + `>50 项 / >1GB` 确认流）**仍是 `M3 待实现`**——本轮回写曾把它标成
+    「等价实现 `DELETE /files`」，**已撤回**：`DELETE /files` 只删**单条目**，而「批量 =
+    逐条循环」恰恰是确认流要防的行为（详见该端点说明）。
 
     | 标记（写在 `description` 首行） | 含义 | 能否直接调 |
     |---|---|---|
@@ -249,14 +259,17 @@ info:
     | `**等价实现：<path>**` | 契约承诺的**形状**未实现，但同等能力经另一条**已实现**端点可用（标记内写明是哪条、请求体怎么填） | ⚠️ 改调等价端点 |
 
     **计数（脚本实测，勿口算；§12.6 有复现命令）**：`paths` **81** / `operations` **95** / `schemas` **49**；
-    其中**已实现（无标记）69**、**`等价实现` 3**（`POST /downloads` → `POST /transfers`、
-    `POST /uploads` → `POST /files/upload`、`POST /files/delete` → `DELETE /files`）、
-    **`M3 待实现` 23**。等式：**69 + 3 + 23 = 95 = operation 总数**（第二十一轮实测，脚本见
+    其中**已实现（无标记）69**、**`等价实现` 2**（`POST /downloads` → `POST /transfers`、
+    `POST /uploads` → `POST /files/upload`）、
+    **`M3 待实现` 24**。等式：**69 + 2 + 24 = 95 = operation 总数**（第二十一轮实测，脚本见
     `.workbuddy/` 临时校验脚本，未入库）。
 
-    **剩下 23 条 M3 操作全部「能力确实未实现」，契约保留不删**——删契约等于悄悄砍掉 SRS 已承诺的
-    能力；每条都写明了缺失原因或当前替代路径。`/uploads`、`/files/delete`、`/downloads` 三条
-    能力**已可用**（经另一条已实现端点），故不再计入 M3，改标「等价实现」。
+    **剩下 24 条 M3 操作全部「能力确实未实现或未达契约的安全要求」，契约保留不删**——删契约等于
+    悄悄砍掉 SRS 已承诺的能力；每条都写明了缺失原因或当前替代路径。其中：
+    - `POST /uploads` 与 `POST /downloads` 两条**能力已可用**（经另一条已实现端点，`/uploads` 还带
+      性能代价），故标「等价实现」、不计入 M3；
+    - `POST /files/delete` **不计入等价实现**：`DELETE /files` 只能删单条目，无法提供本端点承诺的
+      「批量 + `>50` 项 / `>1GB` 强制确认」这条**安全要求**，「逐条循环」正是它要防的行为。
 
     **逐条的里程碑、前置条件与排期状态见 SDD §12.2.1「契约 M3 待实现清单」**。
     这张映射表是**唯一**回答「某条 M3 什么时候能用上」的地方：本文件的标记只说明
@@ -1441,32 +1454,27 @@ paths:
       tags: [files]
       summary: 批量删除（>50 项或 >1GB 必须先确认）
       description: |
-        **等价实现：`DELETE /files`**
-        本端点的**批量**语义（`paths[]` + `mode` + `>50 项 / >1GB` 确认流）**未注册**，
-        调用得 404。同等能力经**单条目删除**可用——批量 = 逐条调用：
+        **实现状态：M3 待实现**
+        `DELETE /files`（单条目，body `{"path":...}`）可删除单个条目，但**不是本端点的等价实现**：
+        本端点承诺的「批量 + `>50` 项 / `>1GB` 必须先确认」是**安全要求**，而"逐条循环调用"
+        恰恰是它要防的行为。批量删除 UI 在确认流落地前**不得**以循环替代。
 
-        ```jsonc
-        DELETE /api/v1/files      {"path": "/aliyun/个人盘/需求.docx"}
-        // → 204 No Content（成功无响应体），失败仍是标准 Envelope
-        ```
+        **为什么不能标「等价实现」**（第二十一轮裁决记录，曾误标后撤回）：标成等价实现等于让这条
+        安全要求从待办里消失——读者看到「有等价物」就不会再来补确认流，而实际可用路径恰恰绕开了
+        它。**能力层面**确实能删到文件，**安全层面**完全不等价，所以只能留在 M3。
 
-        差异清单（迁移时逐条看）：
-        1. **没有批量聚合**：`DELETE /files` 一次一条，N 个文件＝N 次往返；
-        2. **没有影响面预估与二次确认流**：本契约的 `>50 项 / >1GB → 403 SYS_CONFIRM_REQUIRED`
-           在 `DELETE /files` 上**不存在**（它不要求 `Idempotency-Key`、也不签发 `ConfirmChallenge`）。
-           因此如下方的 403/409 契约对本端点**当前无效**——它们描述的是**尚未实现**的批量形状；
-        3. **`mode` 语义差异**：本契约的 `trash`/`permanent` 二选一，而 `DELETE /files` 恒走
-           驱动 `Delete(trash=true)`（回收站优先，驱动不支持回收站时按驱动能力降级为永久删除），
-           **调用方无法强制「永久删除」**；
-        4. **目录删除**：`DELETE /files` 支持单条目（文件或目录），无递归确认。
+        本端点**批量**语义（`paths[]` + `mode` + `>50 项 / >1GB` 确认流）**当前未注册该路由**，
+        调用得 404。**确认流基础设施已就绪可复用**——`internal/api/confirm.go` 的签发/校验
+        （单次 token、10 分钟、绑定影响面摘要、`SYS_CONFIRM_STALE`）已在
+        `POST /sync-roots/{id}/direction` 上首次落地并通过回归，本端点实现时直接复用，
+        只需补「批量影响面聚合（files/bytes/sample）」，无需另造一套。下方 403/409 的
+        `SYS_CONFIRM_REQUIRED` / `SYS_CONFIRM_STALE` 契约**保持有效**，实现时必须原样遵守。
+        本契约**保留不删**：SRS `FR-24` 删除与「危险操作二次确认」有明确要求。
 
-        **第二十一轮裁决：本轮不实现本端点**，改标「等价实现」。批量 + 影响面预估 + 二次确认
-        是 SRS `FR-24` 的明确要求，**契约保留不删**；确认流基础设施（`internal/api/confirm.go`
-        的签发/校验、单次 token、10 分钟、绑定影响面摘要、`SYS_CONFIRM_STALE`）已在
-        `POST /sync-roots/{id}/direction` 上落地可复用，实现时只需补「批量影响面聚合
-        （files/bytes/sample）」。
-        **注意**：批量删除请**不要**靠循环调 `DELETE /files` 来绕开确认流——那是产品设计上
-        刻意保留的一道闸门。
+        二次确认（【评审 P0-04 整改 2026-11-14】）：`paths` 数量 > 50 **或** 合计字节 > 1GB 时，
+        未携带 `confirmToken` 的请求返回 **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`
+        （含影响面 `files/bytes/sample[]`）。前端确认后带 `confirmToken` 重放；token 单次有效、
+        10 分钟过期、绑定影响面摘要，影响面已变化返回 **409 `SYS_CONFIRM_STALE`**。
       requestBody:
         required: true
         content:
@@ -1641,7 +1649,15 @@ paths:
            Web UI 拿不到本机路径，所以这条「引用本地路径」的语义**确实没有等价物**；
         3. **没有** `overwrite` 策略（`skip`/`overwrite`/`rename`）与 `recursive` 目录递归；
         4. 服务端会按需 `mkdir` 补齐缺失的云端父目录（P0 十六轮），但不做整棵目录递归。
-        **第二十一轮裁决：本轮不实现本端点**，改标「等价实现」——批量与递归语义留待需要时再补。
+
+        ⚠️ **代价**：本端点要求随请求体上传文件内容（`SpoolUpload` 落暂存盘后再建任务），
+        契约原设计的「仅引用本地路径、不传内容」**未实现**——大文件场景下这多一次落盘与
+        一次读放大，是已知性能代价，不是等价零成本替代。
+        （能力层面成立：两者都能把本地文件送到云端；**接口性质不同**：一个是「服务端自己去读你
+        本机路径」，一个是「你把字节推给服务端」。契约原设计省掉的正是这次多余的磁盘 IO 与内存拷贝。）
+
+        **第二十一轮裁决：本轮不实现本端点**，标「等价实现」——批量与递归语义留待需要时再补；
+        SRS `FR-22`/`FR-61` 若要求「仅引用路径不传内容」，仍需单独实现。
       requestBody:
         required: true
         content:
@@ -2503,9 +2519,9 @@ paths:
         **空更新**（一个字段都不给）不写库、不动 `updated_at`，直接返回当前对象。
 
         **`direction` 不在部分更新的范围内（必读）**：
-        `SyncRootUpdate` **已不含** `direction` 字段（本轮回写从 schema 删除）——
+        `SyncRootUpdate.direction` **保留字段但标 `deprecated: true`**（不可写）——
         改同步方向**只能**走 `POST /sync-roots/{id}/direction`。服务端行为：
-        请求体里仍带 `direction` 且**与当前值不同** → **400 `PARAM_INVALID`**，message 指引去
+        请求体里带 `direction` 且**与当前值不同** → **400 `PARAM_INVALID`**，message 指引去
         上面那个端点；**与当前值相同 → 视为无变更放行**（从更新里摘掉、不写库）。
         原因：FR-32 要求方向切换先估算影响面、再带 `confirmToken` 过 `ConfirmChallenge` 确认流，
         而 **PATCH 的请求体里没有 `confirmToken`**——在这里接受 `direction` 等于给确认流开一条
@@ -2546,8 +2562,9 @@ paths:
           description: |
             - **`PARAM_INVALID`：请求体带 `direction` 且与当前值不同** → 拒绝，message 指引去
               `POST /sync-roots/{syncRootId}/direction`（需 `ConfirmChallenge` 确认流）。
-              **注意：`direction` 已不在 `SyncRootUpdate` 里**，所以这是「显式拒收未知/越权字段」，
-              不是「字段合法但取值错」。**与当前值相同则视为无变更放行**（不报错、不写库）。
+              **注意：`direction` 已标 `deprecated: true`（不可写）**，所以这是「显式拒收已废弃的
+              写入」——防止服务端静默 no-op 让用户以为方向改了。
+              **与当前值相同则视为无变更放行**（不报错、不写库）。
             - `PARAM_INVALID`：枚举字段非法（`conflictPolicy` / `deletePolicy`）。
             - `PARAM_OUT_OF_RANGE`：`cacheLimit` 为负 / `debounceMs` 不在 200~5000
               （**含 0 与负数**；恢复默认请省略该字段）/ `pollInterval` 为区间外的正数。
@@ -5062,17 +5079,27 @@ components:
         **第二十一轮回写（2026-11-27，代码 `9cb866f`/`1f8d0e8`）**：`PATCH /sync-roots/{id}`
         **已实现**，此前的「MVP 内暂用解绑 + 重新创建」口径**作废**。
 
-        **⚠️ 方向变更不在部分更新的范围内**：`direction` **已从本 schema 删除**，
-        改同步方向**必须**走 `POST /sync-roots/{syncRootId}/direction`——FR-32 要求方向切换先估算
-        影响面（`Estimate`/`ConfirmImpact`）、再带 `confirmToken` 过 `ConfirmChallenge` 确认流；
-        而本 PATCH 的请求体里**没有** `confirmToken` 这个字段，在此接受 `direction` 等于给确认流开
-        一条**静默旁路**（前端只要换个方法名就能绕过「将有 N 个本地独有文件失去上传机会」的确认）。
-        此前把 `direction` 留在 schema 里（靠 description 说「会被拒绝」）是对外自相矛盾：
-        按 schema 生成的客户端会把 `direction` 当合法输入发过来，然后稳定拿到 400。
-        **删除字段是彻底的修法**；服务端行为不变——请求体里仍带 `direction` 且**与当前值不同**时
-        回 400 `PARAM_INVALID`（JSON 解码对未知字段宽容，所以「带字段」不会解码失败，而是被显式拒绝）；
-        **与当前值相同则视为无变更放行**（服务端从更新里摘掉、不写库）。
+        **⚠️ 方向变更不在部分更新的范围内**：`direction` 字段**保留但标 `deprecated: true`**——
+        改同步方向**必须**走 `POST /sync-roots/{syncRootId}/direction`（FR-32 要求方向切换先估算
+        影响面 `Estimate`/`ConfirmImpact`、再带 `confirmToken` 过 `ConfirmChallenge` 确认流）；
+        而本 PATCH 的请求体里**没有** `confirmToken`，在此接受 `direction` 等于给确认流开一条
+        **静默旁路**（前端只要换个方法名就能绕过「将有 N 个本地独有文件失去上传机会」的确认）。
+        **为什么不直接删字段**：删了之后服务端就变成**静默 no-op**（JSON 解码对未知字段宽容 →
+        带 `direction` 不报错、也不生效），那比 400 更危险——用户以为方向改了、实际没改。
+        故取「字段存在 + 机器可读 `deprecated` + 显式 400」：按 schema 生成客户端的工具会看到
+        `deprecated: true` 而不再把它当合法入参；真带上来了，服务端**显式**回 400 并指引正确端点。
       properties:
+        direction:
+          type: string
+          enum: [bidir, up_only, down_only]
+          deprecated: true
+          description: |
+            ⛔ **已废弃，不要使用**。本字段**不可写**：`PATCH /sync-roots/{syncRootId}` 收到它与
+            当前值**不同**时回 **400 `PARAM_INVALID`**，message 指引去
+            `POST /sync-roots/{syncRootId}/direction`（需 `ConfirmChallenge` 确认流）。
+            **与当前值相同则视为无变更放行**（不报错、不写库）。
+            保留在 schema 里只为「显式拒绝」有可表达的入口 —— 删掉它会让服务端静默忽略该参数
+            （no-op），比明确报错更危险。
         conflictPolicy: { type: string, enum: [keep_both, local_win, cloud_win, manual] }
         deletePolicy: { type: string, enum: [mirror, safe, no_delete] }
         excludeRules: { type: string }
