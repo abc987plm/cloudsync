@@ -133,7 +133,13 @@ func (s *Service) EstimateDelete(ctx context.Context, paths []string, permanent 
 		ent, serr := d.Stat(aggCtx, p)
 		if serr != nil {
 			if model.CodeOf(serr) == model.CodeCloudNotFound {
-				continue // 不存在的路径不影响影响面（执行阶段会报 CLOUD_NOT_FOUND）
+				// 不存在的路径**也计 1 条**：影响面要回答的是"用户一次提交了多少
+				// 个目标"，与它们是否还存在无关。若不计，"51 个已删文件"这种请求
+				// 会静默跳过确认（契约 T03 验收①明确"不存在也算"）。
+				// 字节数无从聚合，不累加（宁少报字节，不少报条目）。
+				imp.Files++
+				imp.noteSample(raw)
+				continue
 			}
 			// 驱动错误：无法证明安全 → Incomplete（强制确认），不整批失败。
 			walkErr = serr

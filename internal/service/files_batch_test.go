@@ -280,13 +280,13 @@ func TestEstimateDelete(t *testing.T) {
 		t.Fatal("聚合不完整时必须强制确认（安全默认）")
 	}
 
-	// ④ 不存在的路径不贡献影响面（也不报错）。
+	// ④ 不存在的路径计 1 条但不计字节（不报错）：影响面回答"提交了多少目标"。
 	imp, err = f.svc.EstimateDelete(ctx, []string{vpath("a1", "no-such-file.bin")}, false)
 	if err != nil {
 		t.Fatalf("聚合不存在路径失败: %v", err)
 	}
-	if imp.Files != 0 || imp.Bytes != 0 || imp.Incomplete {
-		t.Fatalf("不存在路径的影响面应为全零: %+v", imp)
+	if imp.Files != 1 || imp.Bytes != 0 || imp.Incomplete {
+		t.Fatalf("不存在路径应计 1 条 0 字节: %+v", imp)
 	}
 }
 
