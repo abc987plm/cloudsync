@@ -296,6 +296,21 @@ info:
       路径/目录不存在）、`CLOUD_NOT_FOUND`（驱动未知，P1-09 整改后复用此码）。并写明
       **「空 `entries` 不能反推目录不存在」**：mock 的 `List` 只按前缀过滤内存条目、无存在性检查，
       对不存在的目录返回 `entries: []` 而不报 404——只有会真报 404 的驱动（webdav/alist）才有这个信号。
+      ⑪**`CloudEntry.hash` 的措辞更正：它是「内容指纹 / 版本令牌」，不是「内容哈希」**。
+      webdav 驱动给的是 `trimETag(prop.ETag)` + `hashAlgo="etag"`（`client.go:325-326`、
+      上传后补填 `transfer.go:116-119`），而 ETag 在 Apache/mod_dav 一类实现里可能是
+      `mtime-size-inode` 的**元数据摘要**：同一份字节在不同盘上必然不同，改 ACL 也可能变。
+      后果具体——调用方拿它跟自算的 md5 比**永远不相等**；而 `sync/delta/snapshot.go:316`
+      又把它当**版本令牌**用（`base.Hash != e.Hash` 判修改）。同一个字段名混住了两种用法，
+      故描述里写清「做变更检测是正确用法、做完整性校验是错误用法」，`hashAlgo` 取值域补 `etag`，
+      并**故意不写成 `enum`**（驱动可引入新算法，收紧成枚举会让新增驱动违约）。
+      ⑫**两个「写在 schema 里但永不出现」的字段**：`CloudEntry.parentId` 与 `rawAttrs`
+      全仓无任何赋值（`ParentID:` / `RawAttrs:` 零命中），描述里各加一句
+      「当前无任何驱动产出该字段」，避免调用方以为能拿到。
+      ⑬**`entries` 的 `[]` 承诺改成「驱动侧义务」**：`handleListFiles` 是驱动返回值**原样直出、
+      零归一化**（无 `nil → []` 兜底），`&ListResult{}` 会序列化成 `"entries": null`。
+      契约写明「当前 4 个驱动满足、新增驱动必须自己保证、调用方按可能为 null 防御」，
+      **不写成「实现保证」**（那是假的）；handler 侧的 `nil → []` 兜底登记为后续建议项。
       **兼容性**：`items` → `entries` 与元素 schema 更换，对「按旧 `FileList` 写的客户端」是
       **破坏性**的，但那种客户端**本来就取不到数据**（响应里根本没有 `items` 键），
       且 1.x 未发布、无实际受影响客户端——故性质是**更正而非破坏**。
@@ -5384,17 +5399,31 @@ components:
           description: 云端唯一 ID（如百度 `fs_id`、alist 的 file id）。**缺省时不出现**（驱动不提供）
         parentId:
           type: string
-          description: 云端父节点 ID。**缺省时不出现**（驱动不提供）
+          description: |
+            云端父节点 ID。**缺省时不出现**（驱动不提供）。
+            ⚠️ **当前无任何驱动产出该字段**（全仓无 `ParentID:` 赋值），保留只为形状稳定；
+            需要父路径请用请求本身的 `path`，不要依赖本字段。
         hash:
           type: string
           description: |
-            云端内容哈希。**缺省时不出现**：「字段不存在」= 驱动没给哈希，**不是空串**，
-            也**不代表内容校验通过**。目录通常无哈希。
+            **驱动提供的内容指纹 / 版本令牌**——注意它**不是「内容哈希」**，两种用法必须分清：
+            - **正确用法：变更检测**——比对前后两次的值是否相同（同步引擎正是这么用的，
+              `internal/sync/delta/snapshot.go:316` 用 `base.Hash != e.Hash` 判修改）。
+            - **错误用法：完整性校验**——拿它跟自己算的 md5/sha 比，**会永远不相等**。
+            原因：`hashAlgo=etag` 时（webdav 驱动即如此：`client.go:325-326` 取
+            `trimETag(prop.ETag)`、`HashAlgo="etag"`）它可能是 `mtime-size-inode` 之类的
+            **元数据摘要**——同一份字节在不同盘上必然不同，改 ACL 或改 mtime 也可能让它变。
+            **缺省时不出现**：「字段不存在」= 驱动没给，**不是空串**，也**不代表校验通过**。
+            目录通常无此字段。
         hashAlgo:
           type: string
           description: |
-            `hash` 的算法标识（`md5` / `sha1` / `sha256` 等）。**缺省时不出现**；
-            与 `hash` 通常成对出现，但契约不强制——消费方需自行兜底「有 hash 无 algo」。
+            `hash` 的算法 / 来源标识，**必须与 `hash` 一起解读**。已知取值：
+            `etag`（webdav，**不是内容摘要**，见 `hash` 的说明）、
+            `md5` / `sha1` / `sha256`（alist 系按上游提供的哈希类型取第一个可用的）。
+            **缺省时不出现**（= 驱动没给哈希，不是空串）；与 `hash` 通常成对出现，但契约不强制。
+            **故意不写成 `enum`**：驱动可以引入新算法，收紧成枚举会让新增驱动直接违约；
+            消费方按「不认识就当不透明令牌」处理——这也正好是 `hash` 的正确用法。
         isTrashed:
           type: boolean
           description: |
@@ -5408,7 +5437,8 @@ components:
           type: object
           additionalProperties: { type: string }
           description: |
-            驱动私有字段（百度 `fs_id`、阿里云 `file_id` 等）。**缺省时不出现**。
+            驱动私有字段（百度 `fs_id`、阿里云 `file_id` 等）。**缺省时不出现**；
+            ⚠️ **当前无任何驱动产出该字段**（全仓无 `RawAttrs:` 赋值），保留只为形状稳定。
             ⚠️ **上层禁止解读**：键名与含义由驱动自行决定，**不构成契约的一部分**，随时可能增删；
             只有对应驱动的代码可以读它。跨层传递仅用于「原样还回驱动」。
 
@@ -5477,8 +5507,14 @@ components:
         entries:
           type: array
           description: |
-            本页条目。空目录返回 **`[]`，不是 `null`**。元素只有 `name`，
-            完整虚拟路径 = 请求的 `path` + `/` + 条目 `name`。
+            本页条目。元素只有 `name`，完整虚拟路径 = 请求的 `path` + `/` + 条目 `name`。
+
+            **空目录必须是 `[]`，不能是 `null`——这是「驱动侧义务」，不是实现层的保证。**
+            `handleListFiles` 把驱动返回值**原样直出、零归一化**（没有 `nil → []` 兜底），
+            所以任一驱动返回 `&ListResult{}`（`Entries` 为 nil）就会被序列化成 `"entries": null`。
+            当前 4 个驱动都显式 `make(...)` 或返回 `[]CloudEntry{}`，故满足本约定；
+            **新增驱动必须自己保证**。调用方也请按「`entries` 可能为 `null`」防御
+            （`(data.entries || [])`）。契约不把这条写成「实现保证」——那是假的。
           items: { $ref: "#/components/schemas/CloudEntry" }
         nextCursor:
           type: string
