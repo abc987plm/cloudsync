@@ -28,6 +28,7 @@
 1. **主数据源 = 驱动**：每个请求先 `Stat(parent)`（拿 `IsDir`、给出准确的 `CLOUD_NOT_FOUND`/非目录错误），再 `List(parent, Limit=1000)`；**不用 `nodes` 表做主树**。
    `path` 指向文件时 → `400 PARAM_CLOUD_NOT_DIR`（复用 `CodeParamCloudNotDir`，与 `handleDownload` 同口径），不返回空树（空树会被误读成"这个目录是空的"）。
 2. **索引只用于 `cacheState`**：当 `path` 落在某个同步盘（`sync_roots.cloud_rel_path` 最长前缀匹配）内时，对每个子项调用 `SyncStates().Get(rootID, 子项相对盘根的路径)` 取 `cacheState`；查不到 / 不在盘内 → `"uncached"`。不引入任何新 store 方法。
+   **tree 的 `cacheState` 是真实值**（盘内真查 `sync_state`、盘外恒 `uncached` 也是真值，因为盘外不进缓存）；**`/files/search` 的 `items` 没有这个字段**（§8 U8），两处**不共用**"缺字段 → uncached"的兜底逻辑：tree 的 uncached 是"确定没有缓存"，search 的缺字段是"未查"，UI 必须分别渲染。
 3. **`hasChildren`**：
    - `isDir=false` → `false`；
    - `isDir=true` → **恒 `true`**（乐观）。
@@ -85,7 +86,8 @@
 
 **结论**
 
-1. **`trash`**：`driver.Delete(p, DeleteOptions{Trash:true})`；先做能力闸门——`cap.SupportsTrash=false` 时**拒绝整批**（`400 PARAM_INVALID`，msg：「该驱动不支持回收站，请改用 mode=permanent 显式确认永久删除」），**绝不**把 `trash` 静默落到永久删除。
+1. **`trash`**：`driver.Delete(p, DeleteOptions{Trash:true})`；先做能力闸门——`cap.SupportsTrash=false` 时**拒绝整批**，**绝不**把 `trash` 静默落到永久删除。
+   **实现回写（2026-xx 落地核对）**：出口由本文档初版的 `400 PARAM_INVALID` 改为 **`501`**（`unsupportedTo501` + `DRIVER_UNSUPPORTED`，msg：「该驱动不支持回收站，请改用 mode=permanent 显式确认永久删除」），与跨账号 move/copy、配额/诊断的既有 501 口径一致。**这是更好的选择，本文档采纳实现**。契约侧已由第二十二轮回写补齐：`/files/delete` 现声明 **200/400/403/409/501/503**（U11 关闭，见 `docs/openapi.yaml` 该路径的 responses）。闸门位置不变：**在签发挑战之前**，一条都不删。
 2. **`permanent`**：`DeleteOptions{Trash:false}`；挑战里下发 `confirmWord = "永久删除"`（**4 个汉字，无空格，前端原样展示并要求手输**），`reason` = 「将永久删除 N 个条目（M 字节），云端不可恢复」。
 3. **`trash` 的分支说明**：本轮**不复用** `service.DeleteFile`（它内部固定 `Trash:true` 且是单路径、不返回逐条结果），而是在 `files_batch.go` 内新建 `DeleteBatch`，逐条调用驱动；`DeleteFile` 与 `DELETE /files` 的行为零改动。
 4. **部分失败**：`BatchResult.failed[]` 的元素 = **用户提交的那个 path**（不是展开后的每个文件），`code = model.CodeOf(err)`、`msg` 取 `AppError.Msg`；失败不中断后续路径。
@@ -95,7 +97,7 @@
 **理由**
 
 - `trash` 落到永久删除是**不可恢复的静默降级**，比报错严重得多（FR-24 的整个前提是"用户知道后果"）。能力闸门放在最前面，且是在签发挑战**之前**（不接受"先确认再告诉你做不了"）。
-- `confirmWord` 服务端**无法校验**：契约的 request body 只有 `paths` / `mode` / `confirmToken`，没有确认词字段。所以它的定位是"前端必须让用户手输后才发请求"的**UI 协议**，服务端只能保证"下发正确的词"。这一点必须写进契约回写，否则读者会以为服务端校验过（见 §8 U2）。
+- `confirmWord` 的校验边界：**本文档初版判断"服务端无法校验"已被实现推翻**——实现给 body 加了 `confirmWord` 字段并在服务端比对（`validateDeleteConfirmWord`：`permanent` 必填、trim 后必须字面等于「永久删除」；`trash` 忽略该字段不报错）。这比初版方案好，`FR-24` 的手输确认从"UI 协议"升级为"服务端强制"。代价是**契约必须立刻跟上**（body 增 `confirmWord`），否则就是"实现了契约未声明的参数"（§8 U2，已从"建议"升级为"阻塞回写项"）。
 - `BatchResult` 以提交路径为粒度，是因为失败重试由 UI 按 `failed[].path` 重发；若按展开后的文件粒度，重试会重发 `a/b.txt` 这类子路径，语义上用户从未"提交过"它。
 
 **代价与遗留**
@@ -165,6 +167,14 @@
    - **存在性**（`ask`/`skip`/`overwrite` 用）→ `Stat(dst/name)` 精确单点查询，O(1)，不依赖列举；
    - **大小写碰撞**（`rename` 与全部策略都建议做）→ 只能拿到目标目录的**全部** `name_lower` 集合才能判（`Stat("A.txt")` 查不出云端同时存在 `a.txt`），因此必须**翻页到底**，不能只看首页。`mock.List` 单页上限是 `PageMaxLimit=1000`，目标目录 >1000 条时只看首页必然漏判——后果是 Windows 上静默覆盖/丢文件。
      预算 `conflictProbeMaxEntries = 5000`；同一请求内**按目标目录缓存一次**（把 O(N_src × N_dir) 降到 O(N_dir)）。超预算时**fail-closed**：该条 `failed{SYS_INTERNAL, "目标目录条目超过 5000，未能完成大小写碰撞校验"}`——宁可不做，也不放一个可能丢文件的移动过去（登记 §8 U10）。
+     "按目标目录只列举一次"这条有 QA 的护栏用例盯着（3 个 `src` 同一 `dst` → 目标目录 `List` 调用计数增量必须为 1），它专门抓"每条 src 各翻一遍"这种朴素修法。
+
+     **超预算的失败粒度 = 逐条 `failed`（整体仍 200），不是整批 5xx**（QA 已按此写断言，实现者不得改）：
+     - `move`/`copy` 的 `dst` 是**单值**，所以整批所有 `src` 共用同一个目标目录；但"所有条都失败"和"整批拒绝"是两件不同的事：前者由 `failed[]` 表达、后者只能靠状态码。选前者是因为它会**自然落到客户端已有的那条分支**上（"看 `failed[]` 逐条重试"），不需要为它新增一条 5xx 分支。
+     - 契约的 `/files/move` 只声明 400/403/409/503，没有 500；返回 500 会让通用错误 UI 显示"内部错误，请提交诊断包"——这是在报 bug，而事实是"目标目录太大，我们证明不了安全"，属环境事实而非缺陷，重试也不会变好。
+     - 返回 400 更糟：参数完全合法，400 会让前端以为"我请求写错了"。
+     - **顺序要求**：探测必须在**任何驱动写操作之前**完成（`dst` 单值 ⇒ 第一次 `Move` 之前就该知道 capped），否则会出现"前 3 条已移动、第 4 条才发现证明不了"的半执行状态——这是 fail-closed 的关键，不是细节。
+     - 前端**禁止**用 `failed[].msg` 文本匹配来识别这一情形（中文文案会变）；要可编程区分就得走新增错误码流程（§8 新增码须过 `TestCodeTableComplete` 的族-状态约束），别在字符串上做约定。
 5. **`PARAM_CLOUD_NESTED`**：按同步盘归属判定——`src` 属于同步盘 A（`rel_path` 前缀最长匹配 `sync_roots.cloud_rel_path`），而 `dst` 落在**另一个**同步盘 B 的路径内 → 请求级 400。理由：同一文件被两个同步盘管理就是 §9.9 禁止的嵌套语义，reter 到磁盘后会产生双写。复用 `SyncRoots().ListByAccount()` 做前缀匹配（**不复用** `ValidateDirectionForCloudPath`：那是"方向 × 空间只读"校验，管的是另一件事，借用会让人误以为嵌套校验藏在方向里）。
 6. **跨账号**：`src` 与 `dst` 的账号不同（`accountByPath` 解析出的 `Account.ID` 不等）→ **本期请求级拒绝**：`501`（复用 `unsupportedTo501`，错误码仍是 `DRIVER_UNSUPPORTED`），msg「跨账号移动/复制需要 relay 中转引擎（transport/relay 未建），当前版本不支持」。
    理由：`model.TransferRelay` 只有枚举，`transport.Engine.execute` 的 `default` 分支会直接把它判成 `DRIVER_UNSUPPORTED`（`internal/transport/engine.go:496-509`）——**建任务等于建一条立刻 failed 的死任务**，而契约要求"只受理并返回任务 ID"，那就是**假成功**。宁可报明确的不支持，也不给一个永远不动的 `relayTaskIds`。因此本期 `relayTaskIds` 恒为 `[]`（字段保留，形状不变）。
@@ -337,6 +347,10 @@ type TreeNode struct {
 	// 用 false 会让用户看不到可展开的目录（不可恢复），true 只多一次展开请求。
 	HasChildren bool `json:"hasChildren"`
 	// CacheState 仅当条目落在同步盘内时为真实值，否则 "uncached"。
+	//
+	// 注意与 SearchItem 的差异：tree **有**这个字段且值可信（盘内真查 sync_state，
+	// 盘外 uncached 也是真值）；/files/search 的 items **没有**该字段（§8 U8）。
+	// UI 不要把两处统一成"缺字段→uncached"，那会把"未查"显示成"确定没缓存"。
 	CacheState string `json:"cacheState"`
 }
 
@@ -811,6 +825,12 @@ sequenceDiagram
 - **`SupportsCopy=false`**：`mock.Options{Caps: model.Capability{SupportsCopy: false}}`（`Normalize()` 会补齐其余字段）。
 - **断言日志**：`Options{Logger: slog.New(handler)}` 用 `slog` 的 `TextHandler` 写 `bytes.Buffer`，检查 `files.idempotency.missing`（`newHarness` 未传 Logger 时是 `slog.Default()`；本文件可自建 Server 实例或用 `s.opt.Logger` 替换——两条路都在 T05 内实现，不改公共 helper）。
 
+**幂等指纹的构造约定**（实现已按此落地，改一处就会打死确认流）
+
+- 指纹 = `sha256(endpoint || 0x00 || json(canonical))`，其中 `canonical` 是 handler 里**显式构造的匿名结构体**，只含"影响执行结果"的字段：如 `/files/delete` 的 `{paths, mode}`。
+- **不要对解码后的 body 结构体整体 `json.Marshal`**：那会把 `confirmToken`（以及 `confirmWord`）算进指纹 → "首调 403 拿 token → 带 token 重放"变成"同 key 不同 payload" → 409 `SYS_IDEMPOTENCY_CONFLICT`，确认流 100% 打不通。显式 canonical 结构体的另一个好处：以后给 body 加纯展示字段不会把所有历史重放判成冲突。
+- 序列化失败时退回"每次不同"的指纹（等价于本次不幂等），是**安全的降级方向**，不要改成让请求失败。
+
 **其它**
 
 - **本组 5 个端点都不写 `nodes` / `sync_state` 索引**：delete/move/copy 只改云端，索引交给对账收敛（`pending_delete` / 下一轮 poll）。理由：handler 里顺手改索引会与对账的"唯一事实来源"打架，且删除的子树范围在云端执行成功后才知道（部分失败时索引会与云端不一致）。tree/search 只读索引或不读索引。
@@ -825,15 +845,16 @@ sequenceDiagram
 | 编号 | 事项 | 本设计的默认处理 | 建议 |
 | --- | --- | --- | --- |
 | **U1** | openapi `GET /files/tree` 的节点只有 `path/name/hasChildren/cacheState`，**没有 `isDir`**；`depth=2` 的扁平列表无法区分"空目录"和"文件" | 响应里**多返回** `isDir`（兼容性新增，老前端忽略即可） | 回写 openapi：tree 节点补 `isDir`；顺便考虑补 `nextCursor`（本期 tree 单次上限 1000 条） |
-| **U2** | `confirmWord` 服务端**无法校验**（request body 无该字段），只能靠前端"手输后才发请求" | 只下发正确文案，不校验 | 回写 openapi：`/files/delete` body 增 `confirmWord` 字段（`mode=permanent` 时必填），服务端比对；否则 FR-24 的手输确认可被绕过 |
+| **U2** | ~~`confirmWord` 服务端无法校验~~ → **实现已推翻本文档初版判断**：body 增了 `confirmWord`，服务端 `validateDeleteConfirmWord` 真比对（`permanent` 必填且 trim 后须字面等于「永久删除」，`trash` 忽略不报错） | 已按实现记入 §R3 | **升级为阻塞回写项**：`/files/delete` 的 request body 必须声明 `confirmWord`（`mode=permanent` 时必填、枚举/字面值写清），否则等于"实现了契约未声明的参数"，旧客户端/生成式客户端会漏填而被 400。这条不回写，FR-24 的服务端强制等于没有契约依据 |
 | **U3** | 契约的删除触发条件写的是「`paths` 数量 > 50 **或** 合计字节 > 1GB」，未覆盖"1 个目录含 10000 小文件" | 增加「展开条目数 > 50」与「聚合不完整」两个触发条件（契约要求的**超集**） | 回写 openapi 描述，把三个阈值与"`Incomplete` 视同超限"写明，避免 QA 按旧文字判定 |
 | **U4** | `/files/move` 契约把 `SYS_BUSY`（409）列为可能响应 | 本期**不主动产生**（无并发互斥）；仅在驱动返回可判忙错误时透传 | 保持契约不变（"可能"不是"保证"）；M5 若加账号级受控并发再补 |
 | **U5** | SDD §7.1 的幂等表语义是"重放原样返回首次响应"，含失败响应；本设计**只缓存 2xx** | 失败不缓存（否则弱网重试永远拿到同一个失败） | 回写 SDD：明确"仅成功响应入表"，或保留 DB 表语义、内存实现标注为差异（二选一，别两处口径不同） |
 | **U6** | 跨账号 move/copy 的 `relayTaskIds` 在 relay 引擎建好前无实现 | 请求级 501（`unsupportedTo501` + `DRIVER_UNSUPPORTED`），`relayTaskIds` 恒 `[]` | 回写 openapi 描述：注明"跨账号需 M5 relay 引擎，当前返回 501"（避免读者以为已支持） |
 | **U7** | `copy` 的 `degraded`（下载→上传降级）本期未实现 | `SupportsCopy=false` → 逐条 `DRIVER_UNSUPPORTED`，`degraded=false` | 同上：契约描述补"当前未实现降级" |
-| **U8** | openapi `/files/search` 的 `items` 声明 `$ref: FileEntry`，实现返回的是 **Node 形状**（`SearchItem` 内嵌 `Node` 再遮蔽 `path`）：缺 10 个字段（`mtimeLocal/syncState/transferState/progress/cacheState/cachedBytes/pinExpireAt/versionSeq/errorCode/errorDetail`）、多 3 个（`createdAt/updatedAt/hashAlgo`）。同类的历史遗留还有 `GET /files` 声明 `FileList`、实际返回 `{entries,nextCursor,hasMore}`——**不是本轮引入，别算到 files 组账上**（QA 已用测试固定实现口径） | 保持实现（Node 形状）；**不补** `syncState`/`cacheState`：搜索走纯索引投影，5000 条逐条 JOIN `sync_state` 会打爆 FR-28 的 P95<300ms。UI 侧缓存徽标对搜索结果显示"未知"，不得伪造 | 回写 openapi：新增 `SearchItem` schema（Node 字段 + `path` 覆盖 + `maxResults` 语义），把 `items` 从 `FileEntry` 改过来；若要缓存徽标，另开"搜索结果富化"需求（M5，配 FTS5 一起做批量 JOIN）。`GET /files`→`FileList` 的同类问题单列一张历史遗留票，别混进本轮 |
-| **U9** | `PARAM_CASE_COLLISION` 在 `/files/move` 契约里列在 **`400` 描述**，但设计 §R5.4 与实现都是「该条 `failed{PARAM_CASE_COLLISION}`、整体 200」（批量里其它路径必须继续成功） | 按 200 + `failed[]`（语义正确：它是执行期事实，不是请求非法） | 回写 openapi：从 `400` 描述摘掉 `PARAM_CASE_COLLISION`，挪到 200 的 `BatchResult.failed[].code` 说明里。**这是"400 与逐条 failed 混用"的典型症状**——同一错误码不能既是整批拒绝又是单条失败，否则前端无法区分"整批没执行"和"3 条成功 1 条失败" |
+| **U8** | openapi `/files/search` 的 `items` 声明 `$ref: FileEntry`，实现返回的是 **Node 形状**（`SearchItem` 内嵌 `Node` 再遮蔽 `path`）：缺 10 个字段（`mtimeLocal/syncState/transferState/progress/cacheState/cachedBytes/pinExpireAt/versionSeq/errorCode/errorDetail`）、多 3 个（`createdAt/updatedAt/hashAlgo`）。同类的历史遗留还有 `GET /files` 声明 `FileList`、实际返回 `{entries,nextCursor,hasMore}`——**不是本轮引入，别算到 files 组账上**（QA 已用测试固定实现口径） | 保持实现（Node 形状）；**不补** `syncState`/`cacheState`：搜索走纯索引投影，5000 条逐条 JOIN `sync_state` 会打爆 FR-28 的 P95<300ms。UI 侧缓存徽标对搜索结果显示"未知"，不得伪造。**注意与 tree 的区别**：`/files/tree` 的 `cacheState` 是**真实值**（盘内点查 `sync_state`、盘外 uncached 亦为真），只有 search **没有**该字段——两者的兜底逻辑不可复用，否则"未查"会被渲染成"确定没缓存" | 回写 openapi：新增 `SearchItem` schema（Node 字段 + `path` 覆盖 + `maxResults` 语义），把 `items` 从 `FileEntry` 改过来；若要缓存徽标，另开"搜索结果富化"需求（M5，配 FTS5 一起做批量 JOIN）。`GET /files`→`FileList` 的同类问题单列一张历史遗留票，别混进本轮 |
+| **U9** | `PARAM_CASE_COLLISION` 在 `/files/move` 契约里列在 **`400` 描述**，但设计 §R5.4 与实现都是「该条 `failed{PARAM_CASE_COLLISION}`、整体 200」（批量里其它路径必须继续成功） | 按 200 + `failed[]`（语义正确：它是执行期事实，不是请求非法） | 回写 openapi：从 `400` 描述摘掉 `PARAM_CASE_COLLISION`，挪到 200 的 `BatchResult.failed[].code` 说明里。**这是"400 与逐条 failed 混用"的典型症状**——同一错误码不能既是整批拒绝又是单条失败，否则前端无法区分"整批没执行"和"3 条成功 1 条失败"。**回写时必须逐码标注粒度**：同一段 `400` 描述里还躺着 `PARAM_CLOUD_NOT_DIR`（这条确实是**整批 400**，请求指向了文件不是目录），而 `PARAM_CASE_COLLISION` 是**逐条 failed**（`failed[].path` = 用户提交的那个 path，不是展开后的文件）；两个码并排出现最容易被前端当成同一语义处理 |
 | **U10** | **源码缺陷（不是文档问题）**：`internal/service/files_batch.go:683` `listNameMap` 只 `List` 首页、不翻页 → 目标目录 >1000 条（`PageMaxLimit`）时大小写碰撞**漏判**，Windows 落盘会静默覆盖/丢文件 | 设计口径已在 §R5.4 收紧为"翻页到底 + 5000 条预算 + 超限 fail-closed + 按目录缓存一次" | **必须修，不接受文档化绕过**：把它写成"仅前 1000 条有效"等于把丢文件风险写进契约。修法：循环到 `HasMore=false` 或预算耗尽；超预算 fail-closed（`failed{SYS_INTERNAL, ...}` + 日志 `files.conflict.probe_capped`）；同一请求内按目标目录缓存 map。QA 的用例（>1000 条目标目录 + 仅大小写不同同名）应作为回归测试保留 |
+| **U11** | `/files/delete` 契约的响应集合是 **200/403/409/503**，但实现用 `501` 表达"驱动不支持回收站"（`trash` 闸门）、用 `400 PARAM_INVALID` 表达"`confirmWord` 缺失/不匹配"——**两个状态码都不在契约声明里**；`/files/move`、`/files/copy` 的 501（跨账号，见 U6）同理 | 采纳实现：能力缺口一律走 `501`（`unsupportedTo501` 口径，与配额/诊断一致），参数问题走 `400` | 回写 openapi（**第二十二轮已完成，U11 关闭**）：`/files/delete` 响应已补 `400`（`PARAM_INVALID`：`mode` 非法 / `paths` 空 / `confirmWord` 缺失或不匹配）与 `501`（`DRIVER_UNSUPPORTED`：驱动不支持回收站）；move/copy 已补 `501`（跨账号 relay 未实现）。**501 不是 5xx 泛化**，它专指"服务端不支持该请求且重试无用"，与 U6 同一口径，别写成 503 |
 
 ---
 
