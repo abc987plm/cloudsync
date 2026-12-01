@@ -68,6 +68,7 @@
 | `sample` | 展开顺序的**前 5 条路径**（`batchSampleLimit=5`，与 `challengeSampleLimit` 同值），文件优先，含目录自身时目录在前 |
 | 触发条件 | `len(paths) > 50` **或** `impact.files > 50` **或** `impact.bytes > 1GB` **或** `impact.Incomplete` |
 | `bytes=0` 的含义 | 沿用契约「0 = 未知/未聚合」；`Incomplete=true` 时强制给 0 并强制确认 |
+| 令牌绑定（`deleteTokenOf`） | 摘要 = `mode \| pathsDigest \| Files \| Bytes \| Incomplete \| ExpandedDigest`。`pathsDigest` = 提交路径集**排序后**拼接（顺序无关）；`ExpandedDigest` = 展开后完整条目集排序摘要；`Sample` **不进**摘要（只取 5 条且列举顺序敏感，进去会让正常重放无谓 409） |
 
 **理由**
 
@@ -81,6 +82,8 @@
 - 聚合是 O(子树规模) 的驱动调用：删一个 2 万文件的目录要分页 `List` 20+ 次，5s 预算内可能拿不全 → `Incomplete=true`，用户看到"影响面未完全聚合"仍可继续（安全但信息少）。
 - 首调（403）与重放（校验 token）**各聚合一次**，加上真正删除，最坏 3 次遍历。可接受（危险操作低频），已用 5s 预算封顶。
 - 索引加速（`rel_path` 前缀 `SUM(size)`）作为 M5 优化项预留；`nodes.rel_path` 上没有可用索引（`idx_nodes_path` 是 `(account_id, rel_path_hash)`），现在做只会引入"索引过期导致漏报"的新风险。
+- **`Incomplete=true` 时令牌只绑定了"预算内那部分"展开集**：预算外的子项发生变化不会让令牌失效，也就是说超预算目录的确认仍是**按规模**、不是**按内容**。彻底闭合只有一条路——"超预算即判 STALE，要求用户改用更小的路径集"，代价是超大目录**彻底无法批量删除**（用户只能拆成多次小批，每次都重新确认）。这是产品取舍，已裁决**不修**（§8 U12），与 `bytes=0` 的语义并列记在这里，别让后来人以为绑了 `ExpandedDigest` 就 100% 按内容确认了。
+- 已封堵的脆弱点（回归基线）：`ExpandedDigest` 让"等量替换"（删 1 个 1 字节文件、再从别处复制进 1 个 1 字节文件，`Files`/`Bytes` 都不变）从"可复用旧令牌"变成 **409 `SYS_CONFIRM_STALE`**；QA 的 `TestQA_DeleteTokenBindsExpandedSet` 同时给了正向对照（重新取令牌、不变更直接重放 → 200），保证"同一集合摘要稳定、不会因列举顺序抖动误判"。
 
 ### R3 `delete` 的 `mode` 语义
 
@@ -831,6 +834,16 @@ sequenceDiagram
 - **不要对解码后的 body 结构体整体 `json.Marshal`**：那会把 `confirmToken`（以及 `confirmWord`）算进指纹 → "首调 403 拿 token → 带 token 重放"变成"同 key 不同 payload" → 409 `SYS_IDEMPOTENCY_CONFLICT`，确认流 100% 打不通。显式 canonical 结构体的另一个好处：以后给 body 加纯展示字段不会把所有历史重放判成冲突。
 - 序列化失败时退回"每次不同"的指纹（等价于本次不幂等），是**安全的降级方向**，不要改成让请求失败。
 
+**危险操作令牌的构造约定**（`deleteTokenOf`，与幂等指纹是**两件事**，别抄错）
+
+- 定位不同：幂等指纹回答"这是不是同一个请求"（含 endpoint，载荷相同即重放）；确认令牌回答"这次影响面还是用户确认过的那个吗"（**不含 endpoint**，含影响面）。
+- 摘要输入：`mode | pathsDigest | Files | Bytes | Incomplete | ExpandedDigest`，六项**缺一不可**：
+  - `mode`：`trash` 的令牌不能拿来执行 `permanent`（后果不同）；
+  - `pathsDigest`：提交路径集**排序后**拼接，保证"同集合不同顺序"仍同令牌，同时挡住"确认 A 集合、重放删 B 集合"（只放 `Files`/`Bytes` 时，两组等量不同路径会撞成同一令牌）；
+  - `ExpandedDigest`：展开后**完整条目集**排序摘要，挡住"等量替换"（计数与字节都不变，但内容换了）；
+  - `Sample` **不进**摘要：只取 5 条、且跟着列举顺序变，进来会让正常重放被无谓打断成 409。
+- 摘要**必须不含** `confirmToken` / `confirmWord` 本身（否则自己吃自己），也不含 `Idempotency-Key`。
+
 **其它**
 
 - **本组 5 个端点都不写 `nodes` / `sync_state` 索引**：delete/move/copy 只改云端，索引交给对账收敛（`pending_delete` / 下一轮 poll）。理由：handler 里顺手改索引会与对账的"唯一事实来源"打架，且删除的子树范围在云端执行成功后才知道（部分失败时索引会与云端不一致）。tree/search 只读索引或不读索引。
@@ -853,7 +866,8 @@ sequenceDiagram
 | **U7** | `copy` 的 `degraded`（下载→上传降级）本期未实现 | `SupportsCopy=false` → 逐条 `DRIVER_UNSUPPORTED`，`degraded=false` | 同上：契约描述补"当前未实现降级" |
 | **U8** | openapi `/files/search` 的 `items` 声明 `$ref: FileEntry`，实现返回的是 **Node 形状**（`SearchItem` 内嵌 `Node` 再遮蔽 `path`）：缺 10 个字段（`mtimeLocal/syncState/transferState/progress/cacheState/cachedBytes/pinExpireAt/versionSeq/errorCode/errorDetail`）、多 3 个（`createdAt/updatedAt/hashAlgo`）。同类的历史遗留还有 `GET /files` 声明 `FileList`、实际返回 `{entries,nextCursor,hasMore}`——**不是本轮引入，别算到 files 组账上**（QA 已用测试固定实现口径） | 保持实现（Node 形状）；**不补** `syncState`/`cacheState`：搜索走纯索引投影，5000 条逐条 JOIN `sync_state` 会打爆 FR-28 的 P95<300ms。UI 侧缓存徽标对搜索结果显示"未知"，不得伪造。**注意与 tree 的区别**：`/files/tree` 的 `cacheState` 是**真实值**（盘内点查 `sync_state`、盘外 uncached 亦为真），只有 search **没有**该字段——两者的兜底逻辑不可复用，否则"未查"会被渲染成"确定没缓存" | 回写 openapi：新增 `SearchItem` schema（Node 字段 + `path` 覆盖 + `maxResults` 语义），把 `items` 从 `FileEntry` 改过来；若要缓存徽标，另开"搜索结果富化"需求（M5，配 FTS5 一起做批量 JOIN）。`GET /files`→`FileList` 的同类问题单列一张历史遗留票，别混进本轮 |
 | **U9** | `PARAM_CASE_COLLISION` 在 `/files/move` 契约里列在 **`400` 描述**，但设计 §R5.4 与实现都是「该条 `failed{PARAM_CASE_COLLISION}`、整体 200」（批量里其它路径必须继续成功） | 按 200 + `failed[]`（语义正确：它是执行期事实，不是请求非法） | 回写 openapi：从 `400` 描述摘掉 `PARAM_CASE_COLLISION`，挪到 200 的 `BatchResult.failed[].code` 说明里。**这是"400 与逐条 failed 混用"的典型症状**——同一错误码不能既是整批拒绝又是单条失败，否则前端无法区分"整批没执行"和"3 条成功 1 条失败"。**回写时必须逐码标注粒度**：同一段 `400` 描述里还躺着 `PARAM_CLOUD_NOT_DIR`（这条确实是**整批 400**，请求指向了文件不是目录），而 `PARAM_CASE_COLLISION` 是**逐条 failed**（`failed[].path` = 用户提交的那个 path，不是展开后的文件）；两个码并排出现最容易被前端当成同一语义处理 |
-| **U10** | **源码缺陷（不是文档问题）**：`internal/service/files_batch.go:683` `listNameMap` 只 `List` 首页、不翻页 → 目标目录 >1000 条（`PageMaxLimit`）时大小写碰撞**漏判**，Windows 落盘会静默覆盖/丢文件 | 设计口径已在 §R5.4 收紧为"翻页到底 + 5000 条预算 + 超限 fail-closed + 按目录缓存一次" | **必须修，不接受文档化绕过**：把它写成"仅前 1000 条有效"等于把丢文件风险写进契约。修法：循环到 `HasMore=false` 或预算耗尽；超预算 fail-closed（`failed{SYS_INTERNAL, ...}` + 日志 `files.conflict.probe_capped`）；同一请求内按目标目录缓存 map。QA 的用例（>1000 条目标目录 + 仅大小写不同同名）应作为回归测试保留 |
+| **U10** | **源码缺陷（不是文档问题）**：`internal/service/files_batch.go` 的 `listNameMap` 只 `List` 首页、不翻页 → 目标目录 >1000 条（`PageMaxLimit`）时大小写碰撞**漏判**，Windows 落盘会静默覆盖/丢文件 | 设计口径已在 §R5.4 收紧为"翻页到底 + 5000 条预算 + 超限 fail-closed + 按目录缓存一次" | **已修复并验收（`0883e9f`）**：`probeDirNames` 按 `HasMore` 翻页、`conflictProbeMaxEntries=5000` 累计预算、游标不前进也判 capped；`probeFor` 按目标目录缓存一次；`relocateBatch` 在**任何写操作之前**判 capped（整批逐条 `failed{SYS_INTERNAL}`、整体 200）；存在性仍走 `Stat`、未被列举结果耦合。QA 四条全过（1001 条翻页命中、3 src 只 `List` 1 次、5001 条时 `Move` 调用 0 次、`overwrite` 在大目录上仍可覆盖普通文件） |
+| **U12** | **已知边界（已裁决不修）**：`Incomplete=true`（超 5000 条 / 5s 预算）时，删除令牌的 `ExpandedDigest` 只覆盖**预算内**那部分展开集，预算外子项变化**不会**触发 409 → 超预算目录的确认是"按规模"而非"按内容" | 保留现状，并在 §R2 代价里与 `bytes=0` 并列写明；UI/文档不得宣称"任何内容变化都会失效" | 不改代码。**唯一彻底闭合方案**是"超预算即判 STALE、要求改用更小路径集"，代价是超大目录**彻底无法批量删**（用户只能拆小批、每批重新确认）——这是产品取舍，若产品侧愿意接受该代价再改判据。若将来接 FTS5/索引聚合能把预算提到 10 万级，这条边界的影响会自然收窄 |
 | **U11** | （**回写前**）契约 `/files/delete` 的响应集合为 **200/403/409/503**，而实现用 `501` 表达"驱动不支持回收站"（`trash` 闸门）、用 `400 PARAM_INVALID` 表达"`confirmWord` 缺失/不匹配"——这两个状态码当时都不在契约声明里；`/files/move`、`/files/copy` 的 501（跨账号，见 U6）同理。**回写后本行的现状描述已不成立，保留仅为记录当初的差异** | 采纳实现：能力缺口一律走 `501`（`unsupportedTo501` 口径，与配额/诊断一致），参数问题走 `400` | 回写 openapi（**第二十二轮已完成，U11 关闭**）：`/files/delete` 响应已补 `400`（`PARAM_INVALID`：`mode` 非法 / `paths` 空 / `confirmWord` 缺失或不匹配）与 `501`（`DRIVER_UNSUPPORTED`：驱动不支持回收站）；move/copy 已补 `501`（跨账号 relay 未实现）。**501 不是 5xx 泛化**，它专指"服务端不支持该请求且重试无用"，与 U6 同一口径，别写成 503 |
 
 ---
