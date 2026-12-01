@@ -131,6 +131,9 @@ type Server struct {
 	// TTL 10 分钟（见 confirm.go）；map 由 issueDirectionChallenge 惰性初始化。
 	chMu       sync.Mutex
 	challenges map[string]challengeEntry
+	// 幂等表（M3 批量写端点）：内存态、24h TTL、带端点前缀（见 idempotency.go）。
+	// 惰性初始化（不改 New 的签名，也让"直构造 Server"的测试照常工作）。
+	idem *idempotencyTable
 	// 诊断限流（B6）：accountID → 上次诊断时刻。诊断会真实请求云端，
 	// 不做限流会把账号推进风控名单（见 handlers_account_ops.go）。
 	diagMu   sync.Mutex
@@ -215,6 +218,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+prefix+"/files/mkdir", s.handleMkdir)
 	mux.HandleFunc("POST "+prefix+"/files/rename", s.handleRename)
 	mux.HandleFunc("DELETE "+prefix+"/files", s.handleDeleteFile)
+	// M3 批量与检索（增量设计 §3）：tree 走驱动、search 走索引、delete/move/copy 是批量写。
+	mux.HandleFunc("GET "+prefix+"/files/tree", s.handleFilesTree)
+	mux.HandleFunc("POST "+prefix+"/files/delete", s.handleBatchDelete)
+	// T04 补：/files/move、/files/copy、/files/search（见 handlers_files_move.go / search.go）
 	// 事件（SSE 实时推送）
 	mux.HandleFunc("GET "+prefix+"/events", s.handleEvents)
 	// 传输
