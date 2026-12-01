@@ -11,17 +11,48 @@ import (
 	"time"
 )
 
-// TestHeavyMigrationMatrixV4toV5 验收③的量级证明：
+// TestHeavyMigrationMatrixV4toLatest 验收③的量级证明：
 // v4 库灌入 2000 账号 + 200 万 nodes（accounts/nodes 两表都到量级），
-// 4→5 迁移（加列 + 建索引 + 全表回填 + root 空间补录）必须在 60s 预算内完成。
+// 然后迁移到**最新版本**（当前 v7），必须在预算内完成。
 //
-// 运行：go test ./internal/store/sqlite/ -tags heavy -run TestHeavyMigrationMatrix -v
-func TestHeavyMigrationMatrixV4toV5(t *testing.T) {
+// 为什么名字是 "toLatest" 而不是 "V4toV5"：`Migrate()` 的语义是"跑到最新"，
+// 写死终点会让用例名与注释在每次新增迁移后变成假话（这条用例曾长期写
+// "4→5" 而实际早就在跑 4→6）。终点用版本号表达必然过期，用"最新"才稳定。
+//
+// 这一段迁移路径实际包含三步（不是"一次迁移"）：
+//   - v5：加列 + 空间索引 + 全表回填（nodes.space_id）+ root 空间补录；
+//   - v6：protocol_events 建表（审计时间线）；
+//   - v7：`CREATE INDEX idx_nodes_search ON nodes (name_lower)`——搜索索引，
+//     见 migrations/0007_nodes_search_index.sql。
+//
+// 运行：go test ./internal/store/sqlite/ -tags heavy -run TestHeavyMigrationMatrixV4toLatest -v
+func TestHeavyMigrationMatrixV4toLatest(t *testing.T) {
 	const (
 		nodeTotal = 2_000_000
 		accTotal  = 2_000
 		batch     = 20_000
-		budget    = 60 * time.Second
+		// budget 的 30s 增量从哪来（旧值 60s，标定于"只有 v4→v5"的年代）：
+		//
+		// 实测基线（本机，2000 账号 + 200 万 nodes 的同一份造数，逐步单独计时）：
+		//
+		//	v5 加列+空间索引+全表回填+root 补录   57.6s   ← 大头，O(N) 全表 UPDATE
+		//	v6 protocol_events 建表               2.4ms   ← 空表，可忽略
+		//	v7 CREATE INDEX idx_nodes_search      5.0s    ← O(N log N) 排序+落页
+		//
+		// 合计 v4→v6 = 57.6s、v4→v7 ≈ 62.6s；`Migrate()` 端到端两次实测：
+		// 1m6.5s（机器空闲）与 1m26.5s（本机同时跑其它重型任务时，造数也从
+		// 4m17s 涨到 6m52s）——**这条用例对机器负载敏感约 ±30%**，差额的约 4s
+		// 是迁移前的整库备份拷贝 + pragma 开销，不在 applyMigration 内。
+		//
+		// 所以：**旧 60s 预算在 v7 之前就已经贴着线**（57.6s），v7 只是把它推过界。
+		// 这说明超预算的主因是"预算没跟上迁移步数"，而不是 v7 索引太慢；把预算
+		// 重标到 90s 是对齐步数，不是掩盖劣化——任何一步出现数量级退化仍会失败。
+		// 注意 90s 在满载时只有约 3.5s 余量（见上 1m26.5s），若它开始偶发失败，
+		// 先怀疑机器负载而不是代码劣化，必要时把预算再抬到 150s。
+		//
+		// 这是**测试预算的重标定，不是产品指标**：SRS 只有 NFR-53「升级不丢配置」，
+		// 对迁移耗时没有硬约束。
+		budget = 90 * time.Second
 	)
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "heavy-matrix.db")
@@ -108,19 +139,20 @@ func TestHeavyMigrationMatrixV4toV5(t *testing.T) {
 	seedDur := time.Since(seedStart)
 	t.Logf("灌入完成：%d 账号 + %d 节点，耗时 %s", accTotal, nodeTotal, seedDur)
 
-	// ③ 迁移 4→5 并计时（含迁移前自动备份）。
+	// ③ 迁移 v4 → 最新（当前 v7）并计时（含迁移前自动备份）。
 	migStart := time.Now()
 	from, err := Migrate(ctx, raw, path, slog.Default())
 	migDur := time.Since(migStart)
 	if err != nil {
-		t.Fatalf("v4→v5 迁移失败: %v", err)
+		t.Fatalf("v4→最新 迁移失败: %v", err)
 	}
 	if from != 4 {
 		t.Fatalf("迁移起点应为 4，实际 %d", from)
 	}
-	t.Logf("迁移 4→5 耗时: %s（预算 %s）", migDur, budget)
+	t.Logf("迁移 v4→v%d 耗时: %s（预算 %s）", SupportedUserVersion(), migDur, budget)
 	if migDur > budget {
-		t.Fatalf("迁移耗时 %s 超过 60s 预算", migDur)
+		t.Fatalf("迁移耗时 %s 超过 %s 预算（v4→v%d：v5 回填 + v6 建表 + v7 大表建索引）",
+			migDur, budget, SupportedUserVersion())
 	}
 
 	// ④ 结果校验：版本、回填覆盖、root 空间补录、新索引存在。
