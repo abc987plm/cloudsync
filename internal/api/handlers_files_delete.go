@@ -16,6 +16,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -186,13 +187,13 @@ func deleteConfirmReason(mode string, imp *service.DeleteImpact) string {
 	b.WriteString("将")
 	b.WriteString(verb)
 	b.WriteString(" ")
-	b.WriteString(itoa64(imp.Files))
+	b.WriteString(strconv.FormatInt(imp.Files, 10))
 	b.WriteString(" 个条目")
 	if imp.Incomplete {
 		b.WriteString("（影响面未完全聚合，可能更多）")
 	} else if imp.Bytes > 0 {
 		b.WriteString("（")
-		b.WriteString(itoa64(imp.Bytes))
+		b.WriteString(strconv.FormatInt(imp.Bytes, 10))
 		b.WriteString(" 字节）")
 	}
 	if len(imp.Sample) > 0 {
@@ -219,27 +220,4 @@ func validateDeleteConfirmWord(mode, word string) error {
 		return model.E(model.CodeParamInvalid, "确认词不匹配（应为：%s）", permanentDeleteConfirmWord)
 	}
 	return nil
-}
-
-// itoa64 是 int64 转十进制（避免为一处格式化引入 strconv 的调用噪音）。
-func itoa64(n int64) string {
-	if n == 0 {
-		return "0"
-	}
-	neg := n < 0
-	if neg {
-		n = -n
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
 }

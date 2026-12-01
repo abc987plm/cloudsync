@@ -117,7 +117,6 @@ func (s *Service) EstimateDelete(ctx context.Context, paths []string, permanent 
 	aggCtx, cancel := context.WithTimeout(ctx, deleteAggregateTimeout)
 	defer cancel()
 
-	var walkErr error
 	for _, raw := range kept {
 		if imp.Incomplete {
 			break
@@ -142,7 +141,9 @@ func (s *Service) EstimateDelete(ctx context.Context, paths []string, permanent 
 				continue
 			}
 			// 驱动错误：无法证明安全 → Incomplete（强制确认），不整批失败。
-			walkErr = serr
+			// 不在这里回传具体错误：影响面的契约形状只有 files/bytes/sample/
+			// incomplete 四项，多一个错误字段会改契约；原因由 API 层按
+			// Incomplete 记 files.delete.aggregate_incomplete 警告。
 			imp.Incomplete = true
 			break
 		}
@@ -150,7 +151,8 @@ func (s *Service) EstimateDelete(ctx context.Context, paths []string, permanent 
 		imp.noteSample(raw)
 		if ent.IsDir {
 			if werr := s.aggregateDir(aggCtx, d, p, imp); werr != nil {
-				walkErr = werr
+				// aggregateDir 内部已把 Incomplete 置位（超预算/超时/驱动错误），
+				// 这里只需停止遍历——继续聚合只会拿到更多不可信数字。
 				break
 			}
 			continue
@@ -160,14 +162,12 @@ func (s *Service) EstimateDelete(ctx context.Context, paths []string, permanent 
 	if aggCtx.Err() != nil {
 		// 超时或调用方取消：预算内没算完，同样按"不可证明安全"处理。
 		imp.Incomplete = true
-		walkErr = aggCtx.Err()
 	}
 	if imp.Incomplete {
 		// 契约里 bytes=0 的语义是"未知/未聚合"。不完整的聚合数字比 0 更危险：
 		// 用户会看着一个偏小的字节数点确认。
 		imp.Bytes = 0
 	}
-	_ = walkErr // 具体原因由 API 层按 Incomplete 记日志（files.delete.aggregate_incomplete）
 	return imp, nil
 }
 

@@ -103,20 +103,6 @@ func NormalizeDeletePaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
-// RelocateTargets 是 move/copy **请求级**校验的结果。
-type RelocateTargets struct {
-	// Srcs 是解析后的源路径（顺序与用户提交一致）。
-	Srcs []model.CloudPath
-	// Dst 是解析后的目标目录。
-	Dst model.CloudPath
-	// CrossAccount 为 true 表示 src 与 dst 不属于同一账号。
-	//
-	// 本期该情形在请求级被拒绝（501，见 MoveBatch），但判定本身放在这里：
-	// 它是纯函数，能被表驱动单测覆盖，且未来 relay 引擎就绪后只需删掉
-	// "拒绝"那一步，判定逻辑不用重写。
-	CrossAccount bool
-}
-
 // ClassifyTargets 做 move/copy 的请求级校验（任一不合法 → 整批拒绝，无副作用）。
 //
 // accountIDs 是"别名 → 账号 ID"的映射（由调用方查库后传入，保持本函数无 IO）；
@@ -127,10 +113,10 @@ type RelocateTargets struct {
 //  2. `PARAM_MOVE_INTO_SELF`：src 与 dst 互为祖先（**双向**都拒——dst 是 src 的
 //     祖先时执行会造出环，或得到"移到自己所在目录"的空操作）；
 //  3. `PARAM_CLOUD_NESTED`：src 在同步盘 A 内、dst 落在同步盘 B 内（同账号）。
-//     同一文件被两个同步盘管理就是嵌套语义，reter 到磁盘后会产生双写。
+//     同一文件被两个同步盘管理就是嵌套语义，落到磁盘后会产生双写。
 //
-// 跨账号不在本函数里报错，只置 CrossAccount——它的响应码（501）属于
-// "能力不支持"而非"请求非法"，由服务层决定。
+// 跨账号不在这里报错（直接放行），由服务层按"能力不支持"返回 501 DRIVER_UNSUPPORTED：
+// 请求本身合法，缺的是 relay 中转能力，400 会被前端当成参数错误。
 func ClassifyTargets(kind RelocateKind, srcs []model.CloudPath, dst model.CloudPath,
 	accountIDs map[string]string, roots []model.SyncRoot) error {
 	if kind != RelocateMove && kind != RelocateCopy {
