@@ -276,6 +276,18 @@ info:
       状态的唯一出口是 **`GET /sync-entries`**（`SyncEntry.state` / `cacheState`）。本轮把
       `SearchItem` 与 `/files/search` 的两处同源错误说明一并改指向（#23 是已批准条目，
       更正留在 CONTRACT-DELTA #24 里留痕，不悄悄改 #23）。
+      ⑨**补 `GET /files` 的错误面（本轮唯一新增响应声明；同属「契约集合与实现不符」）**：
+      该端点此前只声明 200 / 404 / 502，实际**能发生而没声明**的有两个——
+      **400 `PARAM_INVALID`**（`path` 缺失/为空，`requirePath`；对照组 `/files/stat`、
+      `/files/tree`、`/files/search` 三处都声明了 400，只有 `/files` 漏了）与
+      **503 `DRIVER_PANIC` / `DRIVER_PANIC_DISABLED`**（驱动实例在注册时统一被 `Guard` 包装，
+      `List` 与 `Stat` 走完全相同的 `Breaker.Allow()` + `SafeCall` 链路，`/files/stat` 声明了 503，
+      `/files` 却没写）。**同时写清 503 与 500 的分工，防止下一个人拿 recoverMiddleware 当依据**：
+      503 = 驱动 panic 被 `SafeCall` 隔离 / 熔断中（**契约面，要声明**）；500 `SYS_INTERNAL` =
+      逃出驱动包装层的 handler panic 兜底（**我们自己代码的 bug，不声明**——`/files` 系的 500 面
+      只有 `/files/upload` 的流式场景）。另在 400 描述里写明：`sort`/`order`/`state`/`type`
+      **传非法取值也不报错**（压根没解析），`limit` 越界/非数字**静默钳制**——
+      **本端点没有「枚举非法」「越界」这类 400 面**。
       **兼容性**：`items` → `entries` 与元素 schema 更换，对「按旧 `FileList` 写的客户端」是
       **破坏性**的，但那种客户端**本来就取不到数据**（响应里根本没有 `items` 键），
       且 1.x 未发布、无实际受影响客户端——故性质是**更正而非破坏**。
@@ -1283,6 +1295,13 @@ paths:
             **没有 `parentWritable`**：本端点不返回该字段（旧契约声明它，但从未有任何实现产出）。
             本端点**不走本地索引、直接读驱动**（M1 无索引缓存层），所以不能用于离线浏览——
             驱动不可达即 502。
+
+            **503 与 500 不是一回事（不要互相替代）**：驱动实例在注册时统一被 `Guard` 包装，
+            `List` 与其他驱动调用一样经 `Breaker.Allow()` + `SafeCall`，所以驱动 panic 会被隔离成
+            **`DRIVER_PANIC`(503)**、熔断中是 **`DRIVER_PANIC_DISABLED`(503)**，两者都是**契约面**、
+            本端点**已声明**。而 `recoverMiddleware` 兜住的是「逃出驱动包装层的 handler panic」，
+            回 **`SYS_INTERNAL`(500)**——那是**我们自己代码的 bug**，不是调用方能处理的语义，
+            **本端点不声明 500**（`/files` 系的 500 面只有 `/files/upload` 的流式上传场景）。
           content:
             application/json:
               schema:
@@ -1291,8 +1310,17 @@ paths:
                   - type: object
                     properties:
                       data: { $ref: "#/components/schemas/FileList" }
+        "400":
+          description: |
+            `PARAM_INVALID`：**`path` 缺失或为空**（`requirePath`）——**只有 `path` 会触发 400**。
+            四个被忽略的参数**传非法取值也不报错**：`sort=foo`、`order=up`、`state=bogus`、
+            `type=xyz` **一律静默忽略**（当前根本没解析它们，见上方参数说明的 ⚠️ 标注），
+            本端点**没有**「枚举取值非法」这条 400 面。`limit` 同理：`0` / 负数 / 非数字 →
+            **静默回落默认值 200**，`>1000` → **静默取 1000**，**都不报 400**
+            （尽管共享参数 `Limit` 声明了 `minimum: 1, maximum: 1000`）。
         "404": { $ref: "#/components/responses/NotFound" }
         "502": { $ref: "#/components/responses/UpstreamError" }
+        "503": { $ref: "#/components/responses/DriverPanic" }
     delete:
       tags: [files]
       summary: 删除单个文件/目录（⚠️ 成功返回 **204 无响应体**，不是 Envelope）
