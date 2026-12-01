@@ -423,7 +423,7 @@ func (a *Adapter) Mkdir(ctx context.Context, dir model.CloudPath, name string) (
 		if merr := impl.MakeDir(ctx, parent, name); merr != nil {
 			return nil, mapError("Mkdir", merr)
 		}
-		return &model.CloudEntry{Name: name, IsDir: true, Size: 0, SizeKnown: true, CreatedAt: a.now().Unix(), Mtime: a.now().Unix()}, nil
+		return &model.CloudEntry{Name: name, IsDir: true, Size: 0, SizeKnown: true, CreatedAt: msOrZero(a.now()), Mtime: msOrZero(a.now())}, nil
 	default:
 		return nil, model.ErrUnsupported
 	}
@@ -590,7 +590,7 @@ func (a *Adapter) Upload(ctx context.Context, sess driver.UploadSession, r io.Re
 			e.Name = name
 			e.Size = sess.Size
 			e.SizeKnown = true
-			e.Mtime = a.now().Unix()
+			e.Mtime = msOrZero(a.now())
 		}
 		return &e, nil
 	case alistdriver.Put:
@@ -599,7 +599,7 @@ func (a *Adapter) Upload(ctx context.Context, sess driver.UploadSession, r io.Re
 		}
 		return &model.CloudEntry{
 			Name: name, IsDir: false, Size: sess.Size, SizeKnown: true,
-			Mtime: a.now().Unix(), CreatedAt: a.now().Unix(),
+			Mtime: msOrZero(a.now()), CreatedAt: msOrZero(a.now()),
 		}, nil
 	default:
 		return nil, model.ErrUnsupported

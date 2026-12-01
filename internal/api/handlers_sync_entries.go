@@ -139,7 +139,7 @@ func (s *Server) handleListSyncEntries(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := queryParam(r, "path")
-	limit := queryInt(r, "limit", 100, 1000)
+	limit := queryInt(r, "limit", 200, 1000)
 	cursor := queryParam(r, "cursor")
 
 	// 形态 1：path 精确取（单条，无游标语义）。

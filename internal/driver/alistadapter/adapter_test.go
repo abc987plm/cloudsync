@@ -321,8 +321,15 @@ func TestAdapterListTranslation(t *testing.T) {
 	if file.Hash != "d41d8cd98f00b204e9800998ecf8427e" || file.HashAlgo != "md5" {
 		t.Errorf("哈希转译错误: algo=%q hash=%q", file.HashAlgo, file.Hash)
 	}
-	if file.Mtime != 1700000000 {
-		t.Errorf("mtime = %d, 期望 1700000000", file.Mtime)
+	// 单位契约：CloudEntry.Mtime 为 Unix **毫秒**（见 obj.go msOrZero 注释）。
+	// 注意：此断言此前写死为秒值 1700000000，等于把驱动侧的秒/毫秒缺陷锁进
+	// 了测试；按契约基准（model/selfwrite.go、reconcile.mtimeEqual 2000ms 容差）
+	// 更正为毫秒值 —— 这是修正错误断言，不是迁就实现。
+	if file.Mtime != 1700000000000 {
+		t.Errorf("mtime = %d, 期望 1700000000000（毫秒）", file.Mtime)
+	}
+	if file.CreatedAt != 1690000000000 {
+		t.Errorf("createdAt = %d, 期望 1690000000000（毫秒）", file.CreatedAt)
 	}
 	// 差异 1：无分页 —— HasMore=false 且非空游标返回空页。
 	if res.HasMore || res.NextCursor != "" {

@@ -15,11 +15,31 @@ package alistadapter
 
 import (
 	"path"
+	"time"
 
 	"github.com/cloudsync/drive/internal/model"
 	alistmodel "github.com/cloudsync/drive/third_party/alist/core/model"
 	alistutils "github.com/cloudsync/drive/third_party/alist/pkg/utils"
 )
+
+// msOrZero 把可能为零值的时间转成 Unix **毫秒**；零值统一返回 0。
+//
+// 单位口径：model.CloudEntry 的 Mtime/CreatedAt 契约为 Unix 毫秒
+// （见 model/selfwrite.go、model/syncstate.go 的字段注释），对账侧
+// reconcile.mtimeEqual 直接做毫秒差值比较（容差 2000ms），因此驱动层
+// 必须产出毫秒 —— 若误用秒，数值小 1000 倍，差值恒超容差，对账将永远
+// 判定"已变更"并持续重复传输。
+//
+// 零值口径：alist 的 Obj.ModTime()/CreateTime() 可能返回 time.Time{}
+// （上游驱动没下发时间）。零值直接 UnixMilli() 会得到 -6795364578871
+// 这样的巨大负数，既非"未知"也过不了任何容差比较；本项目以 0 表示
+// "时间未知"（见 reconcile 的 `dirMtime != 0` 守卫），故此处统一归一。
+func msOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
+}
 
 // objToEntry 把 alist 条目转成云端条目。
 //
@@ -34,8 +54,8 @@ func objToEntry(o alistmodel.Obj) model.CloudEntry {
 		IsDir:     o.IsDir(),
 		Size:      o.GetSize(),
 		SizeKnown: true, // alist 的 Obj 必带 Size（0 表示真实为 0）
-		Mtime:     o.ModTime().Unix(),
-		CreatedAt: o.CreateTime().Unix(),
+		Mtime:     msOrZero(o.ModTime()),
+		CreatedAt: msOrZero(o.CreateTime()),
 		CloudID:   o.GetID(),
 	}
 	hi := o.GetHash()

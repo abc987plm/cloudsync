@@ -74,7 +74,7 @@ func (s *Server) handleListConflicts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rows, next, err := s.svc.Store().Conflicts().ListPage(ctx, rootID, st,
-		queryParam(r, "cursor"), queryInt(r, "limit", 100, 1000))
+		queryParam(r, "cursor"), queryInt(r, "limit", 200, 1000))
 	if err != nil {
 		WriteError(w, r, err)
 		return

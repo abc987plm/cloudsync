@@ -16,7 +16,7 @@ func (s *Server) handleListTransfers(w http.ResponseWriter, r *http.Request) {
 		states = []model.TransferState{model.TransferState(state)}
 	}
 	tasks, err := s.svc.ListTransfers(r.Context(), queryParam(r, "account"), states,
-		queryInt(r, "limit", 100, 1000))
+		queryInt(r, "limit", 200, 1000))
 	if err != nil {
 		WriteError(w, r, err)
 		return

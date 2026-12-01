@@ -30,6 +30,16 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
+	// 空集合契约统一在此处兜底：契约（openapi /files 的 entries）声明为
+	// 数组，空目录必须是 [] 而非 null。各驱动实现（mock/webdav 等）构造
+	// ListResult 时 Entries 可能为 nil，若不归一化会序列化成 "entries":null。
+	// 把这条义务收敛到出口一处，避免 4 个驱动各自重复维护。
+	if res == nil {
+		res = &model.ListResult{Entries: []model.CloudEntry{}, Total: 0}
+	}
+	if res.Entries == nil {
+		res.Entries = []model.CloudEntry{}
+	}
 	WriteOK(w, r, res)
 }
 
