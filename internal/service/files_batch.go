@@ -68,6 +68,9 @@ const (
 	// deleteListPageLimit 是影响面聚合与目录名探测时单次 List 的条数
 	// （取驱动上限，少一次往返）。
 	deleteListPageLimit = model.PageMaxLimit
+	// copyUnsupportedMsg 是"驱动无原生复制"的固定文案：relocateBatch 的能力预检
+	// 与 executeRelocate 的兜底共用，避免两处文案各自漂移。
+	copyUnsupportedMsg = "该驱动无原生复制，逐字节复制（下载→上传）将于 M5 提供"
 )
 
 // deleteAggregateMaxEntries 是影响面聚合的条目上限（超出即 Incomplete）。
@@ -545,6 +548,22 @@ func (s *Service) relocateBatch(ctx context.Context, plan *relocatePlan) (*model
 		return nil, model.E(model.CodeParamCloudNotDir,
 			"目标 %s 是文件，move/copy 的 dst 必须是目录", plan.dst.String())
 	}
+	// copy 的能力预检必须**早于**大小写碰撞探测。
+	//
+	// 为什么：`SupportsCopy` 是**静态能力事实**，"目标目录太大"是**环境事实**。
+	// 若让探测先跑，无原生复制的驱动往 >5000 条目的目录复制会得到
+	// "目标目录条目超过 5000"——用户会去拆目录，拆完依旧失败，因为真正的原因
+	// 是驱动不会复制。同一请求、同一驱动，报错不该随目标目录大小变化。
+	//
+	// 用 dstDriver 判一次即可：跨账号在 prepareRelocate 已被拒绝，src 与 dst 同账号
+	// ⇒ 同一驱动实例（Service.Driver 按 accountID 缓存），不必逐条 src 再查。
+	if plan.kind == RelocateCopy && !dstDriver.Capability().SupportsCopy {
+		res := model.EmptyBatchResult()
+		for _, src := range plan.srcs {
+			noteFail(res, src.String(), model.ErrUnsupported.WithMsg(copyUnsupportedMsg))
+		}
+		return res, nil
+	}
 	// 大小写碰撞探测：**必须在任何驱动写操作之前**完成。
 	//
 	// 为什么顺序重要：dst 在契约里是单值，整批共用一个目标目录。若等到第一条
@@ -711,10 +730,10 @@ func (s *Service) executeRelocate(ctx context.Context, plan *relocatePlan, src, 
 	caps := d.Capability()
 	if plan.kind == RelocateCopy {
 		if !caps.SupportsCopy {
-			// 本期不做"下载→上传"降级：那是异步编排，塞进同步 handler 会把
-			// 危险操作变成不确定状态（M5 提供）。
-			return model.ErrUnsupported.WithMsg(
-				"该驱动无原生复制，逐字节复制（下载→上传）将于 M5 提供")
+			// 纵深防御：正常已被 relocateBatch 的预检拦掉（那里判得早，避免
+			// "能力缺口"被"目标目录太大"盖住）。这里保留是为了任何绕过预检的
+			// 路径也不会退化成字节级复制——文案与预检共用同一常量，防止漂移。
+			return model.ErrUnsupported.WithMsg(copyUnsupportedMsg)
 		}
 		if err := d.Copy(ctx, src, target); err != nil {
 			return err

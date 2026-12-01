@@ -50,10 +50,14 @@ func TestMoveBatchCaseCollisionSecondPage(t *testing.T) {
 	}
 }
 
-// TestMoveBatchProbeCappedFailClosed 覆盖超预算的 fail-closed：
+// TestCopyBatchProbeCappedFailClosed 覆盖超预算的 fail-closed：
 // 目标目录条目超过 conflictProbeMaxEntries 时，**每条** src 都要有一条
 // failed{SYS_INTERNAL}，且一条都不能真的搬（不能留半执行状态）。
-func TestMoveBatchProbeCappedFailClosed(t *testing.T) {
+//
+// 名字里是 CopyBatch 而不是 MoveBatch：函数体调的就是 `CopyBatch`（capped 与
+// 逐条执行两条路径在 move/copy 间共用 `relocateBatch`，用 copy 覆盖即可；
+// move 的 capped 由 api 层 `TestQA_MoveCaseCollisionProbeCapped` 锁）。
+func TestCopyBatchProbeCappedFailClosed(t *testing.T) {
 	seed := make([]mock.SeedFile, 0, conflictProbeMaxEntries+4)
 	seed = append(seed, mock.SeedFile{Path: "dst/"})
 	for i := 0; i < conflictProbeMaxEntries+1; i++ {
@@ -85,6 +89,48 @@ func TestMoveBatchProbeCappedFailClosed(t *testing.T) {
 	}
 	if n := f.driverOf(t, 0).CallCount("Copy"); n != 0 {
 		t.Fatalf("fail-closed 时不该调用驱动 Copy，实际 %d 次", n)
+	}
+}
+
+// TestCopyBatchNoNativeCopyBeatsProbeCap 锁住"能力事实优先于环境事实"：
+//
+// 驱动无原生复制 + 目标目录 5001 条（超探测预算）时，报错必须是
+// `DRIVER_UNSUPPORTED`（这个驱动不会复制），**不能**是 `SYS_INTERNAL`
+// "目标目录条目超过 5000"。否则用户会去拆目录，拆完依旧失败。
+//
+// 顺序上也证明"预检早于探测"：探测若先跑，capped 会先返回并污染 code。
+func TestCopyBatchNoNativeCopyBeatsProbeCap(t *testing.T) {
+	caps := mock.DefaultCapability()
+	caps.SupportsCopy = false
+
+	seed := make([]mock.SeedFile, 0, conflictProbeMaxEntries+4)
+	seed = append(seed, mock.SeedFile{Path: "dst/"})
+	for i := 0; i < conflictProbeMaxEntries+1; i++ {
+		seed = append(seed, mock.SeedFile{Path: fmt.Sprintf("dst/a%05d.txt", i), Size: 1})
+	}
+	seed = append(seed, mock.SeedFile{Path: "src/a.txt", Size: 1})
+
+	f := newFilesFixture(t, mock.Options{Caps: caps, InitialFiles: seed})
+	f.account(t, "a1")
+	ctx := context.Background()
+
+	res, err := f.svc.CopyBatch(ctx, []string{vpath("a1", "src/a.txt")}, vpath("a1", "dst"),
+		model.MoveConflictSkip, true)
+	if err != nil {
+		t.Fatalf("CopyBatch 返回整批错误（应为逐条 failed）: %v", err)
+	}
+	if res.Degraded {
+		t.Fatal("本期没有下载→上传降级，Degraded 必须为 false")
+	}
+	if len(res.Failed) != 1 {
+		t.Fatalf("应逐条失败 1 条，实际 %+v", res.Failed)
+	}
+	if got := res.Failed[0].Code; got != string(model.CodeDriverUnsupported) {
+		t.Fatalf("失败码 = %q，期望 DRIVER_UNSUPPORTED（能力事实不该被目标目录规模盖住，"+
+			"拿到 SYS_INTERNAL 说明预检晚于探测）", got)
+	}
+	if n := f.driverOf(t, 0).CallCount("Copy"); n != 0 {
+		t.Fatalf("无原生复制时不该调用驱动 Copy，实际 %d 次", n)
 	}
 }
 
