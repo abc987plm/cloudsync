@@ -85,13 +85,11 @@ func (s *Service) TreeChildren(ctx context.Context, path string, depth int) (*mo
 			dirs = append(dirs, child)
 		}
 	}
-	// 展开轮数（契约的 depth 只有 1 / 2 两档）：
-	//   1 = 只列本层，不预取；
-	//   2 = 预取**两层**（本层的目录各展开一层，再展开其中的目录一层）。
-	// 为什么不是"只多展开一层"：T02 验收点⑥ 的期望输出是 `a/{b/{c}}, a/f.txt`
-	// 在 depth=2 下返回 4 条（a、b、f.txt、c）——c 在第三层，因此 depth=2 必须是
-	// 两轮展开（增量设计 §R1.4 的"每个目录子项各 1 次"只描述了一轮，与验收点
-	// 冲突，已按验收点实现并在交付报告中登记）。
+	// 展开轮数由 depth 决定（`path` 自身不计入 nodes[]）：
+	//   depth=1 → rounds=0，只列本层（懒加载路径，多返回会破坏"展开才请求"的成本模型）；
+	//   depth=2 → rounds=2，本层 + 两轮展开，合计至多三层。
+	// 换算：返回层数 = 1 + rounds(depth)，因此 depth=2 下 `a/{b/{c}}, a/f.txt`
+	// 从账号根出发返回 a、b、f.txt、c 四条（§R1.4 第 4 条与 T02 验收点⑥ 同口径）。
 	rounds := 0
 	if depth >= 2 {
 		rounds = 2
