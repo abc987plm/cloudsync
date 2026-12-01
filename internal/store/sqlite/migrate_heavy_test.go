@@ -124,9 +124,13 @@ func TestHeavyMigrationMatrixV4toV5(t *testing.T) {
 	}
 
 	// ④ 结果校验：版本、回填覆盖、root 空间补录、新索引存在。
+	//
+	// 版本号断言跟 SupportedUserVersion() 走，不写死数字：Migrate 的语义是"跑到
+	// 最新"，写死 5 只会在每次新增迁移后变成一条指着错数字的假失败（与
+	// migrate0005_test.go:142 同写法）。
 	var v int
-	if err := raw.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != 5 {
-		t.Fatalf("迁移后应为 user_version=5，实际 %d err=%v", v, err)
+	if err := raw.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != SupportedUserVersion() {
+		t.Fatalf("迁移后应为 user_version=%d，实际 %d err=%v", SupportedUserVersion(), v, err)
 	}
 	var backfilled int64
 	if err := raw.QueryRowContext(ctx,
