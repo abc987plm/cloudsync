@@ -161,6 +161,10 @@
    | `rename` | 探测 `name (1).ext`、`name (2).ext`…最多 `conflictRenameMaxAttempts=50` 次，仍冲突 → `failed{SYS_INTERNAL}` |
 
    `PARAM_CASE_COLLISION`：目标目录里已有仅大小写不同的同名项时该条 `failed{PARAM_CASE_COLLISION}`（Windows 落盘会撞，必须在云端就拒绝）。
+   **两类探测必须分开做，别混成一次 List**（这是本节最容易被实现偷懒的地方）：
+   - **存在性**（`ask`/`skip`/`overwrite` 用）→ `Stat(dst/name)` 精确单点查询，O(1)，不依赖列举；
+   - **大小写碰撞**（`rename` 与全部策略都建议做）→ 只能拿到目标目录的**全部** `name_lower` 集合才能判（`Stat("A.txt")` 查不出云端同时存在 `a.txt`），因此必须**翻页到底**，不能只看首页。`mock.List` 单页上限是 `PageMaxLimit=1000`，目标目录 >1000 条时只看首页必然漏判——后果是 Windows 上静默覆盖/丢文件。
+     预算 `conflictProbeMaxEntries = 5000`；同一请求内**按目标目录缓存一次**（把 O(N_src × N_dir) 降到 O(N_dir)）。超预算时**fail-closed**：该条 `failed{SYS_INTERNAL, "目标目录条目超过 5000，未能完成大小写碰撞校验"}`——宁可不做，也不放一个可能丢文件的移动过去（登记 §8 U10）。
 5. **`PARAM_CLOUD_NESTED`**：按同步盘归属判定——`src` 属于同步盘 A（`rel_path` 前缀最长匹配 `sync_roots.cloud_rel_path`），而 `dst` 落在**另一个**同步盘 B 的路径内 → 请求级 400。理由：同一文件被两个同步盘管理就是 §9.9 禁止的嵌套语义，reter 到磁盘后会产生双写。复用 `SyncRoots().ListByAccount()` 做前缀匹配（**不复用** `ValidateDirectionForCloudPath`：那是"方向 × 空间只读"校验，管的是另一件事，借用会让人误以为嵌套校验藏在方向里）。
 6. **跨账号**：`src` 与 `dst` 的账号不同（`accountByPath` 解析出的 `Account.ID` 不等）→ **本期请求级拒绝**：`501`（复用 `unsupportedTo501`，错误码仍是 `DRIVER_UNSUPPORTED`），msg「跨账号移动/复制需要 relay 中转引擎（transport/relay 未建），当前版本不支持」。
    理由：`model.TransferRelay` 只有枚举，`transport.Engine.execute` 的 `default` 分支会直接把它判成 `DRIVER_UNSUPPORTED`（`internal/transport/engine.go:496-509`）——**建任务等于建一条立刻 failed 的死任务**，而契约要求"只受理并返回任务 ID"，那就是**假成功**。宁可报明确的不支持，也不给一个永远不动的 `relayTaskIds`。因此本期 `relayTaskIds` 恒为 `[]`（字段保留，形状不变）。
@@ -346,6 +350,15 @@ type TreeResult struct {
 // 内嵌 model.Node 复用 FileEntry 的字段与 json tag；外层 Path **覆盖**内嵌的
 // RelPath（Node 的 `json:"path"`）——编码同名字段时最外层生效，因此这里输出
 // 的是完整虚拟路径。这个"遮蔽"是刻意设计，改名或删字段都会破坏契约形状。
+//
+// 【实测字段集，与 openapi 的 `$ref: FileEntry` 不完全一致，见 §8 U8】
+// 实际输出：nodeId/path/name/isDir/size/sizeKnown/mtimeCloud/createdAt/updatedAt/readonly
+//          （localName/hashCloud/hashAlgo 视值有无出现）
+// 相对 FileEntry 缺：mtimeLocal、syncState、transferState、progress、cacheState、
+//          cachedBytes、pinExpireAt、versionSeq、errorCode、errorDetail
+// 相对 FileEntry 多：createdAt、updatedAt、hashAlgo
+// 这些缺字段是**刻意的**（搜索只投影 nodes 表，不 LEFT JOIN sync_state：5000 条
+// 逐条点查会打爆预算）；UI 不得为搜索结果伪造 cacheState（缺省显示为"未知"）。
 type SearchItem struct {
 	Node
 	Path string `json:"path"`
@@ -781,6 +794,7 @@ sequenceDiagram
 - `service.deleteAggregateMaxEntries = 5000`、`service.deleteAggregateTimeout = 5s`、`service.batchSampleLimit = 5`
 - `service.treeMaxChildren = 1000`、`service.treeDepth2MaxDirs = 100`、`service.treeExpandConcurrency = 4`
 - `service.conflictRenameMaxAttempts = 50`
+- `service.conflictProbeMaxEntries = 5000`（目标目录列举探测上限；**必须翻页**，超限 fail-closed，见 §R5.4 / §8 U10）
 - `api.challengeTTL = 10m`（既有）、`api.idempotencyTTL = 24h`
 
 **context 传递**
@@ -817,6 +831,9 @@ sequenceDiagram
 | **U5** | SDD §7.1 的幂等表语义是"重放原样返回首次响应"，含失败响应；本设计**只缓存 2xx** | 失败不缓存（否则弱网重试永远拿到同一个失败） | 回写 SDD：明确"仅成功响应入表"，或保留 DB 表语义、内存实现标注为差异（二选一，别两处口径不同） |
 | **U6** | 跨账号 move/copy 的 `relayTaskIds` 在 relay 引擎建好前无实现 | 请求级 501（`unsupportedTo501` + `DRIVER_UNSUPPORTED`），`relayTaskIds` 恒 `[]` | 回写 openapi 描述：注明"跨账号需 M5 relay 引擎，当前返回 501"（避免读者以为已支持） |
 | **U7** | `copy` 的 `degraded`（下载→上传降级）本期未实现 | `SupportsCopy=false` → 逐条 `DRIVER_UNSUPPORTED`，`degraded=false` | 同上：契约描述补"当前未实现降级" |
+| **U8** | openapi `/files/search` 的 `items` 声明 `$ref: FileEntry`，实现返回的是 **Node 形状**（`SearchItem` 内嵌 `Node` 再遮蔽 `path`）：缺 10 个字段（`mtimeLocal/syncState/transferState/progress/cacheState/cachedBytes/pinExpireAt/versionSeq/errorCode/errorDetail`）、多 3 个（`createdAt/updatedAt/hashAlgo`）。同类的历史遗留还有 `GET /files` 声明 `FileList`、实际返回 `{entries,nextCursor,hasMore}`——**不是本轮引入，别算到 files 组账上**（QA 已用测试固定实现口径） | 保持实现（Node 形状）；**不补** `syncState`/`cacheState`：搜索走纯索引投影，5000 条逐条 JOIN `sync_state` 会打爆 FR-28 的 P95<300ms。UI 侧缓存徽标对搜索结果显示"未知"，不得伪造 | 回写 openapi：新增 `SearchItem` schema（Node 字段 + `path` 覆盖 + `maxResults` 语义），把 `items` 从 `FileEntry` 改过来；若要缓存徽标，另开"搜索结果富化"需求（M5，配 FTS5 一起做批量 JOIN）。`GET /files`→`FileList` 的同类问题单列一张历史遗留票，别混进本轮 |
+| **U9** | `PARAM_CASE_COLLISION` 在 `/files/move` 契约里列在 **`400` 描述**，但设计 §R5.4 与实现都是「该条 `failed{PARAM_CASE_COLLISION}`、整体 200」（批量里其它路径必须继续成功） | 按 200 + `failed[]`（语义正确：它是执行期事实，不是请求非法） | 回写 openapi：从 `400` 描述摘掉 `PARAM_CASE_COLLISION`，挪到 200 的 `BatchResult.failed[].code` 说明里。**这是"400 与逐条 failed 混用"的典型症状**——同一错误码不能既是整批拒绝又是单条失败，否则前端无法区分"整批没执行"和"3 条成功 1 条失败" |
+| **U10** | **源码缺陷（不是文档问题）**：`internal/service/files_batch.go:683` `listNameMap` 只 `List` 首页、不翻页 → 目标目录 >1000 条（`PageMaxLimit`）时大小写碰撞**漏判**，Windows 落盘会静默覆盖/丢文件 | 设计口径已在 §R5.4 收紧为"翻页到底 + 5000 条预算 + 超限 fail-closed + 按目录缓存一次" | **必须修，不接受文档化绕过**：把它写成"仅前 1000 条有效"等于把丢文件风险写进契约。修法：循环到 `HasMore=false` 或预算耗尽；超预算 fail-closed（`failed{SYS_INTERNAL, ...}` + 日志 `files.conflict.probe_capped`）；同一请求内按目标目录缓存 map。QA 的用例（>1000 条目标目录 + 仅大小写不同同名）应作为回归测试保留 |
 
 ---
 
