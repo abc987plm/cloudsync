@@ -83,8 +83,12 @@ func TestSettleSyncRowWritesBase(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc.mu.Lock()
+	// 单位口径：CloudEntry.Mtime 是 Unix **毫秒**（契约见 model/node.go），
+	// 与下面断言的 Base.MtimeCloud 同单位。此前这里写的是 cloudMtime.Unix()
+	// （秒），恰好与 markSyncedWithBase 里的 `e.Mtime * 1000` 互相抵消，
+	// 把"驱动返回秒"这个错误契约锁进了测试 —— 两处同轮一并更正。
 	svc.drivers["acc1"] = &statDriver{entry: model.CloudEntry{
-		Name: "up.txt", Size: 2, SizeKnown: true, Mtime: cloudMtime.Unix(), Hash: "h1",
+		Name: "up.txt", Size: 2, SizeKnown: true, Mtime: cloudMtime.UnixMilli(), Hash: "h1",
 	}}
 	svc.mu.Unlock()
 

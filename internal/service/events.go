@@ -200,7 +200,7 @@ func (s *Service) settleSyncRow(ctx context.Context, taskID string, done bool) {
 }
 
 // markSyncedWithBase 任务成功后写基线：云端 Stat 拿真实 mtime/hash，与本地
-// mtime 一起落 Base（base 单位毫秒；CloudEntry.Mtime 是 Unix 秒）。
+// mtime 一起落 Base（base 单位毫秒；CloudEntry.Mtime 同为 Unix 毫秒）。
 func (s *Service) markSyncedWithBase(ctx context.Context, t *model.TransferTask,
 	row *model.SyncStateRow, rel string) error {
 
@@ -239,7 +239,11 @@ func (s *Service) markSyncedWithBase(ctx context.Context, t *model.TransferTask,
 	row.UpdatedAt = time.Now().UnixMilli()
 	row.Base = model.BaseVersion{
 		MtimeLocal: localMtimeMs,
-		MtimeCloud: e.Mtime * 1000,
+		// CloudEntry.Mtime 已是 Unix 毫秒（契约见 model/node.go），此处**不得**
+		// 再乘 1000。此前这里写 `e.Mtime * 1000`，源于"驱动返回秒"的错误假设，
+		// 会让 Base.MtimeCloud 比 base 基准大 1000 倍，而 statecalc.matchesBase
+		// 做的是精确相等比较 → cloudChangedSinceBase 恒真 → 每次都判"云端已变更"。
+		MtimeCloud: e.Mtime,
 		Hash:       e.Hash,
 	}
 	return s.opt.Store.SyncStates().Upsert(ctx, row)
