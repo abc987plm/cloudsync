@@ -192,8 +192,8 @@ info:
       `reset-breaker` 的 409 从未被返回过，故按旧形状实现的客户端不存在（1.x 未发布阶段）。
       **第二十二轮回写（2026-11-27，files 组 5 端点落地后回写，代码 `6a7ca05` / `0aef8cc` /
       `59b0b1d` / `b6c4b7d` / `3d19467` / `e13c91e`）**：
-      实测 `paths` 81 / `operations` 95 / `schemas` 49 均不变（本轮回写**只改标记、描述与
-      2 个 schema 的属性说明，不增删任何 path / operation / schema**）。计数变化：
+      实测 `paths` 81 / `operations` 95 不变，`schemas` 49 → **50**（详见本条 ⑧）。
+      计数变化：
       `已实现` 69 → **74**、`M3 待实现` 24 → **19**、`等价实现` 2（不变）（74+2+19=95）。
       ①**清掉 5 条 M3 标记**：`GET /files/tree`、`POST /files/delete`、`POST /files/move`、
       `POST /files/copy`、`GET /files/search`。**旧叙述同步删除**（「当前未注册该路由」
@@ -227,6 +227,23 @@ info:
       拒绝**（只记 `files.idempotency.missing` 警告、**无幂等保护**），带了才真幂等
       （24h 内存表、键含端点前缀、只缓存 2xx、指纹排除 `confirmToken`/`confirmWord`）。
       原文「本请求**必须**携带 `Idempotency-Key`」与实现不符，已改。
+      ⑧**QA 独立审计后的两处字段级更正（同日补，`schemas` 49 → 50）**：
+      - **`GET /files/search` 的 `items` 由 `FileEntry` 改为新 schema `SearchItem`**。原声明
+        与实际返回**字段级不符**：实现只投影 `nodes` 表里已有的列（`nodeId/path/name/localName?/
+        isDir/size/sizeKnown/mtimeCloud/hashCloud?/hashAlgo?/readonly/createdAt/updatedAt`），
+        相对 `FileEntry` **缺** `mtimeLocal/syncState/transferState/progress/cacheState/
+        cachedBytes/pinExpireAt/versionSeq/errorCode/errorDetail`、**多** `createdAt/updatedAt`。
+        **这是有意的能力边界，不是「暂未实现」**：缺的那批全是**本地派生字段**，要逐条点查
+        `sync_state`；5000 条 = 5000 次点查，直接打破 FR-28 的 `P95 < 300ms`。需要缓存/同步
+        状态的调用方对 `path` 再调 `GET /files/stat`（完整 `FileEntry`）。多出的两个是索引列，
+        零成本。**裁决：改契约、不改实现**（实现行为是对的，错的是契约声明）。
+      - **`PARAM_CASE_COLLISION` 从 `/files/move`、`/files/copy` 的 400 移到 200 的
+        `failed[].code`**：批量端点「单条失败不中断整批」，大小写碰撞是**逐条**判定的
+        （该条记 `failed{PARAM_CASE_COLLISION}`，其余条目照常执行），整批仍 200。
+        同时核对另三条 `PARAM_*`：`PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` /
+        `PARAM_QUOTA_EXCEEDED` **确为请求级**（`ClassifyTargets` / 配额预检，都在任何写操作之前
+        整批拒绝），故**留在 400**。`BatchResult` schema 补「部分失败也是 200」与 `failed[]`
+        粒度说明（= 用户提交的 path）。
     - **1.2.0**：ADR-04 改判为「代码复用 + 整体 AGPL-3.0」（用户决定 D1），ADR-05 降级为
       「单进程内置 + 编译期裁剪」，OneDrive 移出 MVP（D3，P0 由 5 驱动降为 4）。
       **删除 3 个 path / 3 个操作**：`/drivers/{driveId}/install`（sidecar 安装语义消失）、
@@ -298,7 +315,7 @@ info:
     | `**等价实现：<path>**` | 契约承诺的**形状**未实现，但同等能力经另一条**已实现**端点可用（标记内写明是哪条、请求体怎么填） | ⚠️ 改调等价端点 |
 
     **计数（脚本实测，勿口算；`python .workbuddy/check_coverage.py` 可复现）**：
-    `paths` **81** / `operations` **95** / `schemas` **49**；
+    `paths` **81** / `operations` **95** / `schemas` **50**；
     其中**已实现（无标记 + 显式已实现标记）74**、**`等价实现` 2**（`POST /downloads` →
     `POST /transfers`、`POST /uploads` → `POST /files/upload`）、
     **`M3 待实现` 19**。等式：**74 + 2 + 19 = 95 = operation 总数**（第二十二轮实测）。
@@ -1728,7 +1745,16 @@ paths:
                   description: 缺省 `ask`；批量端点无法逐条交互，`ask` 命中已存在目标时该条记 `failed{CLOUD_CONFLICT}`
       responses:
         "200":
-          description: OK
+          description: |
+            OK。**部分失败也是 200**：批量端点「单条失败不中断整批」，逐条结果在
+            `succeeded[]` / `failed[]` 里。
+
+            `failed[].code` 的取值域（**这些不是请求级错误，不会让整批 400**）：
+            `CLOUD_NOT_FOUND`（源已不存在）/ **`PARAM_CASE_COLLISION`**（目标目录已有仅
+            大小写不同的同名项——云端就拒绝，等到 Windows 落盘才发现会丢一个文件）/
+            `CLOUD_CONFLICT`（`conflictPolicy=ask` 且目标已存在，批量端点无法逐条交互）/
+            `PARAM_INVALID`（`overwrite` 撞上目录目标、`recursive=false` 复制目录、
+            不能搬迁账号根）/ `SYS_INTERNAL`（`rename` 候选名尝试 50 次仍冲突）/ 驱动透传错误。
           content:
             application/json:
               schema:
@@ -1749,10 +1775,12 @@ paths:
                                 items: { type: string }
         "400":
           description: |
+            请求级错误（**任何副作用之前整批拒绝**，故不是 `failed[]` 里的逐条失败）：
             `PARAM_MOVE_INTO_SELF`（目标在源内部或源在目标内部，按段边界双向判定）/
             `PARAM_CLOUD_NESTED`（目标落在同账号的另一同步盘内）/
-            `PARAM_CLOUD_NOT_DIR`（`dst` 指向文件）/ `PARAM_CASE_COLLISION` /
-            `PARAM_NAME_INVALID` / `PARAM_INVALID`（`srcs`/`dst` 为空、`conflictPolicy` 非法）
+            `PARAM_CLOUD_NOT_DIR`（`dst` 指向文件）/ `PARAM_INVALID`（`srcs`/`dst` 为空、
+            `conflictPolicy` 非法、`dst` 目录名非法、源是账号根）
+            ⚠️ **`PARAM_CASE_COLLISION` 不在此列**：它是逐条 `failed[]`（整体 200），见上方 200 说明。
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -1812,7 +1840,16 @@ paths:
                 recursive: { type: boolean, default: true }
       responses:
         "200":
-          description: OK
+          description: |
+            OK。**部分失败也是 200**：批量端点「单条失败不中断整批」，逐条结果在
+            `succeeded[]` / `failed[]` 里。
+
+            `failed[].code` 的取值域（**这些不是请求级错误，不会让整批 400**）：
+            `CLOUD_NOT_FOUND`（源已不存在）/ **`PARAM_CASE_COLLISION`**（目标目录已有仅
+            大小写不同的同名项）/ `CLOUD_CONFLICT`（`conflictPolicy=ask` 且目标已存在）/
+            `PARAM_INVALID`（`overwrite` 撞上目录目标、`recursive=false` 复制目录、
+            不能搬迁账号根）/ **`DRIVER_UNSUPPORTED`**（该驱动无原生复制——**逐条失败、
+            不降级、`degraded` 保持 `false`**）/ 驱动透传错误。
           content:
             application/json:
               schema:
@@ -1832,8 +1869,13 @@ paths:
                                   的驱动**逐条 `failed{DRIVER_UNSUPPORTED}`**，不谎报降级成功。
         "400":
           description: |
-            `PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` / `PARAM_QUOTA_EXCEEDED` /
-            `PARAM_CLOUD_NOT_DIR` / `PARAM_CASE_COLLISION` / `PARAM_INVALID`
+            请求级错误（**任何副作用之前整批拒绝**，故不是 `failed[]` 里的逐条失败）：
+            `PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` / **`PARAM_QUOTA_EXCEEDED`**
+            （复制前的**配额粗判**：累计待复制字节 + 已用 > 配额即整批拒绝，宁可漏判不误判；只在
+            `acc.QuotaTotal > 0` 时判定）/ `PARAM_CLOUD_NOT_DIR` / `PARAM_INVALID`
+            （`srcs`/`dst` 为空、`conflictPolicy` 非法、`dst` 目录名非法、源是账号根）
+            ⚠️ **`PARAM_CASE_COLLISION` 不在此列**：它是逐条 `failed[]`（整体 200），见上方 200 说明。
+            ⚠️ **驱动无原生复制也不是 400**：那是逐条 `failed{DRIVER_UNSUPPORTED}`（整体 200）。
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -2007,6 +2049,12 @@ paths:
         唯一定义点）。用 `LIMIT 5001` 探测，命中 5001 条 → 取前 5000 并置 `truncated=true`、
         不额外 `COUNT(*)`。`maxResults` 回显该阈值（【评审 P2-03 整改】**FR-28 / UAT-34**
         要求「接口与 UI 均可查阈值」，前端禁止硬编码 5000）。
+
+        **`items[]` 的元素是 `SearchItem`，不是 `FileEntry`**（能力边界，不是待办）：
+        搜索只投影 `nodes` 表里已有的列，**不**逐条点查 `sync_state` 补 `syncState`/`cacheState`/
+        `mtimeLocal` 等本地派生字段——5000 条就是 5000 次点查，会直接打破 FR-28 的
+        `P95 < 300ms`。需要这些字段时，对命中项的 `path` 再调 `GET /files/stat`。
+        详见 `SearchItem` schema 的说明。
       parameters:
         - name: q
           in: query
@@ -2040,8 +2088,12 @@ paths:
                         properties:
                           items:
                             type: array
-                            description: 最多 5000 条
-                            items: { $ref: "#/components/schemas/FileEntry" }
+                            description: |
+                              最多 5000 条。元素是 **`SearchItem`**（不是 `FileEntry`）：
+                              只含索引里就有的列，**不含** `syncState`/`cacheState`/`mtimeLocal`
+                              等本地派生字段（那是 5000 次 `sync_state` 点查，会打破 P95 预算）。
+                              需要那些字段的调用方，对 `path` 再调 `GET /files/stat`。
+                            items: { $ref: "#/components/schemas/SearchItem" }
                           truncated:
                             type: boolean
                             description: 命中数 > 5000 时为 true（`LIMIT 5001` 探测，取 5000 返回）
@@ -5175,6 +5227,54 @@ components:
         errorDetail: { type: string, nullable: true }
         readonly: { type: boolean }
 
+    SearchItem:
+      type: object
+      description: |
+        `GET /files/search` 的命中项。**它刻意不是 `FileEntry`**——这**不是「字段暂未实现」，
+        而是有意的能力边界**，理由必须一起读：
+
+        相对 `FileEntry`，本 schema **缺** `mtimeLocal` / `syncState` / `transferState` /
+        `progress` / `cacheState` / `cachedBytes` / `pinExpireAt` / `versionSeq` /
+        `errorCode` / `errorDetail`。**这些全是「本地派生字段」**：它们不在 `nodes` 表里，
+        而是来自 `sync_state` 的**按条目点查**（一次 join 一次查询）。
+        搜索单次可返回 **5000 条**，补齐它们就是 **5000 次点查**——直接打破 FR-28 的
+        `P95 < 300ms` 与 UAT-34 的「10 万索引可搜索」预算。用一个批量接口换 5000 次
+        单行查询，是把「快」换成「全」，而搜索场景不需要「全」。
+
+        **需要缓存 / 同步状态的调用方**：对结果里的 `path` 再调 `GET /files/stat`
+        （返回**完整 `FileEntry`**），按需逐条补，只对你真正要展示的那几条付查询成本。
+
+        相对 `FileEntry` 本 schema **多**：`createdAt` / `updatedAt`——这两列本来就在
+        `nodes` 表里（`created_at` / `updated_at`），投影是零成本，索引已读出来就给。
+
+        字段集 = `model.Node` 的 JSON 投影，其中 `path` **被外层遮蔽为完整虚拟路径**
+        （`/drive/account/relPath`，段已转义），而不是索引里的盘内相对路径。
+      properties:
+        nodeId: { type: integer, format: int64, description: 索引行 id（`nodes.id`） }
+        path:
+          type: string
+          description: 完整虚拟路径（`/drive/account/relPath`，段已转义）；可直接用于 `GET /files/stat`
+        name: { type: string }
+        localName:
+          type: string
+          nullable: true
+          description: 本地文件名（仅当本地有过重命名、且该行已落库时存在；否则整个字段缺省）
+        isDir: { type: boolean }
+        size: { type: integer, format: int64, description: "-1 表示未知" }
+        sizeKnown: { type: boolean }
+        mtimeCloud: { type: integer, format: int64, description: 云端修改时间（Unix 毫秒） }
+        hashCloud:
+          type: string
+          nullable: true
+          description: 云端内容哈希（驱动未提供时整个字段缺省，不是空串）
+        hashAlgo:
+          type: string
+          nullable: true
+          description: "`hashCloud` 的算法标识（如 `md5`/`sha1`）；**可选**，与 `hashCloud` 同生同灭"
+        readonly: { type: boolean, description: 云端只读标记（如家庭云） }
+        createdAt: { type: integer, format: int64, description: 索引建行时间（Unix 毫秒，本地概念） }
+        updatedAt: { type: integer, format: int64, description: 索引行更新时间（Unix 毫秒，本地概念） }
+
     FileList:
       type: object
       properties:
@@ -5186,15 +5286,23 @@ components:
 
     BatchResult:
       type: object
+      description: |
+        批量操作（delete / move / copy）的逐条结果。**部分失败也是 HTTP 200**：
+        「单条失败不中断整批」是批量端点的既定语义，逐条结果在这里表达，
+        **不要**去 400/500 里找单条失败（请求级错误才整批 4xx/5xx，且发生在任何副作用之前）。
+        `failed[].code` 的**取值域按端点不同**，逐端点列在该端点 200 的 description 里。
       properties:
         succeeded: { type: array, items: { type: string } }
         failed:
           type: array
+          description: |
+            粒度 = **用户提交的那个 path**，不是递归展开后的子路径（UI 按 `failed[].path`
+            重试才不会重发用户从未「提交过」的子路径）。顺序与提交顺序一致（逐条顺序执行）。
           items:
             type: object
             properties:
               path: { type: string }
-              code: { type: string }
+              code: { type: string, description: 该条的失败码（`CLOUD_NOT_FOUND` / `PARAM_CASE_COLLISION` / `CLOUD_CONFLICT` / `DRIVER_UNSUPPORTED` …，见端点说明） }
               msg: { type: string }
 
     TaskSummary:
