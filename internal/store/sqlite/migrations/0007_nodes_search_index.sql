@@ -1,0 +1,13 @@
+-- 0007: nodes 搜索索引（GET /files/search 的数据面）。
+--
+-- 为什么需要新建索引：SDD §7.3 原打算复用 idx_nodes_name 做 name 前缀检索，
+-- 但 0001_init.sql 里它是 `CREATE UNIQUE INDEX idx_nodes_name ON nodes (parent_id, name_lower)`
+-- ——**最左前缀是 parent_id**，所以按 name_lower 检索（无论 LIKE 还是范围比较）
+-- 都用不上它。搜索是"跨目录按文件名找"，天然没有 parent_id 等值条件，
+-- 因此必须有一条以 name_lower 打头的索引。
+--
+-- 为什么不是 (account_id, name_lower)：scope=all 的检索**不带 account_id**
+-- （nodes 表按账号分区，单条不带账号的 SQL 即天然跨账号），复合索引在这种
+-- 查询下前缀失效、退化为全表扫描；而 (name_lower) 对三档 scope 都可用
+-- （account/dir 档只是多一层残差过滤，仍然吃到范围扫描）。
+CREATE INDEX idx_nodes_search ON nodes (name_lower);

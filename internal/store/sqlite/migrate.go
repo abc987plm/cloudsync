@@ -27,7 +27,9 @@ import (
 //	空间索引 + root 回填；全部 ADD/CREATE/UPDATE，无表重建）。
 //
 // v6：protocol_events 切换审计表（T-37：双协议降级/恢复的时间线证据，FR-1B）。
-const supportedUserVersion = 6
+// v7：nodes 搜索索引（M3 GET /files/search：idx_nodes_name 的最左前缀是 parent_id，
+// 服务不了按 name_lower 的跨目录前缀检索，故新增 idx_nodes_search(name_lower)）。
+const supportedUserVersion = 7
 
 // migrationFS 内嵌全部迁移脚本（规则 1：脚本内嵌，文件名单调递增）。
 //

@@ -50,6 +50,39 @@ type ListQuery struct {
 	WithTotal bool
 }
 
+// SearchScope 是搜索的账号范围（与 openapi /files/search 的 scope 对齐）。
+type SearchScope string
+
+// 搜索范围枚举。
+const (
+	// SearchScopeDir 是某目录的整棵子树（按 rel_path 前缀表达，不依赖 parent_id）。
+	SearchScopeDir SearchScope = "dir"
+	// SearchScopeAccount 是单账号。
+	SearchScopeAccount SearchScope = "account"
+	// SearchScopeAll 是跨账号。
+	SearchScopeAll SearchScope = "all"
+)
+
+// NodeSearchQuery 是 nodes 表前缀搜索的参数。
+type NodeSearchQuery struct {
+	// Scope 决定附加条件（见 SearchScope）。
+	Scope SearchScope
+	// AccountID 在 Scope=All 时忽略，其余两档必填。
+	AccountID string
+	// ParentRelPath 是 Scope=Dir 的子树根（账号内相对路径；自身不计入结果）。
+	ParentRelPath string
+	// Keyword 必须已由调用方折叠为 name_lower 的形态（model.LowerASCII）。
+	Keyword string
+	// Limit 是"期望返回的条数"，实现内部另加 1 做截断探测。
+	Limit int
+}
+
+// NodeSearchResult 是搜索的返回（Truncated 由 LIMIT+1 探测得出）。
+type NodeSearchResult struct {
+	Items     []model.Node
+	Truncated bool
+}
+
 // NodeStore 是 nodes 表的读写接口。
 type NodeStore interface {
 	// Upsert 按 (account_id, rel_path_hash) 幂等写入，返回节点自增 ID。
@@ -98,6 +131,12 @@ type NodeStore interface {
 	// 调用方必须保证相关子项行已落库（先刷 nodes 批再刷标记）；按 500 条切片
 	// 分事务提交（SDD 长事务禁令）。幂等：子项已有 parent_id 时不重写。
 	UpdateChildCountByPath(ctx context.Context, accountID string, markers []DirMarker) error
+	// Search 按 name_lower 前缀检索（GET /files/search 的数据源，M3）。
+	//
+	// 语义：前缀匹配（不做中缀/模糊，那需要 FTS5，留 M5）；`is_trashed=1` 的行
+	// 一律不返回；排序与 List 一致（is_dir DESC, name_sort ASC, id ASC）。
+	// 全仓只有 sqlite.nodeStore 一个实现，加方法不破坏任何 fake。
+	Search(ctx context.Context, q NodeSearchQuery) (*NodeSearchResult, error)
 }
 
 // DirMarker 是 UpdateChildCountByPath 的单条载荷（目录摘要 + 子项挂父）。
