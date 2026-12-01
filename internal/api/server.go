@@ -221,7 +221,9 @@ func (s *Server) routes() {
 	// M3 批量与检索（增量设计 §3）：tree 走驱动、search 走索引、delete/move/copy 是批量写。
 	mux.HandleFunc("GET "+prefix+"/files/tree", s.handleFilesTree)
 	mux.HandleFunc("POST "+prefix+"/files/delete", s.handleBatchDelete)
-	// T04 补：/files/move、/files/copy、/files/search（见 handlers_files_move.go / search.go）
+	mux.HandleFunc("POST "+prefix+"/files/move", s.handleMove)
+	mux.HandleFunc("POST "+prefix+"/files/copy", s.handleCopy)
+	mux.HandleFunc("GET "+prefix+"/files/search", s.handleSearchFiles)
 	// 事件（SSE 实时推送）
 	mux.HandleFunc("GET "+prefix+"/events", s.handleEvents)
 	// 传输
