@@ -288,6 +288,14 @@ info:
       只有 `/files/upload` 的流式场景）。另在 400 描述里写明：`sort`/`order`/`state`/`type`
       **传非法取值也不报错**（压根没解析），`limit` 越界/非数字**静默钳制**——
       **本端点没有「枚举非法」「越界」这类 400 面**。
+      ⑩**`GET /files/stat` 同批补齐错误面，并把两个端点的 404 拆开写**：`/files/stat` 补
+      **400**（`requirePath`，只读 `path` 一个参数，无别的 400 面）与 **502**（`Stat` 同样打上游，
+      与 `/files` 的 502 同源）。同时 `GET /files` 与 `GET /files/stat` 的 404 由 `$ref NotFound`
+      改为内联说明，**拆成三个来源**：`STORE_NOT_FOUND`（`path` 首段的账号别名不存在，
+      `GetByAlias` → `sql.ErrNoRows`，配置/客户端错误、重试无用）、`CLOUD_NOT_FOUND`（上游明确 404，
+      路径/目录不存在）、`CLOUD_NOT_FOUND`（驱动未知，P1-09 整改后复用此码）。并写明
+      **「空 `entries` 不能反推目录不存在」**：mock 的 `List` 只按前缀过滤内存条目、无存在性检查，
+      对不存在的目录返回 `entries: []` 而不报 404——只有会真报 404 的驱动（webdav/alist）才有这个信号。
       **兼容性**：`items` → `entries` 与元素 schema 更换，对「按旧 `FileList` 写的客户端」是
       **破坏性**的，但那种客户端**本来就取不到数据**（响应里根本没有 `items` 键），
       且 1.x 未发布、无实际受影响客户端——故性质是**更正而非破坏**。
@@ -1318,7 +1326,23 @@ paths:
             本端点**没有**「枚举取值非法」这条 400 面。`limit` 同理：`0` / 负数 / 非数字 →
             **静默回落默认值 200**，`>1000` → **静默取 1000**，**都不报 400**
             （尽管共享参数 `Limit` 声明了 `minimum: 1, maximum: 1000`）。
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404":
+          description: |
+            **404 在这里有三个来源，`code` 不同、含义也不同，不要一律当「目录不存在」**：
+            - **`STORE_NOT_FOUND`**（「索引中不存在该记录」）：`path` 的第一段是账号别名，
+              该别名的**账号不存在**（`GetByAlias` → `sql.ErrNoRows`）。这是**配置/客户端错误**，
+              重试无用，应引导用户先添加账号。
+            - **`CLOUD_NOT_FOUND`**：**上游明确 404**——目录/路径在云端不存在
+              （webdav/alist 系会把上游 404 映射成此码）。用户删过、或路径拼错。
+            - **`CLOUD_NOT_FOUND`**：**驱动未知**（`driveId` 无法解析；【评审 P1-09 整改】后
+              旧的驱动未知码已删除，统一复用此码）。
+            ⚠️ **不能用「空 `entries`」反推目录不存在**：mock 驱动对不存在的目录**不报 404**，
+            直接返回 `entries: []` + `total: -1` + `hasMore: false`（它的 `List` 只是按前缀过滤
+            内存条目，没有存在性检查）。**判「空目录」还是「不存在」，只有 404 是可靠信号，
+            且要在 webdav/alist 这类会真报 404 的驱动上才有这个信号。**
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "502": { $ref: "#/components/responses/UpstreamError" }
         "503": { $ref: "#/components/responses/DriverPanic" }
     delete:
@@ -1386,7 +1410,19 @@ paths:
             - 要拿状态请调 **`GET /sync-entries?syncRootId=<root>&path=<relPath>`**
               （返回 `SyncEntry`）。**旧指引「对 `path` 再调本端点取 `cacheState`」是错的**，
               见 CONTRACT-DELTA #24 对 #23 ⑫ 的更正。
-        "404": { $ref: "#/components/responses/NotFound" }
+        "400":
+          description: |
+            `PARAM_INVALID`：**`path` 缺失或为空**（`requirePath`）。本端点**只读 `path` 一个参数**，
+            没有别的 400 面（无分页、无枚举参数）。
+        "404":
+          description: |
+            **404 有两个来源，`code` 不同、含义不同**：
+            - **`STORE_NOT_FOUND`**：`path` 首段的**账号别名不存在**（配置/客户端错误，重试无用）；
+            - **`CLOUD_NOT_FOUND`**：**上游明确 404**（该路径在云端不存在）；驱动未知亦用此码。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   /files/upload:
