@@ -190,6 +190,43 @@ info:
       **兼容性说明**：③的 5 处属**契约向实现收敛**。其中 `Metrics` 删掉的 `transfer.upBps`/`downBps`
       与 `cache.hitRate7d`、`DiagnoseReport` 的 `totalMs`/`items[]` 从未有任何实现产出过，
       `reset-breaker` 的 409 从未被返回过，故按旧形状实现的客户端不存在（1.x 未发布阶段）。
+      **第二十二轮回写（2026-11-27，files 组 5 端点落地后回写，代码 `6a7ca05` / `0aef8cc` /
+      `59b0b1d` / `b6c4b7d` / `3d19467` / `e13c91e`）**：
+      实测 `paths` 81 / `operations` 95 / `schemas` 49 均不变（本轮回写**只改标记、描述与
+      2 个 schema 的属性说明，不增删任何 path / operation / schema**）。计数变化：
+      `已实现` 69 → **74**、`M3 待实现` 24 → **19**、`等价实现` 2（不变）（74+2+19=95）。
+      ①**清掉 5 条 M3 标记**：`GET /files/tree`、`POST /files/delete`、`POST /files/move`、
+      `POST /files/copy`、`GET /files/search`。**旧叙述同步删除**（「当前未注册该路由」
+      「确认流基础设施已就绪可复用，实现时直接复用」等）——同一份文档不能一边写已实现一边
+      写调不通。
+      ②**`POST /files/delete` 的契约变更（本轮唯一新增入参）**：`requestBody` 新增
+      **`confirmWord`**（string，`mode=permanent` 必填，缺失/不符 → 400 `PARAM_INVALID`，
+      且**先校验词再消费令牌**）；补 400 / 501 响应；403 描述补「`mode=permanent` 无条件
+      进确认流」「`impact.incomplete=true` 时强制确认且 `bytes=0`」与 `impact.files` 口径
+      （递归展开、**含不存在路径计 1**）。**性质**：把 FR-24 的手输确认从「纯前端协议」
+      变成**服务端可校验**的入参——按旧形状（不带 `confirmWord`）调 `mode=permanent`
+      会稳定吃 400，这是**有意的收紧**，不是兼容性回归。
+      ③**`GET /files/tree` 的节点 schema 新增 `isDir`**（**兼容性扩充**：契约原缺、
+      实现一直在返回；`depth=2` 的扁平列表没有它分不清「空目录」与「文件」）。同时写明
+      `depth` = **展开轮数**（不是 uniform `depth+1`：`depth=2` 再展开两轮、至多三层）、
+      `hasChildren` **乐观恒 true**、`cacheState` **仅盘内**、单次 1000 条上限（无 cursor）、
+      数据源是**驱动**（索引的 `parent_id` 在 poll 路径落 NULL，按索引建树会漏条目）。
+      ④**三个 501 语义写进契约**（delete 的 trash 不支持 / move+copy 的跨账号 /
+      search 的 `deep=1`）：均为**能力缺失**（该驱动永远不支持 / 该项能力本期没做），
+      故不用 503（`DRIVER_*`/503 表示驱动**此刻**故障）。
+      ⑤**`/files/move` 的 `relayTaskIds` 恒为 `[]`、`/files/copy` 的 `degraded` 恒为
+      `false`**：契约原设计要求「跨账号受理并返回 relay 任务 ID」/「无原生复制时降级为
+      下载→上传并标 `degraded=true`」。**本期裁决是诚实拒绝**——relay 执行分支与字节级
+      复制降级都不存在，造任务 = 造一条立刻 failed 的死任务，谎报 `degraded=true` =
+      让前端以为结果是复制出来的。两处字段保留只为形状稳定，**不是「暂时为空/将来变 true」**。
+      ⑥**`ConfirmChallenge` / `ConfirmImpact` 的过期描述更正**：`/files/delete` 已成为
+      本 schema 的**第二个签发点**（第 4535 行附近原写「唯一签发点是 direction、delete 尚未
+      实现」）；`impact.bytes` 原文「当前所有签发点都是 0」已过期——delete 现在会真实聚合
+      字节（仅 `incomplete` 时回 0）。
+      ⑦**`Idempotency-Key` 的实际语义写进 3 个批量端点**（既有裁决的落地位置）：**缺失不
+      拒绝**（只记 `files.idempotency.missing` 警告、**无幂等保护**），带了才真幂等
+      （24h 内存表、键含端点前缀、只缓存 2xx、指纹排除 `confirmToken`/`confirmWord`）。
+      原文「本请求**必须**携带 `Idempotency-Key`」与实现不符，已改。
     - **1.2.0**：ADR-04 改判为「代码复用 + 整体 AGPL-3.0」（用户决定 D1），ADR-05 降级为
       「单进程内置 + 编译期裁剪」，OneDrive 移出 MVP（D3，P0 由 5 驱动降为 4）。
       **删除 3 个 path / 3 个操作**：`/drivers/{driveId}/install`（sidecar 安装语义消失）、
@@ -234,8 +271,11 @@ info:
       响应 `data` 为 `ConfirmChallenge`（含 `confirmToken` 与影响面）。前端流程固定两步：
       **首次调用拿 challenge → 用户确认 → 带 `confirmToken` 重放**。规则：
       token **单次有效**、有效期 **10 分钟**、**绑定影响面摘要**
-      （`sha256(sorted(paths) + count + bytes)`）；影响面已变化时 token 失效并返回
+      （`sha256(sorted(paths) + count + bytes)`）与**作用域**（`root:<id>` / `files:delete:<mode>`，
+      跨端点/跨对象重放一律 `SYS_CONFIRM_STALE`）；影响面已变化时 token 失效并返回
       **409 `SYS_CONFIRM_STALE`**（前端需重新取一次 challenge）。
+      **`mode=permanent` 的删除无条件进确认流**（与规模无关），且必须回填挑战里下发的
+      **手输确认词** `confirmWord`（FR-24，服务端校验，缺失/不符 → 400 `PARAM_INVALID`）。
     - 驱动内部错误（`DRIVER_PANIC*`）统一返回 **503**，见 `components/responses/DriverPanic`。
     - **未知 API 路径 = JSON 404，绝不回落 UI**（【第十八轮回写 2026-11-26，代码 `cafd59e`】）：
       `/api` 与 `/api/*` 命名空间内**没有**任何路由认领的请求，统一返回统一错误壳的 **404**
@@ -244,14 +284,12 @@ info:
       JSON 解析处炸，排查成本极高）。**路径存在但方法不对**仍保持 **405 + `Allow` 头**（不得降级成
       404，否则调用方会以为接口被删）。UI 路径（`/`、`/drive`、`/settings`…）继续由 SPA 接管。
 
-    ## 实现状态图例（契约 ↔ 实现对齐，2026-11-26 实测）
+    ## 实现状态图例（契约 ↔ 实现对齐，2026-11-27 第二十二轮实测）
 
     本契约**同时**承载「已挂牌可直接调」与「已承诺待实现」两类端点，读者不该靠猜。
     标记打在 **operation 级**（不是 path 级）：同一 path 的不同方法可以不同档——
-    例如 `/transfers` 的 `GET` 与 `POST` 都已实现；`/files/delete` 的**批量**语义
-    （`paths[]` + `>50 项 / >1GB` 确认流）**仍是 `M3 待实现`**——本轮回写曾把它标成
-    「等价实现 `DELETE /files`」，**已撤回**：`DELETE /files` 只删**单条目**，而「批量 =
-    逐条循环」恰恰是确认流要防的行为（详见该端点说明）。
+    例如 `/transfers` 的 `GET` 与 `POST` 都已实现；`DELETE /files`（单条目、204 无体）与
+    `POST /files/delete`（批量 + 强制确认流）**两条都已在跑**、语义不同，见各自说明。
 
     | 标记（写在 `description` 首行） | 含义 | 能否直接调 |
     |---|---|---|
@@ -259,20 +297,18 @@ info:
     | `**实现状态：M3 待实现**` | 契约已定、**当前未注册路由**，调用必得 404（`STORE_NOT_FOUND`，message `接口不存在: <METHOD> <PATH>`） | ❌ 调不通 |
     | `**等价实现：<path>**` | 契约承诺的**形状**未实现，但同等能力经另一条**已实现**端点可用（标记内写明是哪条、请求体怎么填） | ⚠️ 改调等价端点 |
 
-    **计数（脚本实测，勿口算；§12.6 有复现命令）**：`paths` **81** / `operations` **95** / `schemas` **49**；
-    其中**已实现（无标记）69**、**`等价实现` 2**（`POST /downloads` → `POST /transfers`、
-    `POST /uploads` → `POST /files/upload`）、
-    **`M3 待实现` 24**。等式：**69 + 2 + 24 = 95 = operation 总数**（第二十一轮实测，脚本见
-    `.workbuddy/` 临时校验脚本，未入库）。
+    **计数（脚本实测，勿口算；`python .workbuddy/check_coverage.py` 可复现）**：
+    `paths` **81** / `operations` **95** / `schemas` **49**；
+    其中**已实现（无标记 + 显式已实现标记）74**、**`等价实现` 2**（`POST /downloads` →
+    `POST /transfers`、`POST /uploads` → `POST /files/upload`）、
+    **`M3 待实现` 19**。等式：**74 + 2 + 19 = 95 = operation 总数**（第二十二轮实测）。
 
-    **剩下 24 条 M3 操作全部「能力确实未实现或未达契约的安全要求」，契约保留不删**——删契约等于
-    悄悄砍掉 SRS 已承诺的能力；每条都写明了缺失原因或当前替代路径。其中：
-    - `POST /uploads` 与 `POST /downloads` 两条**能力已可用**（经另一条已实现端点，`/uploads` 还带
-      性能代价），故标「等价实现」、不计入 M3；
-    - `POST /files/delete` **不计入等价实现**：`DELETE /files` 只能删单条目，无法提供本端点承诺的
-      「批量 + `>50` 项 / `>1GB` 强制确认」这条**安全要求**，「逐条循环」正是它要防的行为。
+    **剩下 19 条 M3 操作全部「能力确实未实现」**（不再是「未达安全要求」——files 组的
+    批量删除确认流已在第二十二轮落地），契约保留不删：删契约等于悄悄砍掉 SRS 已承诺的能力。
+    其中 `POST /uploads` 与 `POST /downloads` 两条**能力已可用**（经另一条已实现端点，
+    `/uploads` 还带性能代价），故标「等价实现」、不计入 M3。
 
-    **逐条的里程碑、前置条件与排期状态见 SDD §12.2.1「契约 M3 待实现清单」**。
+    **逐条的里程碑、前置条件与排期状态见 SDD §12.2.1「契约 M3 待实现清单」（19 条）**。
     这张映射表是**唯一**回答「某条 M3 什么时候能用上」的地方：本文件的标记只说明
     「现在调不通」，不携带排期；标记会随代码推进而过期（第十九轮就发生过一次——
     `/drivers/{driveId}/capabilities` 打完 M3 的同一批里被实现），因此**判断能不能调
@@ -1182,8 +1218,9 @@ paths:
 
         - **本端点**：单条目、立即执行、走驱动 `Delete(trash=true)`（**回收站优先**，驱动不支持
           回收站时按驱动能力降级为永久删除）、**不支持确认流**、**不要求 `Idempotency-Key`**。
-        - `POST /files/delete`（**M3 待实现**）：批量 >50 项 / >1GB 才需要二次确认的那条，
-          见该端点的状态说明。批量删除请**不要**循环调本端点绕过确认流。
+        - `POST /files/delete`（**已实现**）：**批量 + 强制确认流**（`>50` 项 / `>1GB` /
+          展开条目>50 / 影响面不完整；`mode=permanent` 无条件确认并要求手输 `confirmWord`）。
+          批量删除请**不要**循环调本端点绕过确认流。
 
         **⚠️ 响应契约**：成功 **`204 No Content`，响应体为空**——**不返回** `{code,message,data,traceId}`。
         按 Envelope 解析（`resp.json()`）会在空体上抛「unexpected end of JSON input」；
@@ -1347,14 +1384,50 @@ paths:
   /files/tree:
     get:
       tags: [files]
-      summary: 目录树懒加载（单层）
+      summary: 目录树懒加载（`depth` = 展开轮数，非「层深」）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十二轮回写，代码 `6a7ca05` + `0aef8cc`）**。
+
+        **数据源是驱动，不是索引**（显式偏离，原因见 SDD §7.3）：服务端对 `path` 先
+        `Stat` 再 `List` 逐层列举。为什么不走索引：对账 poll 路径建 `nodes` 行时
+        `parent_id` 落 **NULL**（只有全量扫描才回填），按 `parent_id` 导航会「少几条」——
+        比空树更难排查；未对账账号的索引更是空的，而树是浏览入口，空树等于功能不可用。
+        索引在这里**只用于 `cacheState` 富化**（`sync_state` 点查），不参与树的形状。
+
+        **`depth` 语义 = 展开轮数，不是 uniform `depth+1`**（易误读，逐条写明）：
+        - `depth=1`（缺省）→ **只列本层**（`path` 的直接子项），不预取任何下一层；
+        - `depth=2` → 本层**再展开两轮**，合计**至多三层**（`path` 自身不计入 `nodes[]`）；
+        - `depth <= 0` → 按 1 处理；`depth > 2` → **按 2 处理**（服务端钳制，不报 400）。
+        `depth=2` 是**尽力预取**而非「保证两层全量」：最多展开 **100** 个目录、输出至多
+        **5000** 个节点，超出的目录保持 `hasChildren=true`，由前端按需再请求（结果不失真）。
+
+        `depth=2` 的扁平列表里，`isDir` 是区分「空目录」与「文件」的唯一依据（见节点
+        schema，属**兼容性扩充**字段）。
+
+        **`hasChildren` 是乐观值**：对目录恒为 `true`，不读索引的 `child_count`——
+        该列在对账 poll 路径常为 `-1`（未完整枚举），据此判 `false` 会让用户永远看不到
+        可展开的目录（不可恢复的 UI 缺陷）；恒 `true` 的代价只是多一次展开请求。
+
+        **`cacheState` 只在盘内是真实值**：仅当节点路径落在某个同步盘的云端路径内时，
+        服务端才按 `sync_state` 点查；**盘外恒为 `uncached`**——这是准确值而非缺省值
+        （不在同步盘内的文件本来就没有本地内容）。
+
+        **404**：`path` 不存在（`CLOUD_NOT_FOUND`，由驱动 `Stat` 给出）。
+        **400 `PARAM_CLOUD_NOT_DIR`**：`path` 指向**文件**——返回空树会被误读成「这个目录
+        是空的」，那是不可恢复的误导。
+
+        单次至多返回 **1000** 条（`model.PageMaxLimit`，驱动分页上限）。**本期契约没有
+        `cursor` 参数**：超出上限时服务端只记一条 debug 日志（`files.tree.truncated`）让
+        「目录大到看不全」可观测，**不做截断标记、也不分页**——需要完整列举的调用方改用
+        `GET /files`（游标分页）。
       parameters:
         - $ref: "#/components/parameters/VirtualPath"
         - name: depth
           in: query
-          schema: { type: integer, default: 1, maximum: 2 }
+          description: |
+            **展开轮数**（不是「层深」）：`1` = 只列本层，`2` = 再展开两轮（至多三层）。
+            越界不报错，服务端钳制到 `[1, 2]`。
+          schema: { type: integer, default: 1, minimum: 1, maximum: 2 }
       responses:
         "200":
           description: OK
@@ -1370,13 +1443,37 @@ paths:
                         properties:
                           nodes:
                             type: array
+                            description: 单次至多 1000 条（无 cursor，超出不标记）
                             items:
                               type: object
                               properties:
-                                path: { type: string }
+                                path:
+                                  type: string
+                                  description: 完整虚拟路径（`/drive/account/relPath`，段已转义），前端按它建树
                                 name: { type: string }
-                                hasChildren: { type: boolean }
-                                cacheState: { $ref: "#/components/schemas/CacheStateEnum" }
+                                isDir:
+                                  type: boolean
+                                  description: |
+                                    **兼容性扩充字段**（契约原缺，实现一直在返回）：`depth=2` 的扁平列表
+                                    没有它就无法区分「空目录」与「文件」。按旧契约（无此字段）解析的客户端
+                                    不受影响——新增字段不改变既有字段语义。
+                                hasChildren:
+                                  type: boolean
+                                  description: |
+                                    **乐观值**：对目录恒 `true`、对文件恒 `false`。不读索引 `child_count`
+                                    （poll 路径常为 -1）；`true` 的代价只是多一次展开请求，`false` 会让
+                                    可展开的目录永远打不开。
+                                cacheState:
+                                  $ref: "#/components/schemas/CacheStateEnum"
+        "400":
+          description: |
+            `PARAM_INVALID`（`path` 缺失/非法）/ **`PARAM_CLOUD_NOT_DIR`**（`path` 指向文件，
+            目录树只能展开目录）
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { $ref: "#/components/responses/UpstreamError" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   /files/mkdir:
@@ -1453,29 +1550,58 @@ paths:
   /files/delete:
     post:
       tags: [files]
-      summary: 批量删除（>50 项或 >1GB 必须先确认）
+      summary: 批量删除（>50 项或 >1GB 必须先确认；`mode=permanent` 无条件确认 + 手输确认词）
       description: |
-        **实现状态：M3 待实现**
-        `DELETE /files`（单条目，body `{"path":...}`）可删除单个条目，但**不是本端点的等价实现**：
-        本端点承诺的「批量 + `>50` 项 / `>1GB` 必须先确认」是**安全要求**，而"逐条循环调用"
-        恰恰是它要防的行为。批量删除 UI 在确认流落地前**不得**以循环替代。
+        **实现状态**：**P0 已实现（第二十二轮回写，代码 `6a7ca05` + `0aef8cc` + `3d19467`）**。
+        与 `DELETE /files`（单条目，body `{"path":...}`）**不是**等价关系：本端点是**批量 +
+        强制确认流**，两者并存各管一件事；「批量 = 逐条循环调 `DELETE /files`」恰恰是确认流
+        要防的行为（每次单删都不触发确认，用户一次丢 60 个文件也没有一次二次确认）。
 
-        **为什么不能标「等价实现」**（第二十一轮裁决记录，曾误标后撤回）：标成等价实现等于让这条
-        安全要求从待办里消失——读者看到「有等价物」就不会再来补确认流，而实际可用路径恰恰绕开了
-        它。**能力层面**确实能删到文件，**安全层面**完全不等价，所以只能留在 M3。
+        **影响面从驱动递归聚合，不查索引**：服务端对每个提交路径 `Stat`（目录再递归 `List`）
+        累加条目数与字节数。为什么不用索引 `SUM(size)`：未对账目录在索引里可能压根不存在，
+        `SUM=0` 会让一次 5GB 的删除**不触发确认**——那是安全漏洞，不是性能问题。
+        预算 **5000 条 / 5s**，任一超限即 `impact.incomplete=true`，此时**强制确认且
+        `impact.bytes=0`**（契约里 `0` = 未知/未聚合；给一个偏小的数字比给 0 更危险）。
 
-        本端点**批量**语义（`paths[]` + `mode` + `>50 项 / >1GB` 确认流）**当前未注册该路由**，
-        调用得 404。**确认流基础设施已就绪可复用**——`internal/api/confirm.go` 的签发/校验
-        （单次 token、10 分钟、绑定影响面摘要、`SYS_CONFIRM_STALE`）已在
-        `POST /sync-roots/{id}/direction` 上首次落地并通过回归，本端点实现时直接复用，
-        只需补「批量影响面聚合（files/bytes/sample）」，无需另造一套。下方 403/409 的
-        `SYS_CONFIRM_REQUIRED` / `SYS_CONFIRM_STALE` 契约**保持有效**，实现时必须原样遵守。
-        本契约**保留不删**：SRS `FR-24` 删除与「危险操作二次确认」有明确要求。
+        **`impact.files` 的口径**（易误读，写明）：**递归展开后的条目数**——目录自身 +
+        其子树内全部条目的合计。**不存在的路径也计 1 条**：影响面回答的是「用户一次提交了
+        多少个目标」，与它们是否还存在无关；若不计，「51 个已删文件」这种请求会静默跳过确认
+        （混入已删路径即可绕过确认）。字节数无从聚合，故只计条目不累加字节。
 
-        二次确认（【评审 P0-04 整改 2026-11-14】）：`paths` 数量 > 50 **或** 合计字节 > 1GB 时，
-        未携带 `confirmToken` 的请求返回 **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`
-        （含影响面 `files/bytes/sample[]`）。前端确认后带 `confirmToken` 重放；token 单次有效、
-        10 分钟过期、绑定影响面摘要，影响面已变化返回 **409 `SYS_CONFIRM_STALE`**。
+        **触发二次确认的条件**（实现是契约的**超集**，只多确认、不少确认）：
+        `len(paths) > 50` **或** 展开条目数 `> 50` **或** `bytes > 1GB` **或**
+        `impact.incomplete=true`。追加「展开条目数」与「incomplete」两条的原因：提交**1 个**
+        含 10000 个 1KB 文件的目录，在契约原口径下（`paths=1`、`bytes<1GB`）不触发确认，
+        用户却一次性丢 10000 个文件——与 FR-24 的意图直接冲突。
+
+        **`mode=permanent` 无条件进确认流**（本条即使只有 1 个 10KB 文件也返回 403）：
+        确认词（`"永久删除"`）只在挑战里下发，若不进确认流，前端就必须把文案硬编码下来
+        才能通过服务端校验——那等于让「禁止前端自造文案」这句话失效。永久删除不可恢复，
+        多一次确认是 FR-24 的安全超集。
+
+        **`mode=permanent` 必须回填 `confirmWord`**（服务端校验，不是纯前端协议）：
+        重放时 `confirmWord` 缺失或不等于挑战里下发的词 → **400 `PARAM_INVALID`**；
+        **词校验在消费令牌之前**，所以输错词**不会烧掉令牌**（用户改对后可直接重放，
+        不必重新取挑战）。`mode=trash` 忽略该字段（不报错）。
+
+        **`mode=trash` 而驱动不支持回收站 → 501（整批拒绝、零副作用）**：闸门在签发挑战
+        **之前**，一条都不删、也不会「先让用户确认、再告诉他做不了」。语义上这是**能力缺失**
+        而非参数错误，故不用 400；也不用 503（`DRIVER_*` 族表示「驱动此刻故障/不可用」，
+        这里是**该驱动永远不支持**，属 501 Not Implemented）。
+
+        二次确认流程（【评审 P0-04 整改 2026-11-14】）：需确认且未携带 `confirmToken` 时返回
+        **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`（含影响面
+        `files/bytes/sample[]`、`confirmWord`、`reason`）。前端确认后带 `confirmToken`
+        （+ `confirmWord`）重放；token 单次有效、10 分钟过期、绑定影响面摘要与作用域
+        （`files:delete:<mode>`，**不能拿方向切换的令牌来删文件**），影响面已变化返回
+        **409 `SYS_CONFIRM_STALE`**。
+
+        **`Idempotency-Key` 的实际语义**：**缺失不拒绝**（既有裁决，老客户端仍可用），
+        只记 `files.idempotency.missing` 警告，此时**没有幂等保护**（重试会真执行第二次，
+        对已删条目得到 `CLOUD_NOT_FOUND`）；带了则真幂等（24h 内存表，键含端点前缀，
+        只缓存 2xx）。指纹**只含 `paths` + `mode`**，`confirmToken` 与 `confirmWord`
+        **不参与**——否则「首调 403 → 带 token 重放」会被判成同 key 不同 payload → 409，
+        确认流永远走不通。同一 key 用于不同 payload → 409 `SYS_IDEMPOTENCY_CONFLICT`。
       requestBody:
         required: true
         content:
@@ -1484,11 +1610,18 @@ paths:
               type: object
               required: [paths, mode]
               properties:
-                paths: { type: array, items: { type: string } }
+                paths: { type: array, items: { type: string }, minItems: 1 }
                 mode: { type: string, enum: [trash, permanent] }
                 confirmToken:
                   type: string
                   description: 由 403 响应中的 `ConfirmChallenge.confirmToken` 获取；单次有效
+                confirmWord:
+                  type: string
+                  description: |
+                    **`mode=permanent` 时必填**：用户在确认框里**手工输入**的确认词，值必须是
+                    403 挑战里 `ConfirmChallenge.confirmWord` 下发的那个（当前为 `"永久删除"`）。
+                    缺失或不符 → **400 `PARAM_INVALID`**，且**先校验本字段再消费 `confirmToken`**
+                    （错词不烧令牌）。`mode=trash` 忽略本字段（不报错）。
       responses:
         "200":
           description: OK
@@ -1500,10 +1633,23 @@ paths:
                   - type: object
                     properties:
                       data: { $ref: "#/components/schemas/BatchResult" }
+        "400":
+          description: |
+            `PARAM_INVALID`：`mode` 非 `trash|permanent`、`paths` 为空、路径非法，
+            **或 `mode=permanent` 时 `confirmWord` 缺失/不匹配**（后者在消费令牌之前校验）。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "403":
           description: |
             `SYS_CONFIRM_REQUIRED`：需二次确认。`data` = `ConfirmChallenge`
-            `{confirmToken, expiresAt, impact:{files,bytes,sample[]}}`
+            `{confirmToken, expiresAt, impact:{files,bytes,sample[]}, confirmWord?, reason}`。
+            **触发条件**：`len(paths)>50` 或 展开条目数 `>50` 或 `bytes>1GB` 或
+            `impact.incomplete=true`（影响面预算 5000 条 / 5s 耗尽），
+            **以及 `mode=permanent` 无条件触发**（与规模无关）。
+            `impact.files` = **递归展开的条目数**（目录自身 + 子树；**不存在的路径也计 1**）；
+            `impact.incomplete=true` 时 `impact.bytes` 恒为 **0**（= 未知，不是「零字节」），
+            且 UI **必须**按「影响面未知、可能更多」展示、不得据 0 判断「没有字节」。
           content:
             application/json:
               schema:
@@ -1513,7 +1659,16 @@ paths:
                     properties:
                       data: { $ref: "#/components/schemas/ConfirmChallenge" }
         "409":
-          description: "`SYS_CONFIRM_STALE`：影响面已变化，`confirmToken` 失效，需重新获取 challenge"
+          description: "`SYS_CONFIRM_STALE`：影响面已变化 / 令牌已用或过期 / 作用域不匹配（如拿方向切换的令牌），需重新获取 challenge；`SYS_IDEMPOTENCY_CONFLICT`（同一 `Idempotency-Key` 用于不同 payload）"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "501":
+          description: |
+            `DRIVER_UNSUPPORTED`：`mode=trash` 而所涉账号的驱动 `cap.SupportsTrash=false`。
+            **整批拒绝、零副作用**（闸门在签发挑战之前，一条都不删）。`message` 指引改用
+            `mode=permanent` 显式确认永久删除。不用 503 的原因：`DRIVER_*`/503 表示驱动
+            **此刻**故障，而这里该驱动**永远**不支持回收站（能力缺失）。
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -1522,14 +1677,40 @@ paths:
   /files/move:
     post:
       tags: [files]
-      summary: 移动（【评审 P0-03 整改】矩阵与 UI 已承诺，1.3.0 补契约）
+      summary: 批量移动（单条失败不中断；跨账号 501）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十二轮回写，代码 `6a7ca05` + `59b0b1d`）**。
 
-        `srcs` 中任一路径为 `dst` 的祖先或其后代 → 400 `PARAM_MOVE_INTO_SELF`。
-        目标父路径落在另一同步盘的云端路径内（同账号父子嵌套）→ 400 `PARAM_CLOUD_NESTED`。
-        跨账号移动走中转任务（`kind=relay`），本端点只受理并返回任务 ID。
-        本请求**必须**携带 `Idempotency-Key`。
+        两阶段执行（**请求级校验在任何副作用之前，任一不合法 → 整批 400**）：
+        1. **请求级校验**：
+           - `srcs` 中任一路径为 `dst` 的祖先或其后代 → 400 `PARAM_MOVE_INTO_SELF`
+             （**按段边界双向判定**：`/a/b` 与 `/a/bc` 不互为祖先，只比字符串前缀会误杀）；
+           - 目标父路径落在**同账号**的另一同步盘云端路径内 → 400 `PARAM_CLOUD_NESTED`
+             （判定按 **`sync_roots.account_id` 与账号 ID 比对**，不是拿路径里的别名比——
+             别名比会一条盘都匹配不上，嵌套校验形同不存在）；
+           - **跨账号 → 501**（见下）。
+        2. **逐条顺序执行**，单条失败进 `failed[]`、不中断整批。`failed[].path` 的粒度是
+           **用户提交的那个 path**，不是展开后的子路径（UI 按 `failed[].path` 重试才不会
+           重发用户从未「提交过」的子路径）。
+
+        **`conflictPolicy=ask`（缺省值）在批量端点降级为该条失败**：HTTP 一次性请求承载不了
+        「每条都问用户」，该条记 `failed{code:CLOUD_CONFLICT}`，`message` 提示改用
+        `skip/overwrite/rename`。正确用法是 UI 拿到 `failed[]` 后弹冲突框、换策略重放。
+        `overwrite` 对目录目标不生效（`PARAM_INVALID`：不支持目录覆盖）；`skip` 计为**成功**
+        （已是期望状态）；`rename` 探测 `name (n).ext`（最多 50 次）。
+
+        **跨账号 → 501（不是「受理并返回 relay 任务 ID」）**：契约原设计要求跨账号移动
+        「走中转任务（`kind=relay`），本端点只受理并返回任务 ID」。**本期的裁决是诚实拒绝**：
+        传输引擎 `transport/relay` 执行分支**不存在**，建任务只会得到一条立刻 `failed` 的
+        **死任务**——那是对调用方谎报成功（前端会显示「已提交」然后永远不完成），比 501 更糟。
+        因此跨账号在**请求级**（任何副作用之前）返回 **501 `DRIVER_UNSUPPORTED`**，
+        `message` 指明缺 relay 引擎。同理 **`relayTaskIds` 恒为 `[]`**：字段保留是为了契约
+        形状稳定（客户端少一次改类型），**不是「暂时为空、以后会填」**。
+
+        **`Idempotency-Key` 的实际语义**：**缺失不拒绝**（既有裁决），只记
+        `files.idempotency.missing` 警告，此时**没有幂等保护**（重试会再执行一次，已搬走的
+        源得到 `CLOUD_NOT_FOUND`、不会重复搬数据）；带了则真幂等（24h 内存表、键含端点前缀、
+        只缓存 2xx，指纹 = `srcs + dst + conflictPolicy`，`ask` 与省略等价）。
       requestBody:
         required: true
         content:
@@ -1544,6 +1725,7 @@ paths:
                   type: string
                   enum: [skip, overwrite, rename, ask]
                   default: ask
+                  description: 缺省 `ask`；批量端点无法逐条交互，`ask` 命中已存在目标时该条记 `failed{CLOUD_CONFLICT}`
       responses:
         "200":
           description: OK
@@ -1561,12 +1743,16 @@ paths:
                             properties:
                               relayTaskIds:
                                 type: array
-                                description: 跨账号移动时产生的中转任务（同账号为空）
+                                description: |
+                                  **恒为 `[]`**：跨账号移动在请求级直接 501（无 relay 执行分支），
+                                  本字段只用于保持契约形状稳定，不是「待填充」。
                                 items: { type: string }
         "400":
           description: |
-            `PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` / `PARAM_NAME_INVALID` /
-            `PARAM_CASE_COLLISION`
+            `PARAM_MOVE_INTO_SELF`（目标在源内部或源在目标内部，按段边界双向判定）/
+            `PARAM_CLOUD_NESTED`（目标落在同账号的另一同步盘内）/
+            `PARAM_CLOUD_NOT_DIR`（`dst` 指向文件）/ `PARAM_CASE_COLLISION` /
+            `PARAM_NAME_INVALID` / `PARAM_INVALID`（`srcs`/`dst` 为空、`conflictPolicy` 非法）
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
@@ -1576,18 +1762,38 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
+        "501":
+          description: |
+            `DRIVER_UNSUPPORTED`：**跨账号移动**。`transport/relay` 中转引擎未建，本期
+            **请求级诚实拒绝**而不是受理后返回一条必然 failed 的死任务（见上文）。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   /files/copy:
     post:
       tags: [files]
-      summary: 复制（【评审 P0-03 整改】）
+      summary: 批量复制（单条失败不中断；跨账号 501、无原生复制逐条失败）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十二轮回写，代码 `6a7ca05` + `59b0b1d`）**。
 
-        语义与 `/files/move` 对齐（`PARAM_MOVE_INTO_SELF` 同样用于「复制到自身子目录」）。
-        `cap.SupportsCopy=false` 时服务端降级为「下载 → 上传」，并在 `BatchResult` 中标注降级。
-        本请求**必须**携带 `Idempotency-Key`。
+        语义与 `/files/move` 对齐（同一套请求级校验与逐条执行模型）：
+        `PARAM_MOVE_INTO_SELF` 同样用于「复制到自身子目录」；`PARAM_CLOUD_NESTED` 同样按
+        账号 ID 判跨盘嵌套；**跨账号同样 501**（同一 relay 缺失原因）。
+
+        **`cap.SupportsCopy=false` → 该条 `failed{DRIVER_UNSUPPORTED}`，`degraded` 恒 `false`**：
+        契约原设计写「无原生复制时服务端降级为『下载 → 上传』，并在 `BatchResult` 中标注降级」。
+        **本期没有该降级实现**（字节级复制属异步编排，塞进同步 handler 会把一次明确的操作
+        变成不确定状态），所以：
+        - **逐条失败**而不是整批 400/501：请求本身合法，缺的是**该驱动**的复制能力，
+          批量里其它驱动/路径仍可成功；
+        - **`degraded` 恒 `false`**——没有降级发生就绝不能报 `true`，否则前端会以为
+          「结果是复制出来的」。字段保留只为形状稳定，**不是「将来会变 true」**。
+        `recursive=false` 时目录源逐条 `failed{PARAM_INVALID}`（不做隐式降级）。
+
+        **`Idempotency-Key` 的实际语义**：与 `/files/move` 完全一致（缺失不拒绝、无幂等保护；
+        带了则真幂等，指纹 = `srcs + dst + conflictPolicy + recursive`）。
       requestBody:
         required: true
         content:
@@ -1597,11 +1803,12 @@ paths:
               required: [srcs, dst]
               properties:
                 srcs: { type: array, items: { type: string }, minItems: 1 }
-                dst: { type: string }
+                dst: { type: string, description: 目标目录虚拟路径（不含文件名） }
                 conflictPolicy:
                   type: string
                   enum: [skip, overwrite, rename, ask]
                   default: ask
+                  description: 缺省 `ask`；批量端点无法逐条交互，`ask` 命中已存在目标时该条记 `failed{CLOUD_CONFLICT}`
                 recursive: { type: boolean, default: true }
       responses:
         "200":
@@ -1618,13 +1825,26 @@ paths:
                           - $ref: "#/components/schemas/BatchResult"
                           - type: object
                             properties:
-                              degraded: { type: boolean, description: 无原生复制能力时为 true }
+                              degraded:
+                                type: boolean
+                                description: |
+                                  **恒为 `false`**：本期无「下载 → 上传」字节级复制降级；无原生复制
+                                  的驱动**逐条 `failed{DRIVER_UNSUPPORTED}`**，不谎报降级成功。
         "400":
-          description: "`PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` / `PARAM_QUOTA_EXCEEDED`"
+          description: |
+            `PARAM_MOVE_INTO_SELF` / `PARAM_CLOUD_NESTED` / `PARAM_QUOTA_EXCEEDED` /
+            `PARAM_CLOUD_NOT_DIR` / `PARAM_CASE_COLLISION` / `PARAM_INVALID`
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Envelope" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "501":
+          description: |
+            `DRIVER_UNSUPPORTED`：**跨账号复制**（relay 引擎未建，请求级拒绝）。
+            注意与「驱动无原生复制」区分：后者**不**是本状态码，而是逐条进 `failed[]`。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   /uploads:
@@ -1758,13 +1978,35 @@ paths:
   /files/search:
     get:
       tags: [files]
-      summary: 搜索（默认仅索引；deep=1 走服务端或递归扫描）
+      summary: 搜索（仅索引前缀检索；deep=1 → 501 不实现也不静默降级）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态**：**P0 已实现（第二十二轮回写，代码 `6a7ca05` + `59b0b1d`，索引 `b6c4b7d`）**。
 
-        【评审 P2-03 整改 2026-11-14】单次返回上限统一为 **5000 条**
-        （与 SRS FR-28「超 5000 条截断」一致；SDD §7.3 的 SQL `LIMIT` 同源取该常量）。
-        命中数超过 5000 时 `truncated=true`，前端提示「结果过多，请缩小范围」。
+        **只做索引前缀检索**（`deep=0`，缺省）。`q` 先折叠成小写（`name_lower` 同源），
+        再按**范围比较** `name_lower >= lo AND name_lower < hi` 检索——**不用 `LIKE 'kw%'`**：
+        `name_lower` 是 BINARY 排序，SQLite 只在 `PRAGMA case_sensitive_like=ON` 或列声明
+        `COLLATE NOCASE` 时才为 `LIKE` 用索引，当前两者都不是，`LIKE` 会退化为全表扫描。
+        服务该查询的是 **`idx_nodes_search(name_lower)`**（迁移 v7）；原有的 `idx_nodes_name`
+        是 `UNIQUE(parent_id, name_lower)`，最左前缀是 `parent_id`，**按名检索用不上**
+        （详见 SDD §7.3 的已知偏离登记）。
+
+        **`scope` 三档**（缺省 `account`；**非法取值 → 400，不静默回落**——回落会让拼错的
+        `scope=dri` 表现成「搜到了整个账号」，比报错难排查）：
+        - `dir`：**目录子树**语义，用 **`rel_path` 前缀/范围**（`rel_path >= "dir/" AND
+          rel_path < 上界`），**不用 `parent_id`**——对账 poll 路径建行时 `parent_id` 落 NULL，
+          按它查会漏掉 poll 新建的行。需同时给 `path`（账号根 `""` 时只按账号过滤）。
+        - `account`：`account_id` + 名称范围，需给 `path`（用于解析账号）。
+        - `all`：不带账号条件即天然跨账号（`nodes` 按 `account_id` 分区）。
+
+        **`deep=1` → 501**（`DRIVER_UNSUPPORTED`，`message` 指向 M5 的 FTS5/递归扫描）：
+        「服务端搜索或递归扫描驱动」本期**不实现、也不静默按索引返回**——静默降级会让
+        用户在「深层文件搜不到」时以为「没有这个文件」。这是**能力缺失**，不是参数错误，
+        故不用 400；也不是 503（驱动没坏，是这项能力没做）。
+
+        **截断**：单次返回上限 **5000** 条（常量 `searchMaxResults`，`internal/store/sqlite/search.go`
+        唯一定义点）。用 `LIMIT 5001` 探测，命中 5001 条 → 取前 5000 并置 `truncated=true`、
+        不额外 `COUNT(*)`。`maxResults` 回显该阈值（【评审 P2-03 整改】**FR-28 / UAT-34**
+        要求「接口与 UI 均可查阈值」，前端禁止硬编码 5000）。
       parameters:
         - name: q
           in: query
@@ -1772,10 +2014,16 @@ paths:
           schema: { type: string, minLength: 1 }
         - name: scope
           in: query
+          description: |
+            `dir` = 目录子树（`path` 下，用 `rel_path` 前缀）；`account` = 单账号；
+            `all` = 跨账号。**缺省 `account`；非法值 400，不静默回落。**
           schema: { type: string, enum: [dir, account, all], default: account }
         - $ref: "#/components/parameters/VirtualPath"
         - name: deep
           in: query
+          description: |
+            `0`（缺省）= 只查索引。**`1` = 501**（需递归扫描驱动，本期未实现；
+            其它取值 → 400 `PARAM_INVALID`）。
           schema: { type: integer, enum: [0, 1], default: 0 }
       responses:
         "200":
@@ -1803,6 +2051,21 @@ paths:
                               截断阈值**回显**，恒为 5000（常量 `searchMaxResults`）。
                               【评审 P2-03 整改 2026-11-14】SRS UAT-34 要求「接口与 UI 均可查阈值」，
                               故由服务端回显而非前端硬编码；阈值变更时本字段随之变化，UAT 据此断言。
+        "400":
+          description: |
+            `PARAM_INVALID`：缺 `q`、`scope` 非法、`scope=dir|account` 缺 `path`、
+            `deep` 取值非 `0/1`（`deep=2` 也走这里，不是 501）。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
+        "501":
+          description: |
+            `DRIVER_UNSUPPORTED`：**`deep=1`**。需要「服务端搜索或递归扫描驱动」，本期未实现
+            （M5 随 FTS5 一并提供）。**刻意不静默降级为索引搜索**：那会让「深层文件搜不到」
+            看起来像「没有这个文件」。
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Envelope" }
         "503": { $ref: "#/components/responses/DriverPanic" }
 
   # ============================== transfers ==============================
@@ -4528,11 +4791,13 @@ components:
       description: |
         危险操作在 403 `SYS_CONFIRM_REQUIRED` 响应的 `data` 中返回，前端两步闭环：
         **首次调用拿本对象 → 用户确认 → 带 `confirmToken` 重放**。
-        **实现状态（第十八轮末实测）**：本 schema 的**唯一生产签发点**是
-        `POST /sync-roots/{id}/direction`（第十九轮落地，`internal/api/confirm.go`）；
-        `/files/delete`、`/cache/evict` **尚未实现**（标 ⚠️ M3，届时复用同一套签发设施）。
-        在本轮之前，本对象**没有任何 Go 实体**（只有本文件与几行注释提到它），
-        「403/428 确认流闭环」曾是**不成立的描述**——完整沿革见 SDD §12.4.6。
+        **实现状态（第二十二轮实测）**：本 schema 现有**两个生产签发点**——
+        ①`POST /sync-roots/{id}/direction`（第十九轮落地）；②**`POST /files/delete`**
+        （第二十二轮落地，`internal/api/handlers_files_delete.go`）。二者复用同一套签发/核验
+        设施（`internal/api/confirm.go`），但**令牌按作用域隔离**（`root:<id>` /
+        `files:delete:<mode>`）：拿「切换方向」的令牌去删文件必须 `SYS_CONFIRM_STALE`。
+        `/cache/evict` **仍未实现**（届时复用同一套签发设施，不另造一套）。
+        完整沿革见 SDD §12.4.6。
       required: [confirmToken, expiresAt, impact]
       properties:
         confirmToken:
@@ -4563,18 +4828,28 @@ components:
       type: object
       description: 影响面摘要（UI 用它渲染「将删除 N 个文件 / 释放 M 字节」）
       properties:
-        files: { type: integer, description: 受影响文件/目录条目数 }
+        files:
+          type: integer
+          description: |
+            受影响条目数。`/sync-roots/{id}/direction` 为 6 项状态计数之和；
+            `POST /files/delete` 为**递归展开后的条目数**（目录自身 + 子树内全部条目，
+            **提交了但不存在的路径也计 1 条**——否则混入已删路径即可绕过强制确认）。
         bytes:
           type: integer
           format: int64
           description: |
-            合计字节数。**`0` = 未知/未聚合**（不是"零字节"）——当前所有签发点都是 0，
-            因为 `sync.Report` 无字节聚合、`SyncStateRow` 无 size 列（见 **GAP-01**，
-            `/sync-roots/{id}/direction` 的 403 描述与 SDD §12.2 GAP 表）。
+            合计字节数。**`0` = 未知/未聚合**（不是「零字节」）。两处签发点的口径不同：
+            - `POST /sync-roots/{id}/direction`：**恒为 0**——`sync.Report` 无字节聚合、
+              `SyncStateRow` 无 size 列（见 **GAP-01**）；
+            - `POST /files/delete`：**真实聚合值**（从驱动递归 `Stat`/`List` 累加文件 size）；
+              但 `impact.incomplete=true`（预算 5000 条 / 5s 耗尽，或有 `size` 未知的条目）时
+              **强制回 0**——不完整的聚合数字比 0 更危险（用户会看着一个偏小的字节数点确认）。
             **历史草案里"未知为 -1"的写法作废**：实现一律给 0，UI 侧对 `bytes<=0` 不展示字节数。
         sample:
           type: array
-          description: 抽样路径（最多 10 条；方向切换取 `local_only` 前 5 条 `relPath`，供 UI 展示「含 xxx.docx」）
+          description: |
+            抽样路径（最多 10 条；实现当前取 **5** 条：方向切换取 `local_only` 前 5 条 `relPath`，
+            批量删除按展开顺序取前 5 条、**目录自身在前**），供 UI 展示「含 xxx.docx」。
           items: { type: string }
 
     # ---- 1.3.0 新增：SSE 一次性令牌（【评审 P1-01 整改】）----
