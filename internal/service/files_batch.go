@@ -13,7 +13,10 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,6 +37,18 @@ type DeleteImpact struct {
 	// Incomplete 表示聚合因预算（5000 条 / 5s）或驱动错误未完成。
 	// 语义是"我们无法证明它安全"，因此**强制要求确认**，且 Bytes 回 0（未知）。
 	Incomplete bool
+	// ExpandedDigest 是**展开后完整条目集合**的摘要（排序后 NUL 拼接再 sha256）。
+	//
+	// 为什么必须绑内容而不只是规模：确认令牌若只含 files/bytes，那么"删掉 1 个
+	// 1 字节文件 + 从别处复制进 1 个 1 字节文件"这种等量替换不会让令牌失效——
+	// 用户看着 sample（只有 5 条）点确认，实际被删的可能是另一批文件。
+	// 摘要一变 → 令牌失效 → 409 SYS_CONFIRM_STALE → 前端重新拿影响面，方向 fail-safe。
+	//
+	// Incomplete=true 时摘要覆盖的是**部分集合**：它仍然是有效的绑定依据
+	// （集合任何变化都会让摘要变），只是不承诺"覆盖全量"。
+	ExpandedDigest string
+	// expanded 是摘要的原料（与 Files 同源、同一次遍历产生，最多预算条数）。
+	expanded []string
 }
 
 // 批量操作的阈值与预算（集中一处，便于 UAT 逐条断言）。
@@ -46,7 +61,12 @@ const (
 	batchSampleLimit = 5
 	// conflictRenameMaxAttempts 是 rename 策略的最大探测次数。
 	conflictRenameMaxAttempts = 50
-	// deleteListPageLimit 是影响面聚合时单次 List 的条数（取驱动上限，少一次往返）。
+	// conflictProbeMaxEntries 是"目标目录条目名"探测的**累计**预算（翻页累加，
+	// 不是单页）。超预算即 fail-closed：宁可这条不做，也不拿一份可能漏项的
+	// 碰撞表放行（漏判的后果是 Windows 落盘静默覆盖/丢文件，见 §R5.4 / §8 U10）。
+	conflictProbeMaxEntries = 5000
+	// deleteListPageLimit 是影响面聚合与目录名探测时单次 List 的条数
+	// （取驱动上限，少一次往返）。
 	deleteListPageLimit = model.PageMaxLimit
 )
 
@@ -125,6 +145,9 @@ func (s *Service) EstimateDelete(ctx context.Context, paths []string, permanent 
 		if perr != nil {
 			return nil, perr
 		}
+		// 采集进摘要**必须在 Stat 之前**：不存在的路径同样是"这次要删的目标"，
+		// 它出现在/消失于集合里都必须改变摘要（否则"确认 A 集合、删 B 集合"仍可成立）。
+		imp.noteExpanded(p.String())
 		d, _, derr := s.driverForCloudPath(aggCtx, p)
 		if derr != nil {
 			return nil, derr
@@ -168,7 +191,24 @@ func (s *Service) EstimateDelete(ctx context.Context, paths []string, permanent 
 		// 用户会看着一个偏小的字节数点确认。
 		imp.Bytes = 0
 	}
+	// 摘要在**收尾**时算一次：不完整时它覆盖的是"已经看到的部分集合"，
+	// 这仍然能把"等量替换"挡住（见 ExpandedDigest 的注释）。
+	imp.ExpandedDigest = digestOfPaths(imp.expanded)
 	return imp, nil
+}
+
+// noteExpanded 把一个展开项采集进摘要原料（与 Files 计数同源、同一次遍历）。
+func (imp *DeleteImpact) noteExpanded(path string) {
+	imp.expanded = append(imp.expanded, path)
+}
+
+// digestOfPaths 返回路径集合的确定性摘要（排序后 NUL 拼接再 sha256，前 32 hex）。
+//
+// 必须排序：驱动列举顺序可能在两次请求间变化，不排序会让同一集合得到不同摘要，
+// 把用户的确认无谓地打断成 409。
+func digestOfPaths(paths []string) string {
+	sum := sha256.Sum256([]byte(SortedPathDigest(paths)))
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 // addFile 累计文件字节数；size 未知的条目按 0 计并要求确认。
@@ -229,6 +269,7 @@ func (s *Service) aggregateDir(ctx context.Context, d driver.Driver, dir model.C
 				imp.Files++
 				child := cur.Join(model.EscapeSegment(e.Name))
 				imp.noteSample(child.String())
+				imp.noteExpanded(child.String())
 				if e.IsDir {
 					queue = append(queue, child)
 				} else {
@@ -239,8 +280,14 @@ func (s *Service) aggregateDir(ctx context.Context, d driver.Driver, dir model.C
 					return nil
 				}
 			}
-			if !res.HasMore || res.NextCursor == "" {
+			if !res.HasMore {
 				break
+			}
+			// 游标不前进 = 驱动有瑕疵。继续用同一个 cursor 请求会变成死循环，
+			// 按"无法证明安全"处理（Incomplete → 强制确认），不静默 break 放行。
+			if res.NextCursor == "" || res.NextCursor == cursor {
+				imp.Incomplete = true
+				return nil
 			}
 			cursor = res.NextCursor
 		}
@@ -341,6 +388,8 @@ type relocatePlan struct {
 	recursive bool
 	// srcEntries 是源条目元数据（copy 的 recursive/quota 判定与 move 的存在性判定都读它）。
 	srcEntries map[string]*model.CloudEntry
+	// nameProbes 是"目标目录名 → 探测结果"的请求内缓存（见 probeFor）。
+	nameProbes map[string]*dirNameProbe
 }
 
 // prepareRelocate 做 move/copy 的全部请求级校验（任何副作用之前）。
@@ -496,11 +545,29 @@ func (s *Service) relocateBatch(ctx context.Context, plan *relocatePlan) (*model
 		return nil, model.E(model.CodeParamCloudNotDir,
 			"目标 %s 是文件，move/copy 的 dst 必须是目录", plan.dst.String())
 	}
-	// 目标目录的现有条目（一次 List，批量内复用）：既做大小写碰撞判定，
-	// 也避免每条都重新列举一次目录。
-	caseMap, err := listNameMap(ctx, dstDriver, plan.dst)
-	if err != nil {
-		return nil, err
+	// 大小写碰撞探测：**必须在任何驱动写操作之前**完成。
+	//
+	// 为什么顺序重要：dst 在契约里是单值，整批共用一个目标目录。若等到第一条
+	// Move 之后才发现"探测不完"，就会留下"前 3 条已移动、第 4 条才发现证明不了
+	// 安全"的半执行状态——而 fail-closed 的意义正是不留这种状态。
+	probe, perr := s.probeFor(ctx, dstDriver, plan, plan.dst)
+	if perr != nil {
+		return nil, perr
+	}
+	if probe.capped {
+		// 探测被截断（条目超预算 / 游标不前进）→ 整批逐条 failed{SYS_INTERNAL}。
+		// 粒度是逐条而非整批 5xx：move/copy 的契约没有 500，且这不是"请求非法"，
+		// 而是"环境事实导致我们证明不了安全"；前端拿到 failed[] 后按既有分支
+		// 逐条重试，不需要为它新增一条错误分支（§R5.4 / §8 U10）。
+		slog.Default().Warn("files.conflict.probe_capped",
+			"dst", plan.dst.String(), "entries", probe.entries,
+			"budget", conflictProbeMaxEntries, "kind", string(plan.kind))
+		res := model.EmptyBatchResult()
+		for _, src := range plan.srcs {
+			noteFail(res, src.String(), model.E(model.CodeSysInternal,
+				"目标目录条目超过 %d，未能完成大小写碰撞校验", conflictProbeMaxEntries))
+		}
+		return res, nil
 	}
 
 	res := model.EmptyBatchResult()
@@ -524,14 +591,14 @@ func (s *Service) relocateBatch(ctx context.Context, plan *relocatePlan) (*model
 		}
 		// 大小写碰撞：目标目录里已有仅大小写不同的同名项 → 云端就拒绝。
 		// Windows 落盘时会撞在一起，等到那时才发现就晚了（本地会丢一个文件）。
-		if existing, ok := caseMap[model.LowerASCII(name)]; ok && existing != name {
+		if existing, ok := probe.byLower[model.LowerASCII(name)]; ok && existing != name {
 			noteFail(res, raw, model.E(model.CodeParamCaseCollision,
 				"目标目录已存在仅大小写不同的同名项 %q，无法%s到 Windows 可落盘的目录",
 				existing, kindText(plan.kind)))
 			continue
 		}
 		target := plan.dst.Join(model.EscapeSegment(name))
-		target, overwritten, failErr := s.resolveTargetConflict(ctx, dstDriver, plan, target, caseMap)
+		target, overwritten, failErr := s.resolveTargetConflict(ctx, dstDriver, plan, target, probe)
 		if failErr != nil {
 			if errors.Is(failErr, errConflictSkipped) {
 				res.Succeeded = append(res.Succeeded, raw)
@@ -544,7 +611,7 @@ func (s *Service) relocateBatch(ctx context.Context, plan *relocatePlan) (*model
 			noteFail(res, raw, execErr)
 			continue
 		}
-		caseMap[model.LowerASCII(target.Base())] = target.Base()
+		probe.byLower[model.LowerASCII(target.Base())] = target.Base()
 		res.Succeeded = append(res.Succeeded, raw)
 	}
 	return res, nil
@@ -562,8 +629,12 @@ var errConflictSkipped = errors.New("conflictPolicy=skip：目标已存在，跳
 // 该条计为成功但不调用驱动；(_, _, err) 表示该条失败。
 // `overwritten` 表示我们已为目标腾过位（overwrite 策略），执行阶段据此处理
 // "回收站仍占用文件名"的驱动。
+//
+// 存在性判定只用 `Stat(target)` 单点查询（O(1)），**不依赖** probe 的列举结果：
+// 两者是不同的问题（"这个名字在不在" vs "有没有仅大小写不同的别名"），
+// 混用会让大目录上的普通覆盖也被探测预算挡住。
 func (s *Service) resolveTargetConflict(ctx context.Context, d driver.Driver, plan *relocatePlan,
-	target model.CloudPath, caseMap map[string]string) (model.CloudPath, bool, error) {
+	target model.CloudPath, probe *dirNameProbe) (model.CloudPath, bool, error) {
 
 	ent, err := d.Stat(ctx, target)
 	if err != nil {
@@ -589,10 +660,10 @@ func (s *Service) resolveTargetConflict(ctx context.Context, d driver.Driver, pl
 		if derr := d.Delete(ctx, target, deleteOptions{Trash: true}); derr != nil {
 			return target, false, derr
 		}
-		delete(caseMap, model.LowerASCII(target.Base()))
+		delete(probe.byLower, model.LowerASCII(target.Base()))
 		return target, true, nil
 	case model.MoveConflictRename:
-		renamed, rerr := s.renameCandidate(ctx, d, target, caseMap)
+		renamed, rerr := s.renameCandidate(ctx, d, target, probe)
 		return renamed, false, rerr
 	default:
 		return target, false, model.E(model.CodeParamInvalid, "非法 conflictPolicy: %s", string(plan.policy))
@@ -600,13 +671,17 @@ func (s *Service) resolveTargetConflict(ctx context.Context, d driver.Driver, pl
 }
 
 // renameCandidate 探测 `name (n).ext`，最多 conflictRenameMaxAttempts 次。
+//
+// 候选名的"是否已被占用"用两重判定：probe 的 name_lower 集合（挡住仅大小写
+// 不同的别名，那也会在 Windows 上撞）+ `Stat` 单点（挡住在探测后新出现的名字，
+// 以及 probe 未覆盖到的深分页尾部）。
 func (s *Service) renameCandidate(ctx context.Context, d driver.Driver, target model.CloudPath,
-	caseMap map[string]string) (model.CloudPath, error) {
+	probe *dirNameProbe) (model.CloudPath, error) {
 
 	base, ext := splitNameExt(target.Base())
 	for n := 1; n <= conflictRenameMaxAttempts; n++ {
 		candidateName := base + " (" + strconv.Itoa(n) + ")" + ext
-		if _, collided := caseMap[model.LowerASCII(candidateName)]; collided {
+		if _, collided := probe.byLower[model.LowerASCII(candidateName)]; collided {
 			continue
 		}
 		candidate := target.Parent().Join(model.EscapeSegment(candidateName))
@@ -679,17 +754,81 @@ func isUnsupported(err error) bool {
 	return ok && appErr.Code == model.CodeDriverUnsupported
 }
 
-// listNameMap 列举目录，返回 "小写名 → 原名" 映射（大小写碰撞判定用）。
-func listNameMap(ctx context.Context, d driver.Driver, dir model.CloudPath) (map[string]string, error) {
-	res, err := d.List(ctx, dir, model.Page{Limit: deleteListPageLimit})
+// dirNameProbe 是"目标目录全部条目名"的探测结果——大小写碰撞判定的唯一输入。
+//
+// 为什么非要全目录：`Stat("a.txt")` 只能回答"a.txt 在不在"，回答不了
+// "`A.txt` 是不是已经在里面了"（云端允许仅大小写不同的两个名字同时存在），
+// 而 Windows 落盘时它们会撞到同一个路径、本地丢一个文件。所以碰撞判定
+// **只能**基于目标目录的完整 name_lower 集合，必须翻页到底。
+// 与"存在性判定"是两件事：存在性用 Stat 单点（O(1)），不要混成一次列举。
+type dirNameProbe struct {
+	// byLower 是 `LowerASCII(name) → 云端原名`。
+	byLower map[string]string
+	// entries 是已探测到的条目数（翻页累计）。
+	entries int
+	// capped 表示"没能证明目录里没有仅大小写不同的同名项"：条目超预算，
+	// 或游标不前进。两种情况都必须 fail-closed，绝不当成"没有碰撞"放行。
+	capped bool
+}
+
+// probeDirNames 翻页列举目标目录，返回全部条目名的探测结果。
+//
+// 预算 conflictProbeMaxEntries 是**翻页累计**条数；超限或游标异常即 capped，
+// 由调用方转成逐条 failed{SYS_INTERNAL}（见 relocateBatch 的说明）。
+func (s *Service) probeDirNames(ctx context.Context, d driver.Driver, dir model.CloudPath) (*dirNameProbe, error) {
+	probe := &dirNameProbe{byLower: make(map[string]string, 64)}
+	cursor := ""
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		res, err := d.List(ctx, dir, model.Page{Cursor: cursor, Limit: deleteListPageLimit})
+		if err != nil {
+			return nil, err
+		}
+		for i := range res.Entries {
+			e := &res.Entries[i]
+			probe.byLower[model.LowerASCII(e.Name)] = e.Name
+			probe.entries++
+			if probe.entries > conflictProbeMaxEntries {
+				probe.capped = true
+				return probe, nil
+			}
+		}
+		if !res.HasMore {
+			return probe, nil
+		}
+		// 驱动说"还有下一页"但游标没前进：继续请求会原地打转（死循环），
+		// 也不能当成"扫完了"放行——按证明不了安全处理。
+		if res.NextCursor == "" || res.NextCursor == cursor {
+			probe.capped = true
+			return probe, nil
+		}
+		cursor = res.NextCursor
+	}
+}
+
+// probeFor 返回目标目录的名字探测结果，同一请求内**按目录缓存一次**。
+//
+// dst 在契约里是单值（整批共用一个目标目录），缓存看似多余；但探测的复杂度是
+// O(目标目录条目数)，一旦将来支持"每条不同 dst"，没有这层缓存就会退化成
+// O(N_src × N_dir)。这里用 map 把成本锁死在 O(N_dir)。
+func (s *Service) probeFor(ctx context.Context, d driver.Driver, plan *relocatePlan,
+	dir model.CloudPath) (*dirNameProbe, error) {
+
+	key := dir.String()
+	if plan.nameProbes == nil {
+		plan.nameProbes = make(map[string]*dirNameProbe, 1)
+	}
+	if p, ok := plan.nameProbes[key]; ok {
+		return p, nil
+	}
+	p, err := s.probeDirNames(ctx, d, dir)
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[string]string, len(res.Entries))
-	for _, e := range res.Entries {
-		m[model.LowerASCII(e.Name)] = e.Name
-	}
-	return m, nil
+	plan.nameProbes[key] = p
+	return p, nil
 }
 
 // driverForCloudPath 解析路径所属的驱动实例与账号行。

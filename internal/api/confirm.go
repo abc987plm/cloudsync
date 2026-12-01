@@ -172,9 +172,16 @@ func directionTokenOf(rootID string, d model.Direction, st localOnlyStrategy, re
 // 这个 token 去删 B 集合。路径集摘要来自 `service.SortedPathDigest`（排序后拼接），
 // 保证"同一集合、不同提交顺序"仍然得到同一个 token（否则确认流会被无谓地打断）。
 //
+// 还要把 `imp.ExpandedDigest`（展开后**完整条目集合**的摘要）拼进来：提交的
+// 顶层路径集相同并不等于要删的内容相同。典型绕过是"等量替换"——确认后删掉
+// 1 个 1 字节文件、再从别处复制进 1 个 1 字节文件，files/bytes 都没变，用户看到
+// 的 sample（5 条）却可能整批被换掉。绑定展开集摘要后，这种情况一律 STALE。
+// Incomplete=true 时摘要覆盖的是部分集合，仍然有效（集合一变就失效，方向 fail-safe）。
+//
 // mode 也进摘要：trash 的令牌不能用来执行 permanent（影响的后果不同）。
 func deleteTokenOf(mode string, pathsDigest string, imp *service.DeleteImpact) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%d|%d|%t", mode, pathsDigest, imp.Files, imp.Bytes, imp.Incomplete)
+	fmt.Fprintf(h, "%s|%s|%d|%d|%t|%s",
+		mode, pathsDigest, imp.Files, imp.Bytes, imp.Incomplete, imp.ExpandedDigest)
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
