@@ -11,6 +11,6 @@ missing, extra = sorted(api - sdd), sorted(sdd - api)
 print("openapi operations=%d  sdd§12.2 operations=%d" % (len(api), len(sdd)))
 print("missing(契约有文档无):", missing or "none")
 print("extra  (文档有契约无):", extra or "none")
-ok = (not missing) and (not extra) and len(api) == 86 and len(spec["paths"]) == 75
+ok = (not missing) and (not extra) and len(api) == 88 and len(spec["paths"]) == 77
 print("RESULT:", "PASS diff=0" if ok else "FAIL")
 sys.exit(0 if ok else 1)

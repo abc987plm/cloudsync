@@ -2,7 +2,7 @@
 #
 # NOTICE 是二进制分发的第三方归属声明：由 docs/driver-provenance.yaml
 # 的受控格式生成，包含：
-#   1. 本项目专有声明头；
+#   1. 本项目许可证声明头；
 #   2. vendored alist（AGPL-3.0-or-later）的完整归属与源码提供义务；
 #   3. 全部直接依赖的名称/版本/许可证清单。
 # 每次依赖闭包或驱动矩阵变化后必须重跑本脚本（check-license-compat 会校验）。
@@ -18,9 +18,9 @@ $lines = @()
 $lines += "NOTICE"
 $lines += "======"
 $lines += ""
-$lines += "本产品包含专有软件与第三方开源组件。本文件列出全部第三方组件的"
-$lines += "归属与许可证信息。各组件的完整许可证文本见其源码仓库或"
-$lines += "docs/driver-provenance.yaml 的出处链接。"
+$lines += "本产品以 AGPL-3.0-or-later 开源，并包含第三方开源组件。本文件列出"
+$lines += "全部第三方组件的归属与许可证信息。各组件的完整许可证文本见其"
+$lines += "源码仓库或 docs/driver-provenance.yaml 的出处链接。"
 $lines += ""
 
 # ---- 驱动归属 ----
