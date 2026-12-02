@@ -131,24 +131,37 @@ type PinResult struct {
 // 缺省时由 handler 从 cloudPath 的第二段推导（见 handlers_mounts.go deriveMountAccountID）。
 // `fallbackLetters` 在契约里是 **array**（不是逗号分隔字符串）——DB 列存的是字符串，
 // 转换只在 app 适配器一处做（mount.CreateRequest 仍是 string）。
+// MountCreateReq 是 POST /mounts 的请求面。
+//
+// 契约 required 只有 `cloudPath` + `driveLetter`；`accountId` 是**可选**的：
+// 缺省时由 handler 从 cloudPath 的第二段推导（见 handlers_mounts.go normalizeMountTarget）。
+// 两处「wire 类型必须照契约走」的细节：
+//   - `autoMount` 用 `*bool`：契约 default=true，而 Go 的 bool 零值是 false——
+//     用 bool 会让"客户端省略该字段"被存成 false，与契约正好相反。nil = 未提供 = true。
+//   - `fallbackLetters` 是 **array**（不是逗号分隔字符串）——DB 列存的是字符串，
+//     转换只在 app 适配器一处做（mount.CreateRequest 仍是 string）。
 type MountCreateReq struct {
 	AccountID       string   `json:"accountId"`
 	CloudPath       string   `json:"cloudPath"`
 	DriveLetter     string   `json:"driveLetter"`
 	VolumeLabel     string   `json:"volumeLabel"`
 	Mode            string   `json:"mode"`
-	AutoMount       bool     `json:"autoMount"`
+	AutoMount       *bool    `json:"autoMount"`
 	FallbackLetters []string `json:"fallbackLetters"`
 	CacheLimit      int64    `json:"cacheLimit"`
 }
 
-// MountPatchReq 是 PATCH /mounts/{id} 的请求面。
+// MountPatchReq 是 PATCH /mounts/{id} 的请求面（nil 字段 = 不改）。
+//
+// FallbackLetters 用 `*[]string`：nil = 本次不改动回退链，显式 `[]` = 清空，
+// 与 VolumeLabel/AutoMount/CacheLimit 的「nil 即不改」语义一致（否则无法表达"清空"）。
 type MountPatchReq struct {
-	DriveLetter string  `json:"driveLetter,omitempty"`
-	VolumeLabel *string `json:"volumeLabel,omitempty"`
-	Mode        string  `json:"mode,omitempty"`
-	AutoMount   *bool   `json:"autoMount,omitempty"`
-	CacheLimit  *int64  `json:"cacheLimit,omitempty"`
+	DriveLetter     string    `json:"driveLetter,omitempty"`
+	VolumeLabel     *string   `json:"volumeLabel,omitempty"`
+	Mode            string    `json:"mode,omitempty"`
+	AutoMount       *bool     `json:"autoMount,omitempty"`
+	CacheLimit      *int64    `json:"cacheLimit,omitempty"`
+	FallbackLetters *[]string `json:"fallbackLetters,omitempty"`
 }
 
 // MountDeleteResult 是 DELETE /mounts/{id} 的返回。

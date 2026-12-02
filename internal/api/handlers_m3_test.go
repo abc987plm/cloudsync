@@ -139,6 +139,7 @@ type fakeMountsAPI struct {
 	mountErr   error
 	unmountErr error
 	createdReq MountCreateReq
+	patchedReq MountPatchReq
 	lastID     string
 	lastPurge  bool
 	// emptyLetters 让 Letters 返回 nil 切片，验证 handler 补 [] 的口径。
@@ -171,8 +172,8 @@ func (f *fakeMountsAPI) Letters(context.Context) (*LetterView, error) {
 	return &LetterView{Used: []string{"C"}, Available: []string{"D"}}, nil
 }
 
-func (f *fakeMountsAPI) Patch(_ context.Context, id string, _ MountPatchReq) (*model.Mount, error) {
-	f.lastID = id
+func (f *fakeMountsAPI) Patch(_ context.Context, id string, req MountPatchReq) (*model.Mount, error) {
+	f.lastID, f.patchedReq = id, req
 	if f.patchErr != nil {
 		return nil, f.patchErr
 	}
@@ -496,6 +497,25 @@ func TestM3Contract9CreateMount(t *testing.T) {
 	if h.mnts.createdReq.CloudPath != "docs" {
 		t.Fatalf("落库的 cloudPath = %q，期望账号内相对路径 docs", h.mnts.createdReq.CloudPath)
 	}
+	// 契约 default: true —— 省略 autoMount 必须落成 true（不是 bool 零值 false）。
+	if h.mnts.createdReq.AutoMount == nil || !*h.mnts.createdReq.AutoMount {
+		t.Fatalf("省略 autoMount 应归一为 true，实际 %v", h.mnts.createdReq.AutoMount)
+	}
+	// 显式 false 必须原样保留（不能被"默认 true"覆盖）。
+	h.assertOK(http.MethodPost, "/api/v1/mounts",
+		map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Z", "autoMount": false},
+		http.StatusCreated)
+	if h.mnts.createdReq.AutoMount == nil || *h.mnts.createdReq.AutoMount {
+		t.Fatalf("显式 autoMount=false 被改写成 %v", h.mnts.createdReq.AutoMount)
+	}
+	// fallbackLetters 是契约的 array：按数组透传到后端（不做字符串拼接，转换在 app 层）。
+	h.assertOK(http.MethodPost, "/api/v1/mounts",
+		map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "W",
+			"fallbackLetters": []string{"W", "V", "U"}},
+		http.StatusCreated)
+	if got := h.mnts.createdReq.FallbackLetters; len(got) != 3 || got[0] != "W" || got[2] != "U" {
+		t.Fatalf("fallbackLetters 透传 = %v，期望 [W V U]", got)
+	}
 	// 推导不出账号、又没给 accountId → 400（不放行空 accountId 到后端）。
 	h.assertErr(http.MethodPost, "/api/v1/mounts",
 		map[string]any{"cloudPath": "/docs", "driveLetter": "Y"},
@@ -545,12 +565,29 @@ func TestM3Contract10MountLetters(t *testing.T) {
 }
 
 // TestM3Contract11PatchMount 契约 11：PATCH /mounts/{id} → 200。
-// 为什么需要：切换 ≤2s 的入口；卸载卡死时 SYS_UNMOUNT_STUCK 保持 500（Q3）。
+// 为什么需要：切换 ≤2s 的入口；卸载卡死时 SYS_UNMOUNT_STUCK 保持 500（Q3）；
+// fallbackLetters（array）必须透传，未提供时保持 nil（= 不改）。
 func TestM3Contract11PatchMount(t *testing.T) {
 	h := newM3Harness(t)
 	h.assertOK(http.MethodPatch, "/api/v1/mounts/m1", map[string]any{"mode": "ro"}, http.StatusOK)
 	if h.mnts.lastID != "m1" {
 		t.Fatalf("后端收到 id = %q", h.mnts.lastID)
+	}
+	if h.mnts.patchedReq.FallbackLetters != nil {
+		t.Fatalf("未提供 fallbackLetters 时应为 nil（= 不改），实际 %v",
+			*h.mnts.patchedReq.FallbackLetters)
+	}
+	h.assertOK(http.MethodPatch, "/api/v1/mounts/m1",
+		map[string]any{"fallbackLetters": []string{"Y", "Z"}}, http.StatusOK)
+	got := h.mnts.patchedReq.FallbackLetters
+	if got == nil || len(*got) != 2 || (*got)[0] != "Y" || (*got)[1] != "Z" {
+		t.Fatalf("fallbackLetters 透传 = %v，期望 [Y Z]", got)
+	}
+	// 显式空数组 = 清空回退链（不能与"未提供"混为一谈）。
+	h.assertOK(http.MethodPatch, "/api/v1/mounts/m1",
+		map[string]any{"fallbackLetters": []string{}}, http.StatusOK)
+	if got := h.mnts.patchedReq.FallbackLetters; got == nil || len(*got) != 0 {
+		t.Fatalf("显式空数组应透传为空数组，实际 %v", got)
 	}
 	h.mnts.patchErr = model.E(model.CodeSysUnmountStuck, "卸载超时")
 	h.assertErr(http.MethodPatch, "/api/v1/mounts/m1", map[string]any{"mode": "rw"},

@@ -71,6 +71,12 @@ func (s *Server) handleCreateMount(w http.ResponseWriter, r *http.Request) {
 	}
 	req.AccountID = accountID
 	req.CloudPath = relPath
+	// 契约 default: true —— 省略 autoMount 必须落成 true（Go bool 零值 false 正好相反）。
+	// 在 handler 里归一，而不是留给后端：这样任何 MountsAPI 实现拿到的都是已生效的值。
+	if req.AutoMount == nil {
+		autoMount := true
+		req.AutoMount = &autoMount
+	}
 	row, err := api.Create(r.Context(), req)
 	if err != nil {
 		WriteError(w, r, err)

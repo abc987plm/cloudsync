@@ -79,12 +79,16 @@ type CreateRequest struct {
 }
 
 // PatchRequest 是映射盘部分更新（nil 字段保持不变）。
+//
+// FallbackLetters 是**已折叠成 DB 形态**的逗号分隔串（数组↔串的转换在 app 适配器完成）：
+// nil = 不改，指向 "" = 清空回退链。
 type PatchRequest struct {
-	DriveLetter string
-	VolumeLabel *string
-	Mode        string
-	AutoMount   *bool
-	CacheLimit  *int64
+	DriveLetter     string
+	VolumeLabel     *string
+	Mode            string
+	AutoMount       *bool
+	CacheLimit      *int64
+	FallbackLetters *string
 }
 
 // TaskState 是异步挂载/卸载的结果面。
@@ -392,6 +396,9 @@ func (m *Manager) Patch(ctx context.Context, id string, req PatchRequest) (*mode
 	}
 	if req.CacheLimit != nil {
 		row.CacheLimit = *req.CacheLimit
+	}
+	if req.FallbackLetters != nil {
+		row.FallbackLetters = *req.FallbackLetters
 	}
 	row.UpdatedAt = m.now()
 	if err := m.store.Upsert(ctx, row); err != nil {

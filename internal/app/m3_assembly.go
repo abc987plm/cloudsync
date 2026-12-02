@@ -190,15 +190,35 @@ func (a *mountManagerAdapter) List(ctx context.Context) ([]model.Mount, error) {
 // Create 实现 api.MountsAPI。
 //
 // 契约的 fallbackLetters 是 **array of string**，而 DB 列 mounts.fallback_letters 是
-// 逗号分隔字符串（mount.splitLetters 按 , ; 空格 | 切分）：数组 ↔ 字符串的转换只在这里做，
-// 不让 api 层知道存储格式，也不让 mount 包知道 wire 格式。
+// 逗号分隔字符串（mount.splitLetters 按 , ; 空格 | 切分）：数组 ↔ 字符串的转换只在
+// fallbackLettersCSV 一处做（Create 与 Patch 共用），不让 api 层知道存储格式，
+// 也不让 mount 包知道 wire 格式。
 func (a *mountManagerAdapter) Create(ctx context.Context, req api.MountCreateReq) (*model.Mount, error) {
 	return a.mgr.Create(ctx, mount.CreateRequest{
 		AccountID: req.AccountID, CloudRelPath: req.CloudPath,
 		DriveLetter: req.DriveLetter, VolumeLabel: req.VolumeLabel,
-		Mode: req.Mode, AutoMount: req.AutoMount,
-		FallbackLetters: strings.Join(req.FallbackLetters, ","), CacheLimit: req.CacheLimit,
+		Mode: req.Mode, AutoMount: autoMountOrTrue(req.AutoMount),
+		FallbackLetters: fallbackLettersCSV(req.FallbackLetters), CacheLimit: req.CacheLimit,
 	})
+}
+
+// fallbackLettersCSV 把契约的数组折成 DB 列的逗号分隔串（唯一转换点）。
+// 空/未提供 → ""，与"没有回退链"一致。
+func fallbackLettersCSV(letters []string) string {
+	if len(letters) == 0 {
+		return ""
+	}
+	return strings.Join(letters, ",")
+}
+
+// autoMountOrTrue 落地契约的 `autoMount default: true`。
+// handler 已归一，这里再兜一层：任何直接调用适配器的路径（未来的实现、测试）
+// 都不会因为漏判 nil 把"未指定"变成"不自动挂载"。
+func autoMountOrTrue(p *bool) bool {
+	if p == nil {
+		return true
+	}
+	return *p
 }
 
 // Letters 实现 api.MountsAPI。
@@ -211,10 +231,18 @@ func (a *mountManagerAdapter) Letters(ctx context.Context) (*api.LetterView, err
 }
 
 // Patch 实现 api.MountsAPI。
+//
+// fallbackLetters 与 Create 共用 fallbackLettersCSV：nil（未提供）→ 不改；
+// 显式 []（空数组）→ 清空回退链；非空 → 折串落库。
 func (a *mountManagerAdapter) Patch(ctx context.Context, id string, req api.MountPatchReq) (*model.Mount, error) {
+	var fallback *string
+	if req.FallbackLetters != nil {
+		csv := fallbackLettersCSV(*req.FallbackLetters)
+		fallback = &csv
+	}
 	return a.mgr.Patch(ctx, id, mount.PatchRequest{
 		DriveLetter: req.DriveLetter, VolumeLabel: req.VolumeLabel, Mode: req.Mode,
-		AutoMount: req.AutoMount, CacheLimit: req.CacheLimit,
+		AutoMount: req.AutoMount, CacheLimit: req.CacheLimit, FallbackLetters: fallback,
 	})
 }
 
