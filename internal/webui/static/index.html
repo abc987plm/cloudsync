@@ -60,6 +60,8 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
     <button id="tab-drivers" onclick="showTab('drivers')">驱动</button>
     <button id="tab-sync" onclick="showTab('sync')">同步盘</button>
     <button id="tab-transfers" onclick="showTab('transfers')">传输</button>
+    <button id="tab-cache" onclick="showTab('cache')">缓存</button>
+    <button id="tab-mounts" onclick="showTab('mounts')">挂载</button>
     <button id="tab-about" onclick="showTab('about')">关于</button>
   </div>
   <div class="sys" id="sysinfo">连接中…</div>
@@ -844,10 +846,15 @@ async function loadAbout() {
 /* ---------- 框架 ---------- */
 let pollTimer = null;
 function showTab(tab) {
-  ["files", "accounts", "drivers", "sync", "transfers", "about"].forEach(t =>
-    document.getElementById("tab-" + t).classList.toggle("on", t === tab));
+  ["files", "accounts", "drivers", "sync", "transfers", "cache", "mounts", "about"].forEach(t => {
+    const el = document.getElementById("tab-" + t);
+    if (el) el.classList.toggle("on", t === tab);
+  });
   clearInterval(pollTimer); pollTimer = null;
   stopSSE();
+  // M3 两页在 app-m3.js 中定义（独立文件，零构建）；存在才调用，保证老构建可降级。
+  if (typeof m3OnTab === "function") m3OnTab(tab);
+  if (typeof m3StopPolling === "function") m3StopPolling();
   if (tab === "files") { loadFiles(curPath || "/"); }
   if (tab === "accounts") { loadAccounts(); }
   if (tab === "drivers") { loadDrivers(true); }
@@ -862,5 +869,7 @@ function showToast(msg) {
 loadSys(); setInterval(loadSys, 10000);
 loadAccounts().then(() => showTab("files"));
 </script>
+<!-- M3 缓存/挂载页：零构建独立脚本，复用上面的 api/$/esc/fmtSize/showToast。 -->
+<script src="/app-m3.js"></script>
 </body>
 </html>

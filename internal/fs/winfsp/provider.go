@@ -21,23 +21,13 @@ import (
 	"github.com/cloudsync/drive/internal/store"
 )
 
-// ProviderOptions 是 FsProvider 的依赖（全部窄接口，便于假实现测试）。
-type ProviderOptions struct {
-	Base     model.CloudPath
-	Driver   driver.Driver
-	Cache    *cache.Manager
-	Hydrate  *hydrate.Manager
-	Store    store.Store
-	ReadOnly bool
-}
-
 // Provider 实现 fsapi.FsProvider（只在 windows&&cgo 构建）。
 type Provider struct {
 	opt ProviderOptions
 }
 
 // NewProvider 构造 provider；Driver/Cache/Store 必填。
-func NewProvider(opt ProviderOptions) (*Provider, error) {
+func NewProvider(opt ProviderOptions) (fsapi.FsProvider, error) {
 	if opt.Driver == nil || opt.Cache == nil || opt.Store == nil {
 		return nil, model.E(model.CodeParamInvalid, "FsProvider 需要 driver / cache / store")
 	}
@@ -171,9 +161,9 @@ type providerFileHandle struct {
 	keyHash     string
 	closeHandle func(context.Context) error
 
-	mu       sync.Mutex
-	file     *os.File
-	closed   bool
+	mu        sync.Mutex
+	file      *os.File
+	closed    bool
 	closeOnce sync.Once
 }
 

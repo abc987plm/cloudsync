@@ -18,9 +18,23 @@ import (
 	"context"
 	"errors"
 
+	"github.com/cloudsync/drive/internal/cache"
+	"github.com/cloudsync/drive/internal/driver"
 	"github.com/cloudsync/drive/internal/fsapi"
+	"github.com/cloudsync/drive/internal/hydrate"
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/store"
 )
+
+// ProviderOptions 是 FsProvider 的依赖（平台中立，便于 app 在两种构建下装配）。
+type ProviderOptions struct {
+	Base     model.CloudPath
+	Driver   driver.Driver
+	Cache    *cache.Manager
+	Hydrate  *hydrate.Manager
+	Store    store.Store
+	ReadOnly bool
+}
 
 // MountOptions 是挂载参数。
 type MountOptions struct {

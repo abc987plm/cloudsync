@@ -34,6 +34,9 @@ const (
 	scopePrefixRoot = "root:"
 	// scopePrefixFilesDelete 是批量删除的作用域前缀（后接 mode）。
 	scopePrefixFilesDelete = "files:delete:"
+	// scopePrefixCacheEvict 是 /cache/evict 的作用域前缀（后接 scope:value）。
+	// 与方向切换/批量删除隔离：拿别的令牌来淘汰缓存必须 STALE。
+	scopePrefixCacheEvict = "cache:evict:"
 )
 
 // challengeTTL 是确认令牌有效期（契约写死 10 分钟）。

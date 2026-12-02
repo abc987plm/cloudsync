@@ -77,9 +77,13 @@ type Deps struct {
 	OpenStore func(ctx context.Context, path string, logger *slog.Logger) (store.Store, error)
 	// NewServer 构造 HTTP 服务（不启动）。
 	NewServer func(opt api.Options) *api.Server
-	// CacheAPI / MountsAPI 是 M3 后端注入面（本批默认 nil；T-23 装配真实实现）。
+	// CacheAPI / MountsAPI 是 M3 后端注入面：非 nil 时直接注入（测试/自检用）。
 	CacheAPI  api.CacheAPI
 	MountsAPI api.MountsAPI
+	// BuildM3Backends 非 nil 时用已装配的 store/service/engine 构造真实 manager，
+	// 并把产物注入 CacheAPI/MountsAPI。生产 DefaultDeps 提供；fakeDeps 保持 nil
+	// 以免 fakeStore 的未实现方法被触达（装配顺序单测不受影响）。
+	BuildM3Backends func(ctx context.Context, in M3BuildInput) (*M3Backends, error)
 }
 
 // DefaultDeps 返回生产环境实现。
@@ -93,7 +97,8 @@ func DefaultDeps() Deps {
 		OpenStore: func(ctx context.Context, path string, logger *slog.Logger) (store.Store, error) {
 			return openSQLiteStore(ctx, path, logger)
 		},
-		NewServer: api.New,
+		NewServer:       api.New,
+		BuildM3Backends: buildM3Backends,
 	}
 }
 
@@ -266,6 +271,27 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 		}
 		return nil
 	})
+
+	// ⑥c M3 缓存/回源/挂载后端（生产 DefaultDeps 提供工厂；fakeDeps 留空跳过）。
+	// 放在 engine 之后：driver 已可经 svc 解析，engine resolver 已就绪；
+	// closers 逆序执行 → m3 先于 engine/store 关闭，避免关闭后仍有命中写入。
+	if deps.BuildM3Backends != nil {
+		m3, m3Err := deps.BuildM3Backends(ctx, M3BuildInput{
+			Store: st, Services: svc, Engine: a.phCtl, Config: cfg,
+			CacheRoot: a.cacheRoot(), Logger: logger.Logger, Notifier: nf,
+		})
+		if m3Err != nil {
+			_ = a.closeAll(context.Background())
+			return nil, m3Err
+		}
+		if m3 != nil {
+			deps.CacheAPI = m3.CacheAPI
+			deps.MountsAPI = m3.MountsAPI
+			a.cacheMgr = m3.CacheManager
+			a.hydrateMgr = m3.HydrateManager
+			a.closers = append(a.closers, func(ctx context.Context) error { return m3.Close(ctx) })
+		}
+	}
 
 	// ⑦ HTTP 服务
 	a.server = deps.NewServer(api.Options{

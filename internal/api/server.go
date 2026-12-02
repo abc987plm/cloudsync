@@ -171,6 +171,22 @@ func (s *Server) routes() {
 	// 注册在 svc 早退之前：后端独立注入（handler 自守卫 nil）。
 	mux.HandleFunc("GET "+prefix+"/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH "+prefix+"/settings", s.handlePatchSettings)
+	// M3 缓存七端点（契约 1~7）：后端独立注入，先于 svc 早退注册。
+	mux.HandleFunc("GET "+prefix+"/cache/status", s.handleCacheStatus)
+	mux.HandleFunc("PATCH "+prefix+"/cache/settings", s.handlePatchCacheSettings)
+	mux.HandleFunc("POST "+prefix+"/cache/evict", s.handleCacheEvict)
+	mux.HandleFunc("POST "+prefix+"/cache/hydrate", s.handleCacheHydrate)
+	mux.HandleFunc("POST "+prefix+"/cache/release", s.handleCacheRelease)
+	mux.HandleFunc("POST "+prefix+"/cache/pins", s.handleCachePins)
+	mux.HandleFunc("DELETE "+prefix+"/cache/pins/{path}", s.handleCacheUnpin)
+	// M3 挂载七端点（契约 8~14）：/mounts/letters 是字面量段，优先于 {mountId}。
+	mux.HandleFunc("GET "+prefix+"/mounts", s.handleListMounts)
+	mux.HandleFunc("POST "+prefix+"/mounts", s.handleCreateMount)
+	mux.HandleFunc("GET "+prefix+"/mounts/letters", s.handleMountLetters)
+	mux.HandleFunc("PATCH "+prefix+"/mounts/{mountId}", s.handlePatchMount)
+	mux.HandleFunc("DELETE "+prefix+"/mounts/{mountId}", s.handleDeleteMount)
+	mux.HandleFunc("POST "+prefix+"/mounts/{mountId}/mount", s.handleMount)
+	mux.HandleFunc("POST "+prefix+"/mounts/{mountId}/unmount", s.handleUnmount)
 	// 代理连通性测试（契约 /proxy/test）：只依赖 net/http，不需要服务层，
 	// 故与上面两个端点一样注册在 svc 早退之前——"代理坏了"时更要能测得动。
 	mux.HandleFunc("GET "+prefix+"/proxy/test", s.handleProxyTest)

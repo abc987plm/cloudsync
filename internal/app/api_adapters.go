@@ -43,8 +43,10 @@ func (a *CacheAPIAdapter) now() int64 {
 // Status 汇总缓存占用（perSyncRoot/topTypes 的数据库聚合属 T-23 handler 细化，
 // 这里给出零值空切片，绝不返回 nil）。
 func (a *CacheAPIAdapter) Status(ctx context.Context) (*api.CacheStatus, error) {
-	if a == nil || a.Cache == nil {
-		return nil, model.ErrNotBuilt.WithMsg("缓存管理器未装配")
+	// QA 发现："假设 Store 非 nil"——工厂必须完整注入 Cache+Hydrator+Store；
+	// 任缺其一返回可判定的 SYS_NOT_BUILT，绝不 nil panic。
+	if a == nil || a.Cache == nil || a.Store == nil {
+		return nil, model.ErrNotBuilt.WithMsg("缓存管理器或存储未装配")
 	}
 	used, err := a.Store.CacheEntries().SumBytesOnDisk(ctx)
 	if err != nil {
@@ -172,6 +174,9 @@ func (a *CacheAPIAdapter) Pin(ctx context.Context, paths []string, expireAtMs in
 
 // Unpin 解除钉住并返回释放的字节数（未缓存时返回 0）。
 func (a *CacheAPIAdapter) Unpin(ctx context.Context, path string) (int64, error) {
+	if a == nil || a.Hydrator == nil || a.Store == nil {
+		return 0, model.ErrNotBuilt.WithMsg("回源管理器或存储未装配")
+	}
 	ref, err := a.refForPath(ctx, path)
 	if err != nil {
 		return 0, err
@@ -242,6 +247,9 @@ func (a *CacheAPIAdapter) requestForPath(ctx context.Context, path string, virtu
 // refForPath 把本地绝对路径解析为 (AbsPath, KeyHash)：优先 pin 映射，
 // 再按缓存条目的 StorePath 反查（T-23 handler 会先 url.PathUnescape）。
 func (a *CacheAPIAdapter) refForPath(ctx context.Context, path string) (pinstate.PathRef, error) {
+	if a == nil || a.Store == nil {
+		return pinstate.PathRef{}, model.ErrNotBuilt.WithMsg("存储未装配")
+	}
 	ref := pinstate.PathRef{AbsPath: path}
 	if rec, err := a.Store.PinRecords().Get(ctx, path); err == nil {
 		ref.KeyHash = rec.KeyHash
