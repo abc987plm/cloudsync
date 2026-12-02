@@ -9,9 +9,10 @@
 // 断言方式：真实 HTTP 请求穿过 Server.Handler() 的完整中间件链（trace/recover/log/CSRF），
 // 响应体解码真实 JSON 后逐字段比对，不用反射、不用内部类型。
 //
-// 已知契约偏差的登记方式：用 m3SkipKnownDeviation 把"按 openapi 应成立但目前不成立"的
-// 断言标成 skip（默认套件保持绿），设 QA_STRICT=1 则不再跳过、直接变红——
-// 这样缺陷既留在代码里可追踪，也不破坏 `go test ./...`。
+// 【M3 终验修订】上一轮登记为"已知契约偏差"的 6 条断言，其代码侧已全部修复
+// （45bffab / 1101c7b / 866a867 / cc254f5），因此本文件的跳过逻辑已**整体删除**：
+// 那 6 条现在是无条件硬断言。回归一旦出现，套件直接变红，不再有 QA_STRICT 这层
+// "默认绿"的遮羞布可藏。
 package api
 
 import (
@@ -26,15 +27,6 @@ import (
 
 	"github.com/cloudsync/drive/internal/model"
 )
-
-// m3SkipKnownDeviation 让"已知契约偏差"默认 skip、QA_STRICT=1 时执行（用于取证）。
-func m3SkipKnownDeviation(t *testing.T, reason string) {
-	t.Helper()
-	if os.Getenv("QA_STRICT") == "1" {
-		return
-	}
-	t.Skipf("已知契约偏差（默认跳过；QA_STRICT=1 复现）：%s", reason)
-}
 
 // m3qaEnvelope 是 Envelope 的解码形态：code 用 RawMessage 才能同时断言
 // "成功是数字 0" 与 "失败是字符串码" 这两种 openapi 已区分的形态。
@@ -70,6 +62,10 @@ type m3qaCacheStub struct {
 	// preview 是影响面预览；previewSeq 每次自增可模拟"确认期间影响面变化"。
 	preview    *EvictPreview
 	previewSeq int
+	// unpinFreed 是 Unpin 返回的释放字节数（>0 → removed=1，=0 → removed=0）。
+	unpinFreed int64
+	// pinFailed 是 Pin 回报的失败路径（用于断言 failed[] 的项形状）。
+	pinFailed []string
 
 	evictCalls   int
 	unpinCalls   int
@@ -79,6 +75,7 @@ type m3qaCacheStub struct {
 	lastLimit    int64
 	lastRoot     string
 	lastPolicy   string
+	lastWeights  map[string]float64
 	lastEvictTok string
 }
 
@@ -86,21 +83,32 @@ func (s *m3qaCacheStub) Status(context.Context) (*CacheStatus, error) {
 	if s.statusErr != nil {
 		return nil, s.statusErr
 	}
+	// 故意填满契约 CacheStatus 的每个字段（含 watermark/policy 与三个子结构），
+	// 这样"字段在 wire 上丢了"才会被 TestQA_M3_V2_* 抓到，而不是被零值蒙过去。
 	return &CacheStatus{
-		Root: `C:\cache`, UsedBytes: 1024, LimitBytes: 1 << 30, HitRate7d: 0.5,
-		CachedFiles: 3, PerSyncRoot: []SyncRootCacheStat{}, TopTypes: []TypeCacheStat{},
-		Largest: []LargestCacheEntry{},
+		Root: `C:\cache`, UsedBytes: 1024, LimitBytes: 1 << 30,
+		Watermark: "normal", Policy: "hybrid", HitRate7d: 0.5, CachedFiles: 3,
+		PerSyncRoot: []SyncRootCacheStat{{SyncRootID: "sr-1", UsedBytes: 512, LimitBytes: 1 << 20, Files: 2}},
+		TopTypes:    []TypeCacheStat{{Ext: ".bin", Bytes: 1024, Count: 1}},
+		Largest:     []LargestCacheEntry{{Path: "/a.bin", Bytes: 1024, LastAccessAt: 1700000000000}},
 	}, nil
 }
 
 func (s *m3qaCacheStub) UpdateSettings(_ context.Context, root string, limit int64,
-	policy string, _ map[string]float64) (*CacheSettingsResult, error) {
-	s.lastRoot, s.lastLimit, s.lastPolicy = root, limit, policy
+	policy string, weights map[string]float64) (*CacheSettingsResult, error) {
+	s.lastRoot, s.lastLimit, s.lastPolicy, s.lastWeights = root, limit, policy, weights
 	if s.settingsErr != nil {
 		return nil, s.settingsErr
 	}
-	return &CacheSettingsResult{Root: root, Limit: limit, Policy: policy,
-		UpdatedAt: 1700000000000}, nil
+	// Root/Policy/Weights/UpdatedAt 全部填上：契约 200 只声明 {used,limit,evictPreview}，
+	// 这几个内部诊断字段若被序列化出去（json tag 掉了 `-`）就是"多吐"，必须变红。
+	return &CacheSettingsResult{
+		Used: 4096, Limit: limit,
+		EvictPreview: SettingsEvictPreview{Bytes: 2048, Entries: 2},
+		Root:         root, Policy: policy,
+		Weights:   map[string]float64{"w1": 0.5, "w2": 0.3, "w3": 0.2},
+		UpdatedAt: 1700000000000,
+	}, nil
 }
 
 func (s *m3qaCacheStub) EvictPreview(_ context.Context, scope, value string) (*EvictPreview, error) {
@@ -150,7 +158,7 @@ func (s *m3qaCacheStub) Pin(_ context.Context, paths []string, expireAtMs int64)
 	if s.pinErr != nil {
 		return nil, s.pinErr
 	}
-	return &PinResult{Pinned: paths, Failed: []string{}}, nil
+	return &PinResult{Pinned: paths, Failed: s.pinFailed}, nil
 }
 
 func (s *m3qaCacheStub) Unpin(_ context.Context, path string) (int64, error) {
@@ -159,7 +167,7 @@ func (s *m3qaCacheStub) Unpin(_ context.Context, path string) (int64, error) {
 	if s.unpinErr != nil {
 		return 0, s.unpinErr
 	}
-	return 10, nil
+	return s.unpinFreed, nil
 }
 
 // m3qaMountsStub 是 MountsAPI 的替身，并**真的维护一张配置表**：
@@ -179,15 +187,27 @@ type m3qaMountsStub struct {
 	lastID     string
 	lastPurge  bool
 	lastCreate MountCreateReq
+	lastPatch  MountPatchReq
 }
 
 func newM3qaMountsStub() *m3qaMountsStub {
 	return &m3qaMountsStub{rows: map[string]*model.Mount{}}
 }
 
+// m3qaSeedCacheUsed / m3qaSeedCacheLimit 是播种行里的"缓存占用/上限"取值。
+// 特意用非 0 且互不相同的数字：0 是零值，会让"字段没被序列化"与"字段值是 0"
+// 这两种完全不同的缺陷在断言里长得一样。
+const (
+	m3qaSeedCacheUsed  int64 = 777
+	m3qaSeedCacheLimit int64 = 131072
+	m3qaCreateCacheUse int64 = 4242
+)
+
 func (s *m3qaMountsStub) seed(id, letter string, st model.MountState) {
-	s.rows[id] = &model.Mount{ID: id, AccountID: "acc1", CloudRelPath: "/docs",
-		DriveLetter: letter, Mode: model.MountModeRW, State: st}
+	s.rows[id] = &model.Mount{ID: id, AccountID: "acc1", CloudRelPath: "docs",
+		DriveLetter: letter, Mode: model.MountModeRW, State: st,
+		CacheUsed: m3qaSeedCacheUsed, CacheLimit: m3qaSeedCacheLimit,
+		AutoMount: true, LastOnlineAt: 1700000000000, CreatedAt: 1, UpdatedAt: 2}
 }
 
 func (s *m3qaMountsStub) List(context.Context) ([]model.Mount, error) {
@@ -207,8 +227,21 @@ func (s *m3qaMountsStub) Create(_ context.Context, req MountCreateReq) (*model.M
 	if s.createErr != nil {
 		return nil, s.createErr
 	}
+	// 照 api.MountCreateReq 的 *bool / *int64 原样回填：断言"省略 autoMount 得到 true"、
+	// "省略 cacheLimit 得到 -1"必须落在**响应**上，而不是只看请求侧。
+	autoMount := true
+	if req.AutoMount != nil {
+		autoMount = *req.AutoMount
+	}
+	cacheLimit := int64(-1)
+	if req.CacheLimit != nil {
+		cacheLimit = *req.CacheLimit
+	}
 	row := &model.Mount{ID: "m-new", AccountID: req.AccountID, CloudRelPath: req.CloudPath,
-		DriveLetter: req.DriveLetter, Mode: model.MountModeRW, State: model.MountUnmounted}
+		DriveLetter: req.DriveLetter, Mode: model.MountModeRW, State: model.MountUnmounted,
+		AutoMount: autoMount, CacheLimit: cacheLimit,
+		CacheUsed: m3qaCreateCacheUse, LastOnlineAt: 1700000000000,
+		CreatedAt: 1, UpdatedAt: 1}
 	s.rows[row.ID] = row
 	return row, nil
 }
@@ -222,6 +255,7 @@ func (s *m3qaMountsStub) Letters(context.Context) (*LetterView, error) {
 
 func (s *m3qaMountsStub) Patch(_ context.Context, id string, req MountPatchReq) (*model.Mount, error) {
 	s.lastID = id
+	s.lastPatch = req
 	if s.patchErr != nil {
 		return nil, s.patchErr
 	}
@@ -230,8 +264,15 @@ func (s *m3qaMountsStub) Patch(_ context.Context, id string, req MountPatchReq) 
 		row = &model.Mount{ID: id}
 		s.rows[id] = row
 	}
+	// "nil 即不改"：只有非 nil 才落值，正是要被 V5 断言的语义。
 	if req.Mode != "" {
 		row.Mode = model.MountMode(req.Mode)
+	}
+	if req.AutoMount != nil {
+		row.AutoMount = *req.AutoMount
+	}
+	if req.CacheLimit != nil {
+		row.CacheLimit = *req.CacheLimit
 	}
 	return row, nil
 }
@@ -386,10 +427,74 @@ func m3KeysOf(m map[string]json.RawMessage) []string {
 	return out
 }
 
+// m3ObjectFields 把一个 JSON 对象片段解成字段名 → 值。
+func m3ObjectFields(t *testing.T, raw json.RawMessage) map[string]json.RawMessage {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatalf("不是 JSON 对象: %v（原始 %s）", err, string(raw))
+	}
+	return m
+}
+
+// m3IntField 取出整数字段并**同时**断言类型是 JSON number（不是字符串/null）。
+// 为什么强调类型：`"777"`（字符串）和 `777`（数字）在 JS 客户端里行为不同
+// （后者可参与算术、前者会拼接），契约写的是 integer/format:int64。
+func m3IntField(t *testing.T, obj map[string]json.RawMessage, name string) int64 {
+	t.Helper()
+	raw, ok := obj[name]
+	if !ok {
+		t.Fatalf("缺字段 %q（实际字段 %v）", name, m3KeysOf(obj))
+	}
+	var v int64
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("字段 %q 不是 JSON 整数: %v（原始 %s）", name, err, string(raw))
+	}
+	return v
+}
+
+// m3AssertKeysExactly 断言对象的字段集合**精确等于** want（多吐与少吐都算违约）。
+func m3AssertKeysExactly(t *testing.T, raw json.RawMessage, want ...string) {
+	t.Helper()
+	got := m3ObjectFields(t, raw)
+	if len(got) != len(want) {
+		t.Fatalf("字段集合 = %v，期望恰好 %v", m3KeysOf(got), want)
+	}
+	for _, w := range want {
+		if _, ok := got[w]; !ok {
+			t.Fatalf("缺字段 %q（实际字段 %v）", w, m3KeysOf(got))
+		}
+	}
+}
+
+// m3AssertHasKeys 断言对象至少含这些字段（用于契约里"允许扩充"的子结构）。
+func m3AssertHasKeys(t *testing.T, raw json.RawMessage, want ...string) {
+	t.Helper()
+	got := m3ObjectFields(t, raw)
+	for _, w := range want {
+		if _, ok := got[w]; !ok {
+			t.Fatalf("子结构缺字段 %q（实际字段 %v，原始 %s）", w, m3KeysOf(got), string(raw))
+		}
+	}
+}
+
 // ---- V1 之 A：14 条端点的正常路径（状态码 + code + 关键形状） ----
+
+// m3TableRow 是 V4「14 条逐条表」的一行（由测试自己产出，避免报告与代码脱节）。
+type m3TableRow struct {
+	n        int
+	endpoint string
+	status   int
+	code     string
+	want     string
+	verdict  string
+}
 
 // TestQA_M3_V1_FourteenEndpointsHappyPath 逐条验证 14 条契约端点的正常路径。
 // 为什么逐条：路由注册不等于端点可用；必须证明"状态码 + 数字 0 + 形状"三件事同时成立。
+//
+// 本用例同时产出 V4 的 14 行表（-v 时可见），表里的 状态码/code 都是**真实响应**回填的，
+// 不是手抄 openapi。
 func TestQA_M3_V1_FourteenEndpointsHappyPath(t *testing.T) {
 	cases := []struct {
 		n      int
@@ -405,27 +510,34 @@ func TestQA_M3_V1_FourteenEndpointsHappyPath(t *testing.T) {
 			map[string]any{"scope": "all"}, http.StatusOK, nil, false},
 		{2, "POST /cache/hydrate", http.MethodPost, "/cache/hydrate",
 			map[string]any{"path": "/a/b.txt"}, http.StatusOK, []string{"taskId"}, false},
+		// 契约字段 expireAt；响应是 BatchResult + pinExpireAt（硬断言，不再登记为偏差）。
 		{3, "POST /cache/pins", http.MethodPost, "/cache/pins",
-			map[string]any{"paths": []string{"/a.txt"}}, http.StatusOK, nil, false},
+			map[string]any{"paths": []string{"/a.txt"}, "expireAt": int64(1700000000000)},
+			http.StatusOK, []string{"succeeded", "failed", "pinExpireAt"}, false},
 		{4, "DELETE /cache/pins/{path}", http.MethodDelete, "/cache/pins/%2Fa.txt",
-			nil, http.StatusOK, nil, false},
+			nil, http.StatusOK, []string{"removed"}, false},
 		{5, "POST /cache/release", http.MethodPost, "/cache/release",
 			map[string]any{"paths": []string{"/a.txt"}}, http.StatusOK,
 			[]string{"freedBytes"}, false},
-		// 注意：这里用 `limit` 而非契约的 `limitBytes`——契约字段名当前不生效
-		// （见 TestQA_M3_V1_ContractShapeDeviations 的登记项），本用例只验"正常路径通"。
+		// 契约请求字段是 limitBytes（不是 limit）；响应是 {used,limit,evictPreview}。
 		{6, "PATCH /cache/settings", http.MethodPatch, "/cache/settings",
-			map[string]any{"limit": int64(2 << 30), "policy": "lru"}, http.StatusOK, nil, false},
+			map[string]any{"limitBytes": int64(2 << 30), "policy": "lru"}, http.StatusOK,
+			[]string{"used", "limit", "evictPreview"}, false},
 		{7, "GET /cache/status", http.MethodGet, "/cache/status", nil, http.StatusOK,
-			[]string{"root", "usedBytes", "limitBytes", "hitRate7d"}, false},
+			[]string{"root", "usedBytes", "limitBytes", "watermark", "policy", "hitRate7d",
+				"perSyncRoot", "topTypes", "largest"}, false},
 		{8, "GET /mounts", http.MethodGet, "/mounts", nil, http.StatusOK, nil, true},
+		// 契约 required 只有 [cloudPath, driveLetter]：这里只给这两项，
+		// cloudPath 用完整虚拟路径（账号可从第二段推导）。见 V1 裁决 A。
 		{9, "POST /mounts", http.MethodPost, "/mounts",
-			map[string]any{"accountId": "acc1", "cloudPath": "/docs", "driveLetter": "Y"},
-			http.StatusCreated, []string{"id", "driveLetter", "state"}, false},
+			map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
+			http.StatusCreated,
+			[]string{"id", "driveLetter", "state", "cacheUsed", "cacheLimit", "lastOnlineAt"}, false},
 		{10, "GET /mounts/letters", http.MethodGet, "/mounts/letters", nil, http.StatusOK,
 			[]string{"used", "available"}, false},
 		{11, "PATCH /mounts/{id}", http.MethodPatch, "/mounts/m1",
-			map[string]any{"mode": "ro"}, http.StatusOK, []string{"id", "mode"}, false},
+			map[string]any{"mode": "ro"}, http.StatusOK,
+			[]string{"id", "mode", "cacheUsed", "cacheLimit"}, false},
 		{12, "DELETE /mounts/{id}", http.MethodDelete, "/mounts/m1", nil, http.StatusOK,
 			[]string{"releasedLetter"}, false},
 		{13, "POST /mounts/{id}/mount", http.MethodPost, "/mounts/m1/mount",
@@ -436,8 +548,15 @@ func TestQA_M3_V1_FourteenEndpointsHappyPath(t *testing.T) {
 	if len(cases) != 14 {
 		t.Fatalf("契约端点应为 14 条，实际 %d", len(cases))
 	}
+	table := make([]m3TableRow, 0, len(cases))
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
+		tc := tc
+		var (
+			gotStatus int
+			gotCode   string
+			verdict   = "PASS"
+		)
+		ok := t.Run(tc.name, func(t *testing.T) {
 			h := newM3qaHarness(t)
 			// 契约 11/12/13/14 都要求行已存在，先播种。
 			h.m.seed("m1", "Y", model.MountUnmounted)
@@ -451,12 +570,22 @@ func TestQA_M3_V1_FourteenEndpointsHappyPath(t *testing.T) {
 				}
 				rec, env := h.do(tc.method, h.api+tc.path,
 					map[string]any{"scope": "all", "confirmToken": chal.ConfirmToken})
+				gotStatus, gotCode = rec.Code, string(env.Code)
 				if rec.Code != tc.status || !env.isSuccessCode() {
 					t.Fatalf("重放后 = %d/%s，期望 %d/0", rec.Code, string(env.Code), tc.status)
 				}
 				return
 			}
-			env := h.wantOK(tc.method, h.api+tc.path, tc.body, tc.status)
+			rec, env := h.do(tc.method, h.api+tc.path, tc.body)
+			gotStatus, gotCode = rec.Code, string(env.Code)
+			if rec.Code != tc.status {
+				t.Fatalf("%s %s 状态码 = %d，期望 %d（code=%s msg=%s）",
+					tc.method, tc.path, rec.Code, tc.status, env.errCode(), env.Message)
+			}
+			if !env.isSuccessCode() {
+				t.Fatalf("%s %s 成功响应的 code 必须是数字 0，实际 %s",
+					tc.method, tc.path, string(env.Code))
+			}
 			if tc.arr {
 				var arr []json.RawMessage
 				if err := json.Unmarshal(env.Data, &arr); err != nil {
@@ -468,6 +597,19 @@ func TestQA_M3_V1_FourteenEndpointsHappyPath(t *testing.T) {
 				m3HasFields(t, env, tc.fields...)
 			}
 		})
+		if !ok {
+			verdict = "FAIL"
+		}
+		table = append(table, m3TableRow{
+			n: tc.n, endpoint: tc.method + " " + tc.path, status: gotStatus, code: gotCode,
+			want: itoa(tc.status) + "/0", verdict: verdict,
+		})
+	}
+	// V4 表：端点 | 实际状态码 | 实际 envelope.code | 期望 | 判定
+	t.Log("| # | 端点 | 状态码 | envelope.code | 期望 | 判定 |")
+	t.Log("|---|------|--------|---------------|------|------|")
+	for _, r := range table {
+		t.Logf("| %d | %s | %d | %s | %s | %s |", r.n, r.endpoint, r.status, r.code, r.want, r.verdict)
 	}
 }
 
@@ -752,15 +894,20 @@ func TestQA_M3_V1_UnpinPathDecoding(t *testing.T) {
 // 为什么单列：文件名合法含 %（如 `100%.txt`），契约要求编码成 %25；
 // 若 handler 在 ServeMux 已解码的 PathValue 上再做一次 PathUnescape，
 // %25 → % 会被二次解码成非法转义，合法请求被判 400。
+//
+// 45bffab 已删除那次多余的双解码，本用例因此从"已知偏差（skip）"升级为硬断言。
 func TestQA_M3_V1_UnpinPercentLiteral(t *testing.T) {
-	m3SkipKnownDeviation(t, "handlers_cache.go:246 对 r.PathValue 又做了一次 url.PathUnescape："+
-		"`100%25.txt` 解码成 `100%.txt` 后再解一次报 invalid URL escape，返回 400 PARAM_INVALID；"+
-		"`a%2520b.txt` 则被解成 `a b.txt`（解到了错误的路径）")
-
 	h := newM3qaHarness(t)
 	h.wantOK(http.MethodDelete, h.api+"/cache/pins/100%25.txt", nil, http.StatusOK)
 	if h.c.lastUnpin != "100%.txt" {
 		t.Fatalf("后端收到 %q，期望 %q", h.c.lastUnpin, "100%.txt")
+	}
+
+	// 双解码的另一个可见后果：`a%2520b.txt` 若被解两次会变成 `a b.txt`（错路径）。
+	h2 := newM3qaHarness(t)
+	h2.wantOK(http.MethodDelete, h2.api+"/cache/pins/a%2520b.txt", nil, http.StatusOK)
+	if h2.c.lastUnpin != "a%20b.txt" {
+		t.Fatalf("后端收到 %q，期望 %q（只解一次）", h2.c.lastUnpin, "a%20b.txt")
 	}
 }
 
@@ -935,68 +1082,477 @@ func TestQA_M3_V2_StatusCodeComesFromCodeTable(t *testing.T) {
 	}
 }
 
-// ---- 契约偏差登记（默认 skip，QA_STRICT=1 取证） ----
+// ---- V2：原 6 条"已知偏差"改为无条件硬断言 ----
+//
+// 上一轮这 6 条被 m3SkipKnownDeviation 包着（默认绿）。代码侧现已修复，跳过层已删除：
+// 下面每一条都是硬断言，回归即红。
 
-// TestQA_M3_V1_ContractShapeDeviations 逐条登记"按 openapi 应成立、当前不成立"的偏差。
-// 为什么集中登记而不是散落：这 6 条都是 wire 字段名/形状问题，功能上不影响内部闭环，
-// 但会让"照 openapi 实现的客户端/第三方"拿到错误结果，必须由主理人裁决
-// （改代码对齐契约，还是 openapi 回写）。每条在 QA_STRICT=1 下会真实变红。
-func TestQA_M3_V1_ContractShapeDeviations(t *testing.T) {
-	t.Run("POST /cache/pins 请求字段应是 expireAt", func(t *testing.T) {
-		m3SkipKnownDeviation(t, "openapi `expireAt`（Unix 毫秒，缺省=永久）；"+
-			"handlers_cache.go:47 的 json tag 是 `expireAtMs` → 照契约发 expireAt 会被静默忽略"+
-			"（后端收到 0，按 pinstate 语义等于「未钉住」）")
+// TestQA_M3_V2_ContractShapeHardAssertions 锁定 wire 形状与 openapi 一致。
+// 为什么逐条独立：这 6 条曾经各自"静默通过"（字段名错 → 被忽略 → 后端收到零值），
+// 只有把"请求真正送达后端的值"和"响应真正吐出的字段"分别断言，才能挡住同类回归。
+func TestQA_M3_V2_ContractShapeHardAssertions(t *testing.T) {
+	t.Run("POST /cache/pins 请求字段 expireAt 必须生效", func(t *testing.T) {
 		h := newM3qaHarness(t)
 		h.wantOK(http.MethodPost, h.api+"/cache/pins",
 			map[string]any{"paths": []string{"/a.txt"}, "expireAt": int64(1700000000000)},
 			http.StatusOK)
 		if h.c.lastPinMs != 1700000000000 {
-			t.Fatalf("后端收到 expireAtMs=%d，期望 1700000000000（契约字段 expiredAt）", h.c.lastPinMs)
+			t.Fatalf("后端收到 expireAtMs=%d，期望 1700000000000（契约字段 expireAt）", h.c.lastPinMs)
 		}
 	})
 
-	t.Run("POST /cache/pins 200 形状应是 BatchResult+pinExpireAt", func(t *testing.T) {
-		m3SkipKnownDeviation(t, "openapi 声明的 data 是 BatchResult{succeeded[],failed[{path,code,msg}]}"+
-			"+pinExpireAt；实现返回 {pinned[],failed[string]}")
+	t.Run("POST /cache/pins 省略 expireAt → 后端收到永久哨兵 -1、响应 pinExpireAt=0", func(t *testing.T) {
 		h := newM3qaHarness(t)
 		env := h.wantOK(http.MethodPost, h.api+"/cache/pins",
 			map[string]any{"paths": []string{"/a.txt"}}, http.StatusOK)
-		m3HasFields(t, env, "succeeded", "pinExpireAt")
+		if h.c.lastPinMs != permanentPinExpireAtMs {
+			t.Fatalf("后端收到 %d，期望永久哨兵 %d", h.c.lastPinMs, permanentPinExpireAtMs)
+		}
+		m := m3DataFields(t, env)
+		if got := m3IntField(t, m, "pinExpireAt"); got != 0 {
+			t.Fatalf("pinExpireAt = %d，契约要求「0 = 永久」", got)
+		}
 	})
 
-	t.Run("DELETE /cache/pins/{path} 200 形状应是 removed", func(t *testing.T) {
-		m3SkipKnownDeviation(t, "openapi: data.removed（integer）；实现返回 {freedBytes}")
+	t.Run("POST /cache/pins 200 必须是 BatchResult + pinExpireAt", func(t *testing.T) {
 		h := newM3qaHarness(t)
-		env := h.wantOK(http.MethodDelete, h.api+"/cache/pins/%2Fa.txt", nil, http.StatusOK)
-		m3HasFields(t, env, "removed")
+		env := h.wantOK(http.MethodPost, h.api+"/cache/pins",
+			map[string]any{"paths": []string{"/a.txt"}, "expireAt": int64(1700000000000)},
+			http.StatusOK)
+		// 字段集合必须精确等于契约（多吐 pinned/freedBytes 这类旧形状同样是违约）。
+		m3AssertKeysExactly(t, env.Data, "succeeded", "failed", "pinExpireAt")
+		m := m3DataFields(t, env)
+		var succeeded []string
+		if err := json.Unmarshal(m["succeeded"], &succeeded); err != nil {
+			t.Fatalf("succeeded 不是字符串数组: %v（原始 %s）", err, string(m["succeeded"]))
+		}
+		if len(succeeded) != 1 || succeeded[0] != "/a.txt" {
+			t.Fatalf("succeeded = %v，期望 [/a.txt]", succeeded)
+		}
+		// 空集合必须是 [] 而不是 null（契约 BatchResult 的两个数组都不是可空）。
+		if string(bytes.TrimSpace(m["failed"])) != "[]" {
+			t.Fatalf("failed 空值必须是 []，实际 %s", string(m["failed"]))
+		}
+		if got := m3IntField(t, m, "pinExpireAt"); got != 1700000000000 {
+			t.Fatalf("pinExpireAt = %d，期望回显请求的 1700000000000", got)
+		}
 	})
 
-	t.Run("PATCH /cache/settings 请求字段应是 limitBytes", func(t *testing.T) {
-		m3SkipKnownDeviation(t, "openapi `limitBytes`（minimum 1GiB / maximum 2TiB）；"+
-			"handlers_cache.go:29 的 json tag 是 `limit` → 照契约发 limitBytes 会被忽略，"+
-			"随后被 `limit <= 0` 判 400 PARAM_OUT_OF_RANGE（契约客户端必然失败）")
+	t.Run("POST /cache/pins 失败项必须带 path+code+msg", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.c.pinErr = nil
+		// 让后端回报一条钉住失败：契约 failed[] 的项是 {path,code,msg}，不是裸字符串。
+		h.c.pinFailed = []string{"/bad.bin"}
+		env := h.wantOK(http.MethodPost, h.api+"/cache/pins",
+			map[string]any{"paths": []string{"/bad.bin"}}, http.StatusOK)
+		m := m3DataFields(t, env)
+		var failed []json.RawMessage
+		if err := json.Unmarshal(m["failed"], &failed); err != nil {
+			t.Fatalf("failed 不是对象数组（契约 BatchItemError）: %v（原始 %s）",
+				err, string(m["failed"]))
+		}
+		if len(failed) != 1 {
+			t.Fatalf("failed 条数 = %d，期望 1", len(failed))
+		}
+		// 项必须是 {path,code,msg} 对象，不能是裸字符串。
+		m3AssertKeysExactly(t, failed[0], "path", "code", "msg")
+		item := m3ObjectFields(t, failed[0])
+		var path, code, msg string
+		_ = json.Unmarshal(item["path"], &path)
+		_ = json.Unmarshal(item["code"], &code)
+		_ = json.Unmarshal(item["msg"], &msg)
+		if path != "/bad.bin" {
+			t.Fatalf("failed[0].path = %q，期望 /bad.bin", path)
+		}
+		if code == "" || msg == "" {
+			t.Fatalf("failed[0] 的 code/msg 不得为空（code=%q msg=%q）", code, msg)
+		}
+	})
+
+	t.Run("DELETE /cache/pins/{path} 200 必须是 {removed}", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.c.unpinFreed = 10 // 释放了字节 → 真的删掉了 1 条
+		env := h.wantOK(http.MethodDelete, h.api+"/cache/pins/%2Fa.txt", nil, http.StatusOK)
+		m3AssertKeysExactly(t, env.Data, "removed")
+		if got := m3IntField(t, m3DataFields(t, env), "removed"); got != 1 {
+			t.Fatalf("removed = %d，期望 1（释放了 10 字节）", got)
+		}
+
+		h2 := newM3qaHarness(t)
+		h2.c.unpinFreed = 0 // 本来没缓存 → 没删掉任何东西
+		env2 := h2.wantOK(http.MethodDelete, h2.api+"/cache/pins/%2Fa.txt", nil, http.StatusOK)
+		if got := m3IntField(t, m3DataFields(t, env2), "removed"); got != 0 {
+			t.Fatalf("removed = %d，期望 0（未释放字节）", got)
+		}
+	})
+
+	t.Run("PATCH /cache/settings 请求字段 limitBytes 必须生效", func(t *testing.T) {
 		h := newM3qaHarness(t)
 		h.wantOK(http.MethodPatch, h.api+"/cache/settings",
 			map[string]any{"limitBytes": int64(2 << 30), "policy": "lru"}, http.StatusOK)
 		if h.c.lastLimit != 2<<30 {
 			t.Fatalf("后端收到 limit=%d，期望 2GiB（来自契约字段 limitBytes）", h.c.lastLimit)
 		}
+		if h.c.lastPolicy != "lru" {
+			t.Fatalf("后端收到 policy=%q，期望 lru", h.c.lastPolicy)
+		}
 	})
 
-	t.Run("GET /cache/status 缺少 watermark/policy", func(t *testing.T) {
-		m3SkipKnownDeviation(t, "openapi CacheStatus 声明 watermark(enum) 与 policy(enum)；"+
-			"api.CacheStatus 无这两个字段（perSyncRoot 项也缺 usedBytes/limitBytes，用的是 bytes/files）")
+	t.Run("PATCH /cache/settings 旧字段名 limit 仍可用（兼容别名，不是唯一入口）", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.wantOK(http.MethodPatch, h.api+"/cache/settings",
+			map[string]any{"limit": int64(1 << 30)}, http.StatusOK)
+		if h.c.lastLimit != 1<<30 {
+			t.Fatalf("后端收到 limit=%d，期望 1GiB（旧字段名兼容）", h.c.lastLimit)
+		}
+		// 两个都给时契约字段优先（不能出现"看运气"的字段优先级）。
+		h2 := newM3qaHarness(t)
+		h2.wantOK(http.MethodPatch, h2.api+"/cache/settings",
+			map[string]any{"limitBytes": int64(3 << 30), "limit": int64(1 << 30)},
+			http.StatusOK)
+		if h2.c.lastLimit != 3<<30 {
+			t.Fatalf("两个字段同时给时后端收到 %d，期望 limitBytes 的 3GiB", h2.c.lastLimit)
+		}
+	})
+
+	t.Run("PATCH /cache/settings 缺 limitBytes 且缺 limit → 400 PARAM_OUT_OF_RANGE", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.wantError(http.MethodPatch, h.api+"/cache/settings",
+			map[string]any{"policy": "lru"}, http.StatusBadRequest, model.CodeParamOutOfRange)
+	})
+
+	t.Run("GET /cache/status 必须含 watermark/policy 且三个子结构字段名对齐", func(t *testing.T) {
 		h := newM3qaHarness(t)
 		env := h.wantOK(http.MethodGet, h.api+"/cache/status", nil, http.StatusOK)
-		m3HasFields(t, env, "watermark", "policy")
+		m := m3DataFields(t, env)
+		var watermark, policy string
+		if err := json.Unmarshal(m["watermark"], &watermark); err != nil {
+			t.Fatalf("watermark 缺失或不是字符串: %v（data=%s）", err, string(env.Data))
+		}
+		switch watermark {
+		case "normal", "near_full", "full":
+		default:
+			t.Fatalf("watermark = %q，契约 enum 只有 normal|near_full|full", watermark)
+		}
+		if err := json.Unmarshal(m["policy"], &policy); err != nil {
+			t.Fatalf("policy 缺失或不是字符串: %v", err)
+		}
+		switch policy {
+		case "lru", "lfu", "hybrid":
+		default:
+			t.Fatalf("policy = %q，契约 enum 只有 lru|lfu|hybrid", policy)
+		}
+		// 子结构字段名：perSyncRoot 项是 {syncRootId,usedBytes,limitBytes}，
+		// 不是早期的 {bytes,files}；topTypes/largest 同理。
+		var perRoot []json.RawMessage
+		if err := json.Unmarshal(m["perSyncRoot"], &perRoot); err != nil || len(perRoot) == 0 {
+			t.Fatalf("perSyncRoot 不是非空数组: err=%v raw=%s", err, string(m["perSyncRoot"]))
+		}
+		m3AssertHasKeys(t, perRoot[0], "syncRootId", "usedBytes", "limitBytes")
+		var topTypes []json.RawMessage
+		if err := json.Unmarshal(m["topTypes"], &topTypes); err != nil || len(topTypes) == 0 {
+			t.Fatalf("topTypes 不是非空数组: err=%v raw=%s", err, string(m["topTypes"]))
+		}
+		m3AssertHasKeys(t, topTypes[0], "ext", "bytes", "count")
+		var largest []json.RawMessage
+		if err := json.Unmarshal(m["largest"], &largest); err != nil || len(largest) == 0 {
+			t.Fatalf("largest 不是非空数组: err=%v raw=%s", err, string(m["largest"]))
+		}
+		m3AssertHasKeys(t, largest[0], "path", "bytes", "lastAccessAt")
+		if got := m3IntField(t, m, "usedBytes"); got != 1024 {
+			t.Fatalf("usedBytes = %d，期望透传 1024", got)
+		}
 	})
 
-	t.Run("POST /mounts 契约只要求 cloudPath+driveLetter", func(t *testing.T) {
-		m3SkipKnownDeviation(t, "openapi required=[cloudPath,driveLetter]；"+
-			"handlers_mounts.go:51 额外要求 accountId（否则 400），且 fallbackLetters 在契约里是"+
-			"array 而 MountCreateReq 是 string——需裁决是否把 accountId 补进契约")
+	t.Run("POST /mounts 最小请求（只 cloudPath+driveLetter）必须 201", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		env := h.wantOK(http.MethodPost, h.api+"/mounts",
+			map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
+			http.StatusCreated)
+		// 账号由虚拟路径第二段推导、cloudPath 落库为账号内相对路径。
+		if h.m.lastCreate.AccountID != "acc1" {
+			t.Fatalf("后端收到 accountId=%q，期望由虚拟路径推导出 acc1", h.m.lastCreate.AccountID)
+		}
+		if h.m.lastCreate.CloudPath != "docs" {
+			t.Fatalf("后端收到 cloudPath=%q，期望账号内相对路径 docs", h.m.lastCreate.CloudPath)
+		}
+		m := m3DataFields(t, env)
+		var accountID, cloudPath string
+		_ = json.Unmarshal(m["accountId"], &accountID)
+		_ = json.Unmarshal(m["cloudPath"], &cloudPath)
+		if accountID != "acc1" || cloudPath != "docs" {
+			t.Fatalf("响应 accountId/cloudPath = %q/%q，期望 acc1/docs", accountID, cloudPath)
+		}
+	})
+
+	t.Run("POST /mounts 显式 accountId 与虚拟路径一致时也 201", func(t *testing.T) {
 		h := newM3qaHarness(t)
 		h.wantOK(http.MethodPost, h.api+"/mounts",
-			map[string]any{"cloudPath": "/docs", "driveLetter": "Y"}, http.StatusCreated)
+			map[string]any{"accountId": "acc1", "cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
+			http.StatusCreated)
+	})
+
+	t.Run("POST /mounts 无账号段的 cloudPath 且未给 accountId → 400（裁决 A 锁定）", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		// `/docs` 只有一段，推不出账号。契约 required 只写 cloudPath+driveLetter 是
+		// **契约侧疏漏**（实现是超集：显式 accountId 或虚拟路径二者其一即可）。
+		// 这里把"400 是正确行为"锁住，避免有人为了迎合契约把空 accountId 放行到后端。
+		h.wantError(http.MethodPost, h.api+"/mounts",
+			map[string]any{"cloudPath": "/docs", "driveLetter": "Y"},
+			http.StatusBadRequest, model.CodeParamInvalid)
+		if h.m.createCall != 0 {
+			t.Fatalf("参数非法却调用了 %d 次后端 Create（校验必须先于执行）", h.m.createCall)
+		}
+	})
+
+	t.Run("POST /mounts accountId 与路径账号冲突 → 400（不静默覆盖）", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.wantError(http.MethodPost, h.api+"/mounts",
+			map[string]any{"accountId": "acc2", "cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
+			http.StatusBadRequest, model.CodeParamInvalid)
+	})
+}
+
+// TestQA_M3_V2_MountCacheFields 对 `Mount` 的两个新字段做**字段级**硬断言。
+// 为什么不能只断言"字段存在"：`cacheUsed` 是派生量、`cacheLimit` 有 -1 缺省语义，
+// 存在但取错值（0 / 0 而不是 0 / -1）会让 UI 显示"占用 0 字节、上限 0"——
+// 这比缺字段更难被发现。故下面同时断言 JSON 类型（number，不是字符串/null）与取值。
+func TestQA_M3_V2_MountCacheFields(t *testing.T) {
+	t.Run("GET /mounts 每行都必须带 cacheUsed/cacheLimit/lastOnlineAt 且取值正确", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.m.seed("m1", "Y", model.MountUnmounted)
+		env := h.wantOK(http.MethodGet, h.api+"/mounts", nil, http.StatusOK)
+		var rows []json.RawMessage
+		if err := json.Unmarshal(env.Data, &rows); err != nil {
+			t.Fatalf("data 不是数组: %v", err)
+		}
+		if len(rows) != 1 {
+			t.Fatalf("行数 = %d，期望 1", len(rows))
+		}
+		m := m3ObjectFields(t, rows[0])
+		if got := m3IntField(t, m, "cacheUsed"); got != m3qaSeedCacheUsed {
+			t.Fatalf("cacheUsed = %d，期望 %d（该挂载盘的缓冲占用）", got, m3qaSeedCacheUsed)
+		}
+		if got := m3IntField(t, m, "cacheLimit"); got != m3qaSeedCacheLimit {
+			t.Fatalf("cacheLimit = %d，期望 %d", got, m3qaSeedCacheLimit)
+		}
+		if got := m3IntField(t, m, "lastOnlineAt"); got != 1700000000000 {
+			t.Fatalf("lastOnlineAt = %d，期望 1700000000000（Unix 毫秒）", got)
+		}
+	})
+
+	t.Run("POST /mounts 201 必须带 cacheUsed 且省略 cacheLimit → -1", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		env := h.wantOK(http.MethodPost, h.api+"/mounts",
+			map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
+			http.StatusCreated)
+		m := m3DataFields(t, env)
+		if got := m3IntField(t, m, "cacheUsed"); got != m3qaCreateCacheUse {
+			t.Fatalf("cacheUsed = %d，期望 %d", got, m3qaCreateCacheUse)
+		}
+		// 契约 default: -1 = 跟随全局上限；0 会读成"一个字节都缓存不了"。
+		if got := m3IntField(t, m, "cacheLimit"); got != -1 {
+			t.Fatalf("省略 cacheLimit 时响应 cacheLimit = %d，契约 default 是 -1（跟随全局）", got)
+		}
+		if h.m.lastCreate.CacheLimit == nil || *h.m.lastCreate.CacheLimit != -1 {
+			t.Fatalf("后端收到的 cacheLimit 指针 = %v，期望指向 -1（handler 必须归一）",
+				h.m.lastCreate.CacheLimit)
+		}
+	})
+
+	t.Run("POST /mounts 显式 cacheLimit 必须原样落地（不被缺省覆盖）", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		env := h.wantOK(http.MethodPost, h.api+"/mounts",
+			map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y",
+				"cacheLimit": int64(1024)},
+			http.StatusCreated)
+		if got := m3IntField(t, m3DataFields(t, env), "cacheLimit"); got != 1024 {
+			t.Fatalf("cacheLimit = %d，期望显式值 1024", got)
+		}
+	})
+
+	t.Run("PATCH /mounts/{id} 200 必须带 cacheUsed 且不含 cacheLimit 时原值不变", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.m.seed("m1", "Y", model.MountUnmounted)
+		env := h.wantOK(http.MethodPatch, h.api+"/mounts/m1",
+			map[string]any{"mode": "ro"}, http.StatusOK)
+		m := m3DataFields(t, env)
+		if got := m3IntField(t, m, "cacheUsed"); got != m3qaSeedCacheUsed {
+			t.Fatalf("cacheUsed = %d，期望 %d", got, m3qaSeedCacheUsed)
+		}
+		if got := m3IntField(t, m, "cacheLimit"); got != m3qaSeedCacheLimit {
+			t.Fatalf("未提供 cacheLimit 的 PATCH 把上限改成了 %d，期望保持 %d",
+				got, m3qaSeedCacheLimit)
+		}
+		// 请求侧同样必须是 nil（nil = 不改），否则"不改"语义在传到后端时就丢了。
+		if h.m.lastPatch.CacheLimit != nil {
+			t.Fatalf("PATCH 未提供 cacheLimit，后端却收到 %d", *h.m.lastPatch.CacheLimit)
+		}
+	})
+}
+
+// TestQA_M3_V5_Settings200ShapeExact 锁定 PATCH /cache/settings 的 200 形状。
+// 为什么"多吐也算违约"：契约未声明的字段一旦被客户端缓存进模型，回写其它端点时
+// 就会带上不该有的字段；而且 root/policy/weights 属内部诊断信息，泄露到 wire 上
+// 会让"以后改内部结构"变成对外不兼容变更。
+func TestQA_M3_V5_Settings200ShapeExact(t *testing.T) {
+	h := newM3qaHarness(t)
+	env := h.wantOK(http.MethodPatch, h.api+"/cache/settings",
+		map[string]any{"root": `C:\cache`, "limitBytes": int64(2 << 30),
+			"policy": "hybrid", "weights": map[string]float64{"w1": 0.5}},
+		http.StatusOK)
+
+	m3AssertKeysExactly(t, env.Data, "used", "limit", "evictPreview")
+	m := m3DataFields(t, env)
+	for _, forbidden := range []string{"root", "policy", "weights", "updatedAt"} {
+		if _, ok := m[forbidden]; ok {
+			t.Fatalf("200 响应多吐了契约未声明的字段 %q（实际字段 %v）", forbidden, m3KeysOf(m))
+		}
+	}
+	if got := m3IntField(t, m, "used"); got != 4096 {
+		t.Fatalf("used = %d，期望透传 4096", got)
+	}
+	if got := m3IntField(t, m, "limit"); got != 2<<30 {
+		t.Fatalf("limit = %d，期望 2GiB", got)
+	}
+	m3AssertKeysExactly(t, m["evictPreview"], "bytes", "entries")
+	preview := m3ObjectFields(t, m["evictPreview"])
+	if got := m3IntField(t, preview, "bytes"); got != 2048 {
+		t.Fatalf("evictPreview.bytes = %d，期望 2048", got)
+	}
+	if got := m3IntField(t, preview, "entries"); got != 2 {
+		t.Fatalf("evictPreview.entries = %d，期望 2", got)
+	}
+	// 请求侧：root/policy/weights 必须真的送到后端（不是被 handler 丢掉）。
+	if h.c.lastRoot != `C:\cache` || h.c.lastPolicy != "hybrid" {
+		t.Fatalf("后端收到 root/policy = %q/%q，期望 C:\\cache/hybrid",
+			h.c.lastRoot, h.c.lastPolicy)
+	}
+	if h.c.lastWeights["w1"] != 0.5 {
+		t.Fatalf("后端收到 weights = %v，期望含 w1=0.5", h.c.lastWeights)
+	}
+}
+
+// TestQA_M3_V5_MountDefaultsAndNilSemantics 覆盖三个"默认值 / nil 即不改"回归点。
+// 为什么必须验：`*bool` / `*int64` 改造后，一旦有人把 nil 当零值处理，
+// "省略 autoMount"就变成 false、"省略 cacheLimit"就变成 0——两者都与契约相反，
+// 且不会有任何错误码提示，只能靠断言抓。
+func TestQA_M3_V5_MountDefaultsAndNilSemantics(t *testing.T) {
+	newPost := func(t *testing.T, body map[string]any) (*m3qaHarness, m3qaEnvelope) {
+		t.Helper()
+		h := newM3qaHarness(t)
+		env := h.wantOK(http.MethodPost, h.api+"/mounts", body, http.StatusCreated)
+		return h, env
+	}
+	boolField := func(t *testing.T, env m3qaEnvelope) bool {
+		t.Helper()
+		m := m3DataFields(t, env)
+		raw, ok := m["autoMount"]
+		if !ok {
+			t.Fatalf("响应缺 autoMount（实际字段 %v）", m3KeysOf(m))
+		}
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			t.Fatalf("autoMount 不是布尔值: %v（原始 %s）", err, string(raw))
+		}
+		return v
+	}
+
+	t.Run("autoMount 省略 → true", func(t *testing.T) {
+		h, env := newPost(t, map[string]any{
+			"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"})
+		if !boolField(t, env) {
+			t.Fatal("省略 autoMount 的响应 autoMount=false，契约 default 是 true")
+		}
+		if h.m.lastCreate.AutoMount == nil || !*h.m.lastCreate.AutoMount {
+			t.Fatalf("后端收到的 autoMount = %v，期望指向 true", h.m.lastCreate.AutoMount)
+		}
+	})
+
+	t.Run("autoMount 显式 false → false（不被缺省改写）", func(t *testing.T) {
+		h, env := newPost(t, map[string]any{
+			"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y", "autoMount": false})
+		if boolField(t, env) {
+			t.Fatal("显式 autoMount=false 被改写成 true")
+		}
+		if h.m.lastCreate.AutoMount == nil || *h.m.lastCreate.AutoMount {
+			t.Fatalf("后端收到的 autoMount = %v，期望指向 false", h.m.lastCreate.AutoMount)
+		}
+	})
+
+	t.Run("cacheLimit 省略 → -1（跟随全局），显式 0 原样保留", func(t *testing.T) {
+		h, env := newPost(t, map[string]any{
+			"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"})
+		if got := m3IntField(t, m3DataFields(t, env), "cacheLimit"); got != -1 {
+			t.Fatalf("省略 cacheLimit → 响应 %d，契约 default 是 -1", got)
+		}
+		if h.m.lastCreate.CacheLimit == nil || *h.m.lastCreate.CacheLimit != -1 {
+			t.Fatalf("后端收到 %v，期望指向 -1", h.m.lastCreate.CacheLimit)
+		}
+
+		h2, env2 := newPost(t, map[string]any{
+			"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y", "cacheLimit": int64(0)})
+		if got := m3IntField(t, m3DataFields(t, env2), "cacheLimit"); got != 0 {
+			t.Fatalf("显式 cacheLimit=0 → 响应 %d，显式值应原样保留（不被 -1 覆盖）", got)
+		}
+		if h2.m.lastCreate.CacheLimit == nil || *h2.m.lastCreate.CacheLimit != 0 {
+			t.Fatalf("后端收到 %v，期望指向 0", h2.m.lastCreate.CacheLimit)
+		}
+	})
+
+	t.Run("PATCH 不传时 autoMount/cacheLimit/volumeLabel/fallbackLetters 都不被改写", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.m.seed("m1", "Y", model.MountUnmounted)
+		h.wantOK(http.MethodPatch, h.api+"/mounts/m1", map[string]any{}, http.StatusOK)
+		p := h.m.lastPatch
+		if p.AutoMount != nil {
+			t.Fatalf("PATCH 未传 autoMount，后端却收到 %v", *p.AutoMount)
+		}
+		if p.CacheLimit != nil {
+			t.Fatalf("PATCH 未传 cacheLimit，后端却收到 %d", *p.CacheLimit)
+		}
+		if p.VolumeLabel != nil {
+			t.Fatalf("PATCH 未传 volumeLabel，后端却收到 %q", *p.VolumeLabel)
+		}
+		if p.FallbackLetters != nil {
+			t.Fatalf("PATCH 未传 fallbackLetters，后端却收到 %v", *p.FallbackLetters)
+		}
+		// 行本身（含 cacheLimit / autoMount）必须保持播种值。
+		row := h.m.rows["m1"]
+		if row.CacheLimit != m3qaSeedCacheLimit || !row.AutoMount {
+			t.Fatalf("空 PATCH 改动了行：cacheLimit=%d autoMount=%v", row.CacheLimit, row.AutoMount)
+		}
+	})
+
+	t.Run("PATCH 传 fallbackLetters 数组 → 后端收到数组（契约是 array）", func(t *testing.T) {
+		h := newM3qaHarness(t)
+		h.m.seed("m1", "Y", model.MountUnmounted)
+		h.wantOK(http.MethodPatch, h.api+"/mounts/m1",
+			map[string]any{"fallbackLetters": []string{"Y", "Z"}}, http.StatusOK)
+		got := h.m.lastPatch.FallbackLetters
+		if got == nil {
+			t.Fatal("PATCH 提供了 fallbackLetters，后端收到 nil（未透传）")
+		}
+		if len(*got) != 2 || (*got)[0] != "Y" || (*got)[1] != "Z" {
+			t.Fatalf("后端收到 fallbackLetters = %v，期望 [Y Z]", *got)
+		}
+		// 显式空数组 = 清空，必须与"未提供"（nil）区分开。
+		h2 := newM3qaHarness(t)
+		h2.m.seed("m1", "Y", model.MountUnmounted)
+		h2.wantOK(http.MethodPatch, h2.api+"/mounts/m1",
+			map[string]any{"fallbackLetters": []string{}}, http.StatusOK)
+		if h2.m.lastPatch.FallbackLetters == nil {
+			t.Fatal("显式空数组被当成「未提供」：清空回退链的意图丢失")
+		}
+	})
+
+	t.Run("POST 传 fallbackLetters 数组 → 后端收到数组（不是逗号串）", func(t *testing.T) {
+		h, _ := newPost(t, map[string]any{
+			"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y",
+			"fallbackLetters": []string{"Y", "Z"}})
+		got := h.m.lastCreate.FallbackLetters
+		if len(got) != 2 || got[0] != "Y" || got[1] != "Z" {
+			t.Fatalf("后端收到 fallbackLetters = %v，期望 [Y Z]（契约是 array）", got)
+		}
 	})
 }
