@@ -3826,7 +3826,7 @@ paths:
       tags: [cache]
       summary: 钉住/预取（【评审 P0-03 整改】FR-45 钉住列表与过期时间）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
 
         钉住的条目在缓存淘汰中**永不被淘汰**（SDD §8.3 `pin` 分支）。
         `expireAt` 缺省 = 永久钉住；到期后由淘汰器恢复正常打分并写 `sync_state.pin_expire_at=0`。
@@ -3879,7 +3879,7 @@ paths:
       tags: [cache]
       summary: 取消钉住（【评审 P0-03 整改】）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
 
         `path` 是**虚拟路径**，必须 **URL 编码（percent-encoding，RFC 3986）**：
         先按 UTF-8 编码，再对保留字符（`/` 除外的 `%`、`#`、`?`、`&`、`+`、空格、非 ASCII 字节）
@@ -3910,7 +3910,7 @@ paths:
       tags: [cache]
       summary: 缓存水位与占用分析
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       responses:
         "200":
           description: OK
@@ -3928,7 +3928,7 @@ paths:
       tags: [cache]
       summary: 修改缓存目录/上限/淘汰策略
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       requestBody:
         required: true
         content:
@@ -3976,7 +3976,7 @@ paths:
       tags: [cache]
       summary: 手动清理（只删内容，保留占位与索引）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
 
         危险操作二次确认（【评审 P0-04 整改 2026-11-14】）：未携带 `confirmToken` 时返回
         **403 `SYS_CONFIRM_REQUIRED`**，`data` 为 `ConfirmChallenge`（`impact` 给出将释放的
@@ -4032,7 +4032,7 @@ paths:
       tags: [cache]
       summary: 手动回源（预热）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       requestBody:
         required: true
         content:
@@ -4061,7 +4061,7 @@ paths:
       tags: [cache]
       summary: 释放指定文件的本地内容（脱水）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       requestBody:
         required: true
         content:
@@ -4175,7 +4175,7 @@ paths:
       tags: [mounts]
       summary: 映射盘列表
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       responses:
         "200":
           description: OK
@@ -4193,7 +4193,7 @@ paths:
       tags: [mounts]
       summary: 新建映射（并尝试挂载）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       requestBody:
         required: true
         content:
@@ -4236,7 +4236,7 @@ paths:
       tags: [mounts]
       summary: 可用盘符
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       responses:
         "200":
           description: OK
@@ -4263,7 +4263,7 @@ paths:
       tags: [mounts]
       summary: 修改映射（切换模式需卸载重挂 ≤2s）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       requestBody:
         content:
           application/json:
@@ -4288,7 +4288,7 @@ paths:
       tags: [mounts]
       summary: 卸载并删除映射
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       parameters:
         - name: purgeCache
           in: query
@@ -4315,7 +4315,7 @@ paths:
       tags: [mounts]
       summary: 挂载
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       parameters:
         - name: mountId
           in: path
@@ -4330,7 +4330,7 @@ paths:
       tags: [mounts]
       summary: 卸载（保留配置）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-02，M3 主线）**
       parameters:
         - name: mountId
           in: path
