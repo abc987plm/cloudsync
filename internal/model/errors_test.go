@@ -26,9 +26,10 @@ func TestCodeTableComplete(t *testing.T) {
 		"CLOUD_":  {404: true, 409: true, 502: true},
 		"LOCAL_":  {507: true, 500: true},
 		"DRIVER_": {503: true},
-		"SYS_":    {500: true, 409: true, 403: true},
-		"STORE_":  {404: true, 500: true, 503: true},
-		"SYNC_":   {409: true},
+		// 424/400 由 M3 Q3 契约补齐（SYS_WINFSP_MISSING / SYS_MAX_MOUNTS）。
+		"SYS_":   {500: true, 409: true, 403: true, 424: true, 400: true},
+		"STORE_": {404: true, 500: true, 503: true},
+		"SYNC_":  {409: true},
 	}
 	for _, code := range codes {
 		status, retryable, class, ok := MetaOf(code)
@@ -103,6 +104,10 @@ func TestCodeSemantics(t *testing.T) {
 		{CodeSysCSRFMismatch, 403, false},
 		{CodeSysConfirmRequired, 403, false},
 		{CodeSysConfirmStale, 409, false},
+		// 契约 424/400：openapi 声明的状态码必须与 codeTable 一致，否则
+		// WriteError 直接取 codeTable 时会静默违契约（M3 Q3）。
+		{CodeSysWinFspMissing, 424, false},
+		{CodeSysMaxMounts, 400, false},
 		{CodeSysIdempotencyConflict, 409, false},
 		{CodeSysDBVersionTooNew, 500, false},
 	}

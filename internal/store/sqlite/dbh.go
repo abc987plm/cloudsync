@@ -78,6 +78,8 @@ type DB struct {
 	protocolEvents *protocolEventStore
 	sources        *driverSourceStore
 	cacheEntries   *cacheEntryStore
+	pinRecords     *pinStore
+	mounts         *mountStore
 }
 
 // Open 打开（必要时创建）索引库，执行自检与迁移，并启动写者 goroutine。
@@ -140,6 +142,8 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.protocolEvents = &protocolEventStore{db: db}
 	db.sources = &driverSourceStore{db: db}
 	db.cacheEntries = &cacheEntryStore{db: db}
+	db.pinRecords = &pinStore{db: db}
+	db.mounts = &mountStore{db: db}
 	return db, nil
 }
 
@@ -260,6 +264,12 @@ func (d *DB) DriverSources() store.DriverSourceStore { return d.sources }
 
 // CacheEntries 实现 store.Store（T-18 cache_entries 数据面）。
 func (d *DB) CacheEntries() store.CacheEntryStore { return d.cacheEntries }
+
+// PinRecords 实现 store.Store（M3 T-21 路径↔key 映射）。
+func (d *DB) PinRecords() store.PinStore { return d.pinRecords }
+
+// Mounts 实现 store.Store（表已在 0001 建好，实现供 T-22 使用）。
+func (d *DB) Mounts() store.MountStore { return d.mounts }
 
 // SchemaVersion 实现 store.Store。
 func (d *DB) SchemaVersion(ctx context.Context) (int, error) {

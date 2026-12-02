@@ -145,14 +145,15 @@ func TestQA_SearchUsesIdxNodesSearch(t *testing.T) {
 func TestQA_MigrateV6ToV7(t *testing.T) {
 	ctx := context.Background()
 
-	// ① 全新库直接到 v7。
+	// ① 全新库直接到当前最高版本（M3 迁移 v8 后不再是固定 7；
+	//    这里跟随 SupportedUserVersion，避免每加一个迁移就改一次断言）。
 	fresh := qaOpenDB(t)
 	v, err := fresh.SchemaVersion(ctx)
 	if err != nil {
 		t.Fatalf("读 user_version 失败: %v", err)
 	}
-	if v != 7 {
-		t.Fatalf("全新库 user_version = %d，期望 7", v)
+	if v != SupportedUserVersion() {
+		t.Fatalf("全新库 user_version = %d，期望 %d", v, SupportedUserVersion())
 	}
 	if !qaIndexExists(t, fresh, "idx_nodes_search") {
 		t.Fatal("全新库缺 idx_nodes_search")
@@ -206,8 +207,8 @@ func TestQA_MigrateV6ToV7(t *testing.T) {
 	if err != nil {
 		t.Fatalf("升级后读 user_version 失败: %v", err)
 	}
-	if v != 7 {
-		t.Fatalf("升级后 user_version = %d，期望 7", v)
+	if v != SupportedUserVersion() {
+		t.Fatalf("升级后 user_version = %d，期望 %d", v, SupportedUserVersion())
 	}
 	if !qaIndexExists(t, upgraded, "idx_nodes_search") {
 		t.Fatal("v6 → v7 升级后缺 idx_nodes_search")

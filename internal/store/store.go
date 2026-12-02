@@ -499,6 +499,38 @@ type CacheEntryStore interface {
 	Delete(ctx context.Context, keyHash string) error
 }
 
+// PinStore 是 placeholder_pin 表的读写接口（M3 T-21）。
+//
+// 为什么独立于 CacheEntryStore：CfAPI 的 pin 以本地文件路径为键，
+// cache_entries 的 pin 以 key_hash 为键；切换引擎时必须能双向映射。
+// 时间口径：PinExpireAt = 0 未钉住 / -1 永久 / >0 Unix 毫秒。
+type PinStore interface {
+	// Upsert 按 file_path 幂等写入映射与到期时间。
+	Upsert(ctx context.Context, rec *model.PinRecord) error
+	// Get 按文件路径读取；不存在返回 CodeStoreNotFound 语义错误。
+	Get(ctx context.Context, filePath string) (*model.PinRecord, error)
+	// ListPinned 返回当前有效钉住（永久或到期时刻 > nowMs）的全部行；
+	// 没有记录时返回空切片而非 nil。
+	ListPinned(ctx context.Context, nowMs int64) ([]model.PinRecord, error)
+	// Delete 删除映射（unpin）；不存在时静默成功。
+	Delete(ctx context.Context, filePath string) error
+}
+
+// MountStore 是 mounts 表的读写接口（表建于 0001_init.sql:277，实现属 T-22）。
+type MountStore interface {
+	// Upsert 按 id 幂等写入配置与状态。
+	Upsert(ctx context.Context, m *model.Mount) error
+	// Get 按 id 读取；不存在返回 CodeStoreNotFound 语义错误。
+	Get(ctx context.Context, id string) (*model.Mount, error)
+	// List 返回全部挂载配置（按 created_at, id 排序）；空表返回空切片。
+	List(ctx context.Context) ([]model.Mount, error)
+	// UpdateState 只改运行态与错误面（卸载保留配置，不删行）。
+	UpdateState(ctx context.Context, id string, state model.MountState, errorCode string,
+		lastOnlineAtMs, atMs int64) error
+	// Delete 删除配置行（仅在用户显式删除挂载时进行）。
+	Delete(ctx context.Context, id string) error
+}
+
 // Store 是索引存储的聚合根：一个实例对应一个 index.db。
 type Store interface {
 	// UpsertDrive 写入/更新驱动注册镜像（drives 表；账号行的外键目标）。
@@ -519,6 +551,10 @@ type Store interface {
 	ProtocolEvents() ProtocolEventStore
 	DriverSources() DriverSourceStore
 	CacheEntries() CacheEntryStore
+	// PinRecords 返回 placeholder_pin 映射表（M3 T-21）。
+	PinRecords() PinStore
+	// Mounts 返回 mounts 表（T-22 挂载实现的持久化面）。
+	Mounts() MountStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。
 	SchemaVersion(ctx context.Context) (int, error)
 	// Ping 检查读写连通性（健康检查用）。

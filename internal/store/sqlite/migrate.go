@@ -29,7 +29,10 @@ import (
 // v6：protocol_events 切换审计表（T-37：双协议降级/恢复的时间线证据，FR-1B）。
 // v7：nodes 搜索索引（M3 GET /files/search：idx_nodes_name 的最左前缀是 parent_id，
 // 服务不了按 name_lower 的跨目录前缀检索，故新增 idx_nodes_search(name_lower)）。
-const supportedUserVersion = 7
+// v8：placeholder_pin 映射表（M3 T-21：CfAPI 的 pin 挂在文件路径上，
+// cache_entries.pin_expire_at 挂在 key_hash 上；切换引擎时双向核对必须能按路径定位 key）。
+// mounts 表已在 0001_init.sql:277 存在，v8 不重复建表（T-22 直接填实现即可）。
+const supportedUserVersion = 8
 
 // migrationFS 内嵌全部迁移脚本（规则 1：脚本内嵌，文件名单调递增）。
 //
