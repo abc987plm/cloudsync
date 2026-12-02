@@ -39,6 +39,8 @@ type fakeCacheAPI struct {
 	lastValue   string
 	lastUnpin   string
 	lastPaths   []string
+	lastPinMs   int64
+	lastLimit   int64
 }
 
 func (f *fakeCacheAPI) Status(context.Context) (*CacheStatus, error) {
@@ -54,6 +56,7 @@ func (f *fakeCacheAPI) Status(context.Context) (*CacheStatus, error) {
 
 func (f *fakeCacheAPI) UpdateSettings(_ context.Context, root string, limit int64,
 	policy string, weights map[string]float64) (*CacheSettingsResult, error) {
+	f.lastLimit = limit
 	if f.settingsErr != nil {
 		return nil, f.settingsErr
 	}
@@ -95,8 +98,9 @@ func (f *fakeCacheAPI) Release(_ context.Context, paths []string) (*ReleaseResul
 	return &ReleaseResult{Paths: paths, FreedBytes: 10, Failed: []string{}}, nil
 }
 
-func (f *fakeCacheAPI) Pin(_ context.Context, paths []string, _ int64) (*PinResult, error) {
+func (f *fakeCacheAPI) Pin(_ context.Context, paths []string, expireAtMs int64) (*PinResult, error) {
 	f.lastPaths = paths
+	f.lastPinMs = expireAtMs
 	if f.pinErr != nil {
 		return nil, f.pinErr
 	}
@@ -293,25 +297,61 @@ func TestM3Contract2CacheHydrate(t *testing.T) {
 }
 
 // TestM3Contract3CachePins 契约 3：POST /cache/pins → 200；paths 空 400。
-// 为什么需要：批量钉住是 pin/unpin 双路径写入面，永久值 -1 由后端处理。
+// 为什么需要：批量钉住是 pin/unpin 双路径写入面；wire 字段是契约的 expireAt
+// （缺省=永久），响应 data 是 BatchResult + pinExpireAt（0 = 永久）。
 func TestM3Contract3CachePins(t *testing.T) {
 	h := newM3Harness(t)
-	h.assertOK(http.MethodPost, "/api/v1/cache/pins",
-		map[string]any{"paths": []string{"/a.txt"}, "expireAtMs": int64(-1)}, http.StatusOK)
+	env := h.assertOK(http.MethodPost, "/api/v1/cache/pins",
+		map[string]any{"paths": []string{"/a.txt"}}, http.StatusOK)
 	if len(h.cache.lastPaths) != 1 {
 		t.Fatalf("后端收到 paths = %v", h.cache.lastPaths)
 	}
+	// 缺省 expireAt = 永久：后端拿内部哨兵 -1，wire 回 0。
+	if h.cache.lastPinMs != permanentPinExpireAtMs {
+		t.Fatalf("后端收到 expireAtMs = %d，期望永久哨兵 %d", h.cache.lastPinMs, permanentPinExpireAtMs)
+	}
+	raw, _ := json.Marshal(env.Data)
+	for _, key := range []string{`"succeeded":["/a.txt"]`, `"failed":[]`, `"pinExpireAt":0`} {
+		if !strings.Contains(string(raw), key) {
+			t.Fatalf("pins 响应缺 %s（契约 BatchResult + pinExpireAt）: %s", key, string(raw))
+		}
+	}
+
+	// 显式 expireAt 必须原样传到后端，并由 pinExpireAt 回显。
+	env = h.assertOK(http.MethodPost, "/api/v1/cache/pins",
+		map[string]any{"paths": []string{"/b.txt"}, "expireAt": int64(1700000000000)}, http.StatusOK)
+	if h.cache.lastPinMs != 1700000000000 {
+		t.Fatalf("后端收到 expireAtMs = %d，期望 1700000000000", h.cache.lastPinMs)
+	}
+	raw, _ = json.Marshal(env.Data)
+	if !strings.Contains(string(raw), `"pinExpireAt":1700000000000`) {
+		t.Fatalf("pinExpireAt 未回显 expireAt: %s", string(raw))
+	}
+
 	h.assertErr(http.MethodPost, "/api/v1/cache/pins", map[string]any{"paths": []string{}},
 		http.StatusBadRequest, model.CodeParamInvalid)
 }
 
 // TestM3Contract4CacheUnpinPathEscape 契约 4：DELETE /cache/pins/{path} 的 %XX 解码。
-// 为什么需要：唯一带 path 参数的端点；RFC 3986 下 '+' 不是空格，必须用 PathUnescape。
+// 为什么需要：唯一带 path 参数的端点；r.PathValue 已按 RFC 3986 解码，
+// 再解一次会把 `100%25.txt` 变成 400、把 `a%2520b.txt` 解到错误路径；
+// 且 '+' 不是空格（不得用 QueryUnescape）。响应 data 是 {"removed": <整数>}。
 func TestM3Contract4CacheUnpinPathEscape(t *testing.T) {
 	h := newM3Harness(t)
 	h.assertOK(http.MethodDelete, "/api/v1/cache/pins/%2Fdisk%2Fa+b.txt", nil, http.StatusOK)
 	if got := h.cache.lastUnpin; got != "/disk/a+b.txt" {
 		t.Fatalf("path 解码 = %q，期望 /disk/a+b.txt（'+' 不得变空格）", got)
+	}
+
+	// 文件名含字面 '%'：PathValue 已解码，handler 不得再解一次。
+	env := h.assertOK(http.MethodDelete, "/api/v1/cache/pins/100%25.txt", nil, http.StatusOK)
+	if got := h.cache.lastUnpin; got != "100%.txt" {
+		t.Fatalf("path 被重复解码 = %q，期望 100%%.txt", got)
+	}
+	// fake Unpin 返回 10 字节 → 真删了 1 条。
+	raw, _ := json.Marshal(env.Data)
+	if !strings.Contains(string(raw), `"removed":1`) {
+		t.Fatalf("unpin 响应应是 {removed:1}: %s", string(raw))
 	}
 }
 
@@ -333,14 +373,23 @@ func TestM3Contract5CacheRelease(t *testing.T) {
 func TestM3Contract6CacheSettings(t *testing.T) {
 	h := newM3Harness(t)
 	env := h.assertOK(http.MethodPatch, "/api/v1/cache/settings",
-		map[string]any{"root": "C:\\cache", "limit": int64(1024), "policy": "lru", "weights": map[string]float64{}},
+		map[string]any{"root": "C:\\cache", "limitBytes": int64(2 << 30), "policy": "lru", "weights": map[string]float64{}},
 		http.StatusOK)
+	if h.cache.lastLimit != 2<<30 {
+		t.Fatalf("后端收到 limit = %d，期望 2GiB（契约字段 limitBytes）", h.cache.lastLimit)
+	}
 	raw, _ := json.Marshal(env.Data)
 	if !strings.Contains(string(raw), "1700000000000") {
 		t.Fatalf("UpdatedAt 不是 Unix 毫秒: %s", string(raw))
 	}
-	h.assertErr(http.MethodPatch, "/api/v1/cache/settings", map[string]any{"limit": 0},
+	h.assertErr(http.MethodPatch, "/api/v1/cache/settings", map[string]any{"limitBytes": 0},
 		http.StatusBadRequest, model.CodeParamOutOfRange)
+	// 旧字段名仍被接受（兼容别名），但契约字段优先：两个都给时以 limitBytes 为准。
+	h.assertOK(http.MethodPatch, "/api/v1/cache/settings",
+		map[string]any{"limitBytes": int64(2 << 30), "limit": int64(1024)}, http.StatusOK)
+	if h.cache.lastLimit != 2<<30 {
+		t.Fatalf("旧字段 limit 覆盖了 limitBytes：后端收到 %d", h.cache.lastLimit)
+	}
 }
 
 // TestM3Contract7CacheStatus 契约 7：GET /cache/status → 200 + 空集合 []。

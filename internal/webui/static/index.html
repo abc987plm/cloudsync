@@ -853,8 +853,9 @@ function showTab(tab) {
   clearInterval(pollTimer); pollTimer = null;
   stopSSE();
   // M3 两页在 app-m3.js 中定义（独立文件，零构建）；存在才调用，保证老构建可降级。
-  if (typeof m3OnTab === "function") m3OnTab(tab);
+  // 顺序必须是「先停后起」：m3OnTab 会启动 5s 自动刷新，若先起后停，刚起的定时器会被立刻清空。
   if (typeof m3StopPolling === "function") m3StopPolling();
+  if (typeof m3OnTab === "function") m3OnTab(tab);
   if (tab === "files") { loadFiles(curPath || "/"); }
   if (tab === "accounts") { loadAccounts(); }
   if (tab === "drivers") { loadDrivers(true); }

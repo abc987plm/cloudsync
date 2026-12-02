@@ -10,11 +10,14 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/cloudsync/drive/internal/model"
 )
+
+// permanentPinExpireAtMs 是 CacheAPI 内部约定的「永久钉住」哨兵值（见 options_ext.go
+// 的 Pin 注释）：-1。wire 上是 expireAt 缺省 / pinExpireAt=0，两者在 handler 层换算。
+const permanentPinExpireAtMs int64 = -1
 
 // cacheEvictReq 是 POST /cache/evict 的请求体。
 type cacheEvictReq struct {
@@ -23,12 +26,24 @@ type cacheEvictReq struct {
 	ConfirmToken string `json:"confirmToken,omitempty"`
 }
 
-// cacheSettingsReq 是 PATCH /cache/settings 的请求体。
+// cacheSettingsReq 是 PATCH /cache/settings 的请求体。契约字段是 limitBytes（字节）。
+// Limit 是 M3 早期 wire 字段名（`limit`）的**兼容别名**，仅在 limitBytes 缺失时生效：
+// 「字段改名」不能让按旧名调用的客户端静默把上限当成 0、再被 `<= 0` 判成 400
+// （那等于把改名变成功能性回归）。新客户端只该发 limitBytes。
 type cacheSettingsReq struct {
-	Root    string             `json:"root"`
-	Limit   int64              `json:"limit"`
-	Policy  string             `json:"policy"`
-	Weights map[string]float64 `json:"weights"`
+	Root       string             `json:"root"`
+	LimitBytes int64              `json:"limitBytes"`
+	Limit      int64              `json:"limit,omitempty"`
+	Policy     string             `json:"policy"`
+	Weights    map[string]float64 `json:"weights"`
+}
+
+// limitOf 返回生效的缓存上限：契约字段优先，缺失（<=0）才回落旧字段名。
+func (r cacheSettingsReq) limitOf() int64 {
+	if r.LimitBytes > 0 {
+		return r.LimitBytes
+	}
+	return r.Limit
 }
 
 // cacheHydrateReq 是 POST /cache/hydrate 的请求体。
@@ -41,10 +56,48 @@ type cacheReleaseReq struct {
 	Paths []string `json:"paths"`
 }
 
-// cachePinsReq 是 POST /cache/pins 的请求体（expireAtMs=-1 永久）。
+// cachePinsReq 是 POST /cache/pins 的请求体。契约字段是 expireAt（Unix 毫秒，0/缺省 = 永久）。
+// ExpireAtMs 是 M3 早期 wire 字段名（`expireAtMs`，-1 = 永久）的兼容别名，
+// 仅在 expireAt 缺失时生效；理由同 cacheSettingsReq.Limit。
 type cachePinsReq struct {
 	Paths      []string `json:"paths"`
-	ExpireAtMs int64    `json:"expireAtMs"`
+	ExpireAt   int64    `json:"expireAt"`
+	ExpireAtMs int64    `json:"expireAtMs,omitempty"`
+}
+
+// expireAtOf 返回生效的过期时刻（契约字段优先，缺失才回落旧字段名）。
+func (r cachePinsReq) expireAtOf() int64 {
+	if r.ExpireAt != 0 {
+		return r.ExpireAt
+	}
+	return r.ExpireAtMs
+}
+
+// pinExpireAtBackend 把 wire 语义（<=0 = 永久）折成 CacheAPI 内部的哨兵值（-1）。
+func pinExpireAtBackend(expireAt int64) int64 {
+	if expireAt <= 0 {
+		return permanentPinExpireAtMs
+	}
+	return expireAt
+}
+
+// pinExpireAtWire 把内部哨兵值折回契约语义（0 = 永久）。
+func pinExpireAtWire(expireAt int64) int64 {
+	if expireAt <= 0 {
+		return 0
+	}
+	return expireAt
+}
+
+// cachePinsView 是 POST /cache/pins 的响应 data：openapi 的 BatchResult
+// （succeeded[] / failed[{path,code,msg}]）外加 pinExpireAt（0 = 永久）。
+//
+// 为什么另开类型而不是直接返回 PinResult：PinResult 是后端接口的返回
+// （`{pinned[], failed[string]}`），与契约形状不同；转换放在 handler 层，
+// 后端不必为了 wire 形状改签名。
+type cachePinsView struct {
+	model.BatchResult
+	PinExpireAt int64 `json:"pinExpireAt"`
 }
 
 // cacheAPI 返回注入后端；未装配时返回 SYS_NOT_BUILT（可判定的业务状态）。
@@ -81,11 +134,12 @@ func (s *Server) handlePatchCacheSettings(w http.ResponseWriter, r *http.Request
 		WriteError(w, r, err)
 		return
 	}
-	if req.Limit <= 0 {
-		WriteError(w, r, model.E(model.CodeParamOutOfRange, "缓存上限必须为正数"))
+	limit := req.limitOf()
+	if limit <= 0 {
+		WriteError(w, r, model.E(model.CodeParamOutOfRange, "缓存上限 limitBytes 必须为正数"))
 		return
 	}
-	view, err := api.UpdateSettings(r.Context(), req.Root, req.Limit, req.Policy, req.Weights)
+	view, err := api.UpdateSettings(r.Context(), req.Root, limit, req.Policy, req.Weights)
 	if err != nil {
 		WriteError(w, r, err)
 		return
@@ -207,6 +261,8 @@ func (s *Server) handleCacheRelease(w http.ResponseWriter, r *http.Request) {
 
 // handleCachePins 实现 POST /cache/pins（契约 3）。
 // 到期时刻早于当前时刻由后端校验并返回 PARAM_OUT_OF_RANGE（400）。
+// 响应 data 是契约的 BatchResult + pinExpireAt（0 = 永久）；succeeded/failed
+// 为空时必须是 [] 而不是 null。
 func (s *Server) handleCachePins(w http.ResponseWriter, r *http.Request) {
 	api, err := s.cacheAPI()
 	if err != nil {
@@ -222,36 +278,63 @@ func (s *Server) handleCachePins(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, model.E(model.CodeParamInvalid, "paths 不得为空"))
 		return
 	}
-	res, err := api.Pin(r.Context(), req.Paths, req.ExpireAtMs)
+	expireAt := req.expireAtOf()
+	res, err := api.Pin(r.Context(), req.Paths, pinExpireAtBackend(expireAt))
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
-	WriteOK(w, r, res)
+	WriteOK(w, r, newCachePinsView(res, expireAt))
+}
+
+// newCachePinsView 把后端返回（pinned / failed[string]）转成契约形状。
+//
+// 失败项只带 path 是后端接口的粒度（CacheAPI.Pin 只回失败路径，不带错误详情）；
+// 为了不谎报细节，逐条 code 统一给 SYS_INTERNAL、msg 说明是钉住失败，
+// 而不是编造 CLOUD_NOT_FOUND 之类后端根本没判定的码。
+func newCachePinsView(res *PinResult, expireAt int64) *cachePinsView {
+	batch := model.EmptyBatchResult()
+	if res != nil {
+		if len(res.Pinned) > 0 {
+			batch.Succeeded = append(batch.Succeeded, res.Pinned...)
+		}
+		for _, p := range res.Failed {
+			batch.Failed = append(batch.Failed, model.BatchItemError{
+				Path: p,
+				Code: string(model.CodeSysInternal),
+				Msg:  "钉住失败（回源或落库未成功）",
+			})
+		}
+	}
+	return &cachePinsView{BatchResult: *batch, PinExpireAt: pinExpireAtWire(expireAt)}
 }
 
 // handleCacheUnpin 实现 DELETE /cache/pins/{path}（契约 4）。
-// 唯一带 path 参数的端点：按 RFC 3986 解 %XX，绝不用 QueryUnescape（+ 不是空格）。
+//
+// path 是整体 percent-encoded 的虚拟路径。Go 1.22 的 r.PathValue **已按 RFC 3986
+// 解码**（模式匹配跑在转义形式上，取出的值已还原），因此这里绝不能再解一次：
+// 再解一遍会把 `100%25.txt` 解成 `100%.txt` 后又对 `%` 报 invalid URL escape → 400，
+// 并把 `a%2520b.txt` 解成 `a b.txt`（解到了错误的路径）。也绝不用 QueryUnescape（`+` 不是空格）。
+// 响应 data 是契约的 {"removed": <整数>}：真删掉 1，未删（本来没缓存）0。
 func (s *Server) handleCacheUnpin(w http.ResponseWriter, r *http.Request) {
 	api, err := s.cacheAPI()
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
-	raw := pathParam(r, "path")
-	if strings.TrimSpace(raw) == "" {
+	path := strings.TrimSpace(pathParam(r, "path"))
+	if path == "" {
 		WriteError(w, r, model.E(model.CodeParamInvalid, "缺少 path 路径参数"))
 		return
 	}
-	decoded, uErr := url.PathUnescape(raw)
-	if uErr != nil {
-		WriteError(w, r, model.Wrap(model.CodeParamInvalid, uErr, "路径 %XX 解码失败"))
-		return
-	}
-	freed, err := api.Unpin(r.Context(), decoded)
+	freed, err := api.Unpin(r.Context(), path)
 	if err != nil {
 		WriteError(w, r, err)
 		return
 	}
-	WriteOK(w, r, map[string]int64{"freedBytes": freed})
+	removed := int64(0)
+	if freed > 0 {
+		removed = 1
+	}
+	WriteOK(w, r, map[string]int64{"removed": removed})
 }
