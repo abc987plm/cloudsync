@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// api_adapters.go —— 把领域管理器适配成 api 层的窄接口（M3 T-20a/T-21 注入面）。
+//
+// 本批只装配适配，不注册 14 条路由（T-23）。所有时间字段均为 Unix 毫秒，
+// 空集合一律 make(...,0)，错误统一 model.E / model.Wrap。
+package app
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/cloudsync/drive/internal/api"
+	"github.com/cloudsync/drive/internal/cache"
+	"github.com/cloudsync/drive/internal/hydrate"
+	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/store"
+	"github.com/cloudsync/drive/internal/winfs/pinstate"
+)
+
+// CacheAPIAdapter 实现 api.CacheAPI（生产装配点；本批由 Deps 注入，默认 nil）。
+type CacheAPIAdapter struct {
+	Cache    *cache.Manager
+	Hydrator *hydrate.Manager
+	Store    store.Store
+	Now      func() int64
+}
+
+// NewCacheAPIAdapter 构造缓存 API 适配器。
+func NewCacheAPIAdapter(cm *cache.Manager, hm *hydrate.Manager, st store.Store) *CacheAPIAdapter {
+	return &CacheAPIAdapter{Cache: cm, Hydrator: hm, Store: st,
+		Now: func() int64 { return time.Now().UnixMilli() }}
+}
+
+func (a *CacheAPIAdapter) now() int64 {
+	if a != nil && a.Now != nil {
+		return a.Now()
+	}
+	return time.Now().UnixMilli()
+}
+
+// Status 汇总缓存占用（perSyncRoot/topTypes 的数据库聚合属 T-23 handler 细化，
+// 这里给出零值空切片，绝不返回 nil）。
+func (a *CacheAPIAdapter) Status(ctx context.Context) (*api.CacheStatus, error) {
+	if a == nil || a.Cache == nil {
+		return nil, model.ErrNotBuilt.WithMsg("缓存管理器未装配")
+	}
+	used, err := a.Store.CacheEntries().SumBytesOnDisk(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &api.CacheStatus{
+		Root: a.Cache.Layout().Root, UsedBytes: used, LimitBytes: a.Cache.Limit(),
+		PerSyncRoot: make([]api.SyncRootCacheStat, 0),
+		TopTypes:    make([]api.TypeCacheStat, 0),
+		Largest:     make([]api.LargestCacheEntry, 0),
+	}, nil
+}
+
+// UpdateSettings 变更缓存上限并立即触发淘汰（FR-41）。
+func (a *CacheAPIAdapter) UpdateSettings(ctx context.Context, root string, limit int64,
+	policy string, weights map[string]float64) (*api.CacheSettingsResult, error) {
+
+	if a == nil || a.Cache == nil {
+		return nil, model.ErrNotBuilt.WithMsg("缓存管理器未装配")
+	}
+	if err := a.Cache.SetLimit(ctx, limit); err != nil {
+		return nil, err
+	}
+	if root != "" {
+		if err := a.Cache.Layout().ValidateAgainstSyncRoots([]string{root}); err != nil {
+			return nil, err
+		}
+	}
+	return &api.CacheSettingsResult{
+		Root: a.Cache.Layout().Root, Limit: a.Cache.Limit(), Policy: policy,
+		Weights: weights, UpdatedAt: a.now(),
+	}, nil
+}
+
+// EvictPreview 返回影响面（确认令牌由 T-23 handler 签发）。
+func (a *CacheAPIAdapter) EvictPreview(ctx context.Context, _, _ string) (*api.EvictPreview, error) {
+	if a == nil || a.Cache == nil {
+		return nil, model.ErrNotBuilt.WithMsg("缓存管理器未装配")
+	}
+	rep, err := a.Cache.EvictPreview(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &api.EvictPreview{
+		Candidates: rep.Candidates, Bytes: rep.Bytes, Paths: make([]string, 0),
+	}, nil
+}
+
+// Evict 执行淘汰（confirmToken 的校验属 T-23 handler，adapter 不做二次状态源）。
+func (a *CacheAPIAdapter) Evict(ctx context.Context, _, _, _ string) (*api.EvictResult, error) {
+	if a == nil || a.Cache == nil {
+		return nil, model.ErrNotBuilt.WithMsg("缓存管理器未装配")
+	}
+	rep, err := a.Cache.Evictor().Run(ctx, 0)
+	if err != nil && rep.Evicted == 0 {
+		return nil, err
+	}
+	return &api.EvictResult{
+		Evicted: rep.Evicted, FreedBytes: rep.FreedBytes, Skipped: rep.Skipped,
+	}, nil
+}
+
+// Hydrate 按虚拟路径回源；本地路径先经 placeholder_pin / cache_entries 反查。
+func (a *CacheAPIAdapter) Hydrate(ctx context.Context, path string) (*api.TaskState, error) {
+	req, err := a.requestForPath(ctx, path, true)
+	if err != nil {
+		return nil, err
+	}
+	task, err := a.HydrateManager().Hydrate(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	snap := task.Snapshot()
+	return &api.TaskState{
+		TaskID: snap.KeyHash, State: string(snap.State),
+		Progress: snap.Progress, Size: snap.Size,
+	}, nil
+}
+
+// Release 脱水并释放占用。
+func (a *CacheAPIAdapter) Release(ctx context.Context, paths []string) (*api.ReleaseResult, error) {
+	out := &api.ReleaseResult{Paths: make([]string, 0, len(paths)), Failed: make([]string, 0)}
+	if a == nil || a.Hydrator == nil {
+		return nil, model.ErrNotBuilt.WithMsg("回源管理器未装配")
+	}
+	for _, p := range paths {
+		ref, err := a.refForPath(ctx, p)
+		if err != nil {
+			out.Failed = append(out.Failed, p)
+			continue
+		}
+		freed, err := a.Hydrator.Dehydrate(ctx, ref.KeyHash, ref.AbsPath)
+		if err != nil {
+			out.Failed = append(out.Failed, p)
+			continue
+		}
+		out.FreedBytes += freed
+		out.Paths = append(out.Paths, p)
+	}
+	return out, nil
+}
+
+// Pin 批量钉住；expireAtMs=-1 表示永久，>0 为 Unix 毫秒。
+func (a *CacheAPIAdapter) Pin(ctx context.Context, paths []string, expireAtMs int64) (*api.PinResult, error) {
+	out := &api.PinResult{Pinned: make([]string, 0, len(paths)), Failed: make([]string, 0)}
+	if a == nil || a.Hydrator == nil {
+		return nil, model.ErrNotBuilt.WithMsg("回源管理器未装配")
+	}
+	st := pinstate.State{
+		Pinned: true, ExpireAtMs: expireAtMs, Permanent: expireAtMs == -1, Source: "db",
+	}
+	for _, p := range paths {
+		ref, err := a.refForPath(ctx, p)
+		if err == nil {
+			err = a.Hydrator.Pin(ctx, ref, st)
+		}
+		if err != nil {
+			out.Failed = append(out.Failed, p)
+			continue
+		}
+		out.Pinned = append(out.Pinned, p)
+	}
+	return out, nil
+}
+
+// Unpin 解除钉住并返回释放的字节数（未缓存时返回 0）。
+func (a *CacheAPIAdapter) Unpin(ctx context.Context, path string) (int64, error) {
+	ref, err := a.refForPath(ctx, path)
+	if err != nil {
+		return 0, err
+	}
+	var freed int64
+	if entry, e := a.Store.CacheEntries().Get(ctx, ref.KeyHash); e == nil {
+		freed = entry.BytesOnDisk
+	}
+	if err := a.Hydrator.Unpin(ctx, ref); err != nil {
+		return 0, err
+	}
+	return freed, nil
+}
+
+// HydrateManager 返回注入的回源管理器（nil 时 ErrNotBuilt）。
+func (a *CacheAPIAdapter) HydrateManager() *hydrate.Manager {
+	if a == nil || a.Hydrator == nil {
+		return nil
+	}
+	return a.Hydrator
+}
+
+// requestForPath 把虚拟路径解析成回源请求。
+func (a *CacheAPIAdapter) requestForPath(ctx context.Context, path string, virtual bool) (hydrate.HydrateRequest, error) {
+	if a == nil || a.Store == nil {
+		return hydrate.HydrateRequest{}, model.ErrNotBuilt.WithMsg("存储未装配")
+	}
+	if !virtual || !strings.HasPrefix(path, "/") {
+		ref, err := a.refForPath(ctx, path)
+		if err != nil {
+			return hydrate.HydrateRequest{}, err
+		}
+		entry, err := a.Store.CacheEntries().Get(ctx, ref.KeyHash)
+		if err != nil {
+			return hydrate.HydrateRequest{}, err
+		}
+		return hydrate.HydrateRequest{
+			Path: path, AccountID: entry.AccountID, CloudID: entry.CloudID,
+			Version: entry.Version, Size: entry.Size,
+		}, nil
+	}
+	cp, err := model.ParseCloudPath(path)
+	if err != nil {
+		return hydrate.HydrateRequest{}, err
+	}
+	accountID := cp.Account
+	if acc, accErr := a.Store.Accounts().GetByAlias(ctx, cp.Account); accErr == nil {
+		accountID = acc.ID
+	}
+	node, err := a.Store.Nodes().GetByPath(ctx, accountID, cp.RelPath)
+	if err != nil {
+		return hydrate.HydrateRequest{}, err
+	}
+	if node.CloudID == "" || node.IsDir {
+		return hydrate.HydrateRequest{}, model.E(model.CodeCloudNotFound, "路径不是可回源文件: %s", path)
+	}
+	size := node.Size
+	if size < 0 {
+		size = 0
+	}
+	return hydrate.HydrateRequest{
+		Path: path, AccountID: accountID, CloudID: node.CloudID,
+		Version: fmt.Sprintf("%d:%d", node.MtimeCloud, node.Size),
+		Size:    size, CloudPath: cp,
+	}, nil
+}
+
+// refForPath 把本地绝对路径解析为 (AbsPath, KeyHash)：优先 pin 映射，
+// 再按缓存条目的 StorePath 反查（T-23 handler 会先 url.PathUnescape）。
+func (a *CacheAPIAdapter) refForPath(ctx context.Context, path string) (pinstate.PathRef, error) {
+	ref := pinstate.PathRef{AbsPath: path}
+	if rec, err := a.Store.PinRecords().Get(ctx, path); err == nil {
+		ref.KeyHash = rec.KeyHash
+		return ref, nil
+	}
+	// 反查缓存条目：cache_entries.store_path 存的是缓存内路径，
+	// 这里用 pin 映射优先；未 pin 的路径交 T-23 的虚拟路径解析处理。
+	return ref, model.E(model.CodeCloudNotFound, "路径未建立占位映射: %s", path)
+}
+
+// MountsAPIAdapter 是挂载 API 的透明适配器；T-22 的真实 mount.Manager
+// 注入前一律返回 SYS_NOT_BUILT（不伪装成"配置成功但挂载失败"）。
+type MountsAPIAdapter struct{ Delegate api.MountsAPI }
+
+// NewMountsAPIAdapter 构造挂载适配器。
+func NewMountsAPIAdapter(delegate api.MountsAPI) *MountsAPIAdapter {
+	return &MountsAPIAdapter{Delegate: delegate}
+}
+
+func (a *MountsAPIAdapter) unavailable() error {
+	return model.ErrNotBuilt.WithMsg("挂载管理器未装配（本构建或本阶段不含 WinFsp 挂载）")
+}
+
+// List 实现 api.MountsAPI。
+func (a *MountsAPIAdapter) List(ctx context.Context) ([]model.Mount, error) {
+	if a == nil || a.Delegate == nil {
+		return nil, a.unavailable()
+	}
+	return a.Delegate.List(ctx)
+}
+
+// Create 实现 api.MountsAPI。
+func (a *MountsAPIAdapter) Create(ctx context.Context, req api.MountCreateReq) (*model.Mount, error) {
+	if a == nil || a.Delegate == nil {
+		return nil, a.unavailable()
+	}
+	return a.Delegate.Create(ctx, req)
+}
+
+// Letters 实现 api.MountsAPI。
+func (a *MountsAPIAdapter) Letters(ctx context.Context) (*api.LetterView, error) {
+	if a == nil || a.Delegate == nil {
+		return nil, a.unavailable()
+	}
+	return a.Delegate.Letters(ctx)
+}
+
+// Patch 实现 api.MountsAPI。
+func (a *MountsAPIAdapter) Patch(ctx context.Context, id string, req api.MountPatchReq) (*model.Mount, error) {
+	if a == nil || a.Delegate == nil {
+		return nil, a.unavailable()
+	}
+	return a.Delegate.Patch(ctx, id, req)
+}
+
+// Delete 实现 api.MountsAPI。
+func (a *MountsAPIAdapter) Delete(ctx context.Context, id string, purgeCache bool) (*api.MountDeleteResult, error) {
+	if a == nil || a.Delegate == nil {
+		return nil, a.unavailable()
+	}
+	return a.Delegate.Delete(ctx, id, purgeCache)
+}
+
+// Mount 实现 api.MountsAPI。
+func (a *MountsAPIAdapter) Mount(ctx context.Context, id string) (*api.TaskState, error) {
+	if a == nil || a.Delegate == nil {
+		return nil, a.unavailable()
+	}
+	return a.Delegate.Mount(ctx, id)
+}
+
+// Unmount 实现 api.MountsAPI。
+func (a *MountsAPIAdapter) Unmount(ctx context.Context, id string) (*api.TaskState, error) {
+	if a == nil || a.Delegate == nil {
+		return nil, a.unavailable()
+	}
+	return a.Delegate.Unmount(ctx, id)
+}
+
+// 编译期断言：适配器必须完整满足 api 层窄接口。
+var (
+	_ api.CacheAPI  = (*CacheAPIAdapter)(nil)
+	_ api.MountsAPI = (*MountsAPIAdapter)(nil)
+)

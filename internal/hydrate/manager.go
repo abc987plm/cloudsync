@@ -23,6 +23,8 @@ import (
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/notify"
 	"github.com/cloudsync/drive/internal/store"
+	"github.com/cloudsync/drive/internal/winfs/pinreconcile"
+	"github.com/cloudsync/drive/internal/winfs/pinstate"
 )
 
 // Downloader 是 manager 所需的最小驱动面；生产由 drivers.Driver 提供，测试可注入假实现。
@@ -50,6 +52,16 @@ type Manager struct {
 	// 测试注入点（生产保持 nil）：Downloader 替换驱动、Now 替换时钟。
 	Downloader Downloader
 	Now        func() int64
+
+	// 平台侧注入点（由 app 按 Effective() 装配；hydrate 不认识具体平台包）：
+	//   DehydrateNative / DehydrateL1 分别对应 CfAPI 与稀疏占位两条脱水路径；
+	//   Backend 返回当前引擎的 pin 后端；
+	//   ListSystemPins 扫 CfAPI pin（无此能力时返回空集合）。
+	DehydrateNative func(ctx context.Context, absPath string, size, mtimeMs int64) (int64, error)
+	DehydrateL1     func(ctx context.Context, absPath string, size, mtimeMs int64) (int64, error)
+	Backend         func(engine string) pinstate.Backend
+	ListSystemPins  func(ctx context.Context, roots []string, nowMs int64) ([]pinreconcile.CFEntry, error)
+	SystemRoots     []string
 
 	mu       sync.Mutex
 	inflight map[string]*Task
@@ -358,4 +370,166 @@ func (m *Manager) emit(kind string, req HydrateRequest, err error) {
 		Data: map[string]any{"path": req.Path, "accountId": req.AccountID},
 		At:   m.nowMs(),
 	})
+}
+
+// backendFor 返回当前引擎注入的 pin 后端；未装配时返回 nil（由调用方决定是降级还是失败）。
+func (m *Manager) backendFor() pinstate.Backend {
+	if m.Backend == nil {
+		return nil
+	}
+	return m.Backend(m.engine.Effective())
+}
+
+// Dehydrate 双路径脱水：原生走 CfRevertPlaceholder，L1 走稀疏占位重建。
+// 脱水失败时绝不调 MarkEvicted（宁可留着占用，也不能让 DB 与本地形态脱节）。
+func (m *Manager) Dehydrate(ctx context.Context, keyHash, absPath string) (int64, error) {
+	entry, err := m.store.CacheEntries().Get(ctx, keyHash)
+	if err != nil {
+		return 0, err
+	}
+	mtime := entry.UpdatedAt
+	if mtime <= 0 {
+		mtime = entry.LastAccessAt
+	}
+	mode := m.effectiveMode()
+	hook := m.DehydrateL1
+	if mode == ModeNative {
+		hook = m.DehydrateNative
+	}
+	if hook == nil {
+		return 0, model.ErrNotBuilt.WithMsg("当前构建未装配脱水后端")
+	}
+	freed, err := hook(ctx, absPath, entry.Size, mtime)
+	if err != nil {
+		return 0, err
+	}
+	// 缓存内容本体也要回收；删除失败不影响 dehydration 已生效，但必须报错。
+	dataPath := m.dataPath(keyHash, entry)
+	if dataPath != "" {
+		if rmErr := os.Remove(dataPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			return freed, model.Wrap(model.CodeStoreIO, rmErr, "删除缓存数据失败: %s", dataPath)
+		}
+	}
+	if err := m.store.CacheEntries().MarkEvicted(ctx, keyHash, m.nowMs()); err != nil {
+		return freed, err
+	}
+	m.emit("dehydrate_done", HydrateRequest{Path: absPath, AccountID: entry.AccountID}, nil)
+	return freed, nil
+}
+
+// Pin 钉住：DB 先写（唯一事实源），再回填系统侧；系统侧失败保留 DB 意图并报错。
+func (m *Manager) Pin(ctx context.Context, ref pinstate.PathRef, s pinstate.State) error {
+	now := m.nowMs()
+	if !s.Permanent && s.Pinned && s.ExpireAtMs <= now {
+		return model.E(model.CodeParamOutOfRange, "pin 到期时刻必须晚于当前时刻（Unix 毫秒）")
+	}
+	if b := m.backendFor(); b != nil {
+		if err := b.Set(ctx, ref, s); err != nil {
+			return err
+		}
+	} else if m.effectiveMode() == ModeNative {
+		return model.ErrNotBuilt.WithMsg("原生 pin 后端未装配")
+	}
+	if ref.KeyHash == "" {
+		return model.E(model.CodeParamInvalid, "pin 需要 key_hash 才能写缓存账目")
+	}
+	switch {
+	case !s.Pinned:
+		if err := cache.Unpin(ctx, m.store.CacheEntries(), ref.KeyHash); err != nil {
+			return err
+		}
+	case s.Permanent || s.ExpireAtMs == -1:
+		if err := cache.PinPermanent(ctx, m.store.CacheEntries(), ref.KeyHash); err != nil {
+			return err
+		}
+	default:
+		if err := cache.Pin(ctx, m.store.CacheEntries(), ref.KeyHash,
+			time.UnixMilli(s.ExpireAtMs)); err != nil {
+			return err
+		}
+	}
+	rec := pinstate.ToRecord(ref, s, now)
+	return m.store.PinRecords().Upsert(ctx, &rec)
+}
+
+// Unpin 解除钉住：系统侧 Clean 后清 DB 两处账目。
+func (m *Manager) Unpin(ctx context.Context, ref pinstate.PathRef) error {
+	if b := m.backendFor(); b != nil {
+		if err := b.Clear(ctx, ref); err != nil {
+			return err
+		}
+	}
+	if ref.KeyHash != "" {
+		if err := cache.Unpin(ctx, m.store.CacheEntries(), ref.KeyHash); err != nil {
+			return err
+		}
+	}
+	return m.store.PinRecords().Delete(ctx, ref.AbsPath)
+}
+
+// ReconcilePins 切换引擎时并集核对 + 冲突 DB 胜；只影响新会话。
+func (m *Manager) ReconcilePins(ctx context.Context, from, to string) (*pinreconcile.Report, error) {
+	now := m.nowMs()
+	dbPins, err := m.store.PinRecords().ListPinned(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	cfPins := make([]pinreconcile.CFEntry, 0)
+	if m.ListSystemPins != nil {
+		cfPins, err = m.ListSystemPins(ctx, m.SystemRoots, now)
+		if err != nil {
+			return nil, err
+		}
+	} else if b := m.backendFor(); b != nil {
+		// 没有全量扫描能力时至少覆盖 DB 已知路径，避免把"扫不到"误判成"没有 pin"。
+		for _, rec := range dbPins {
+			ref := pinstate.PathRef{AbsPath: rec.FilePath, KeyHash: rec.KeyHash}
+			st, getErr := b.Get(ctx, ref)
+			if getErr != nil || !st.Pinned {
+				continue
+			}
+			cfPins = append(cfPins, pinreconcile.CFEntry{Ref: ref, State: st})
+		}
+	}
+	rep := pinreconcile.Reconcile(dbPins, cfPins, now)
+	b := m.backendFor()
+	for _, action := range rep.Actions {
+		switch action.Target {
+		case "cfapi":
+			if b == nil {
+				continue
+			}
+			if err := b.Set(ctx, action.Ref, action.State); err != nil {
+				rep.Failed++
+				slog.Warn("pin.reconcile_apply_failed", "path", action.Ref.AbsPath, "err", err.Error())
+			} else {
+				rep.Applied++
+			}
+		case "db":
+			st := action.State
+			switch {
+			case !st.Pinned:
+				err = cache.Unpin(ctx, m.store.CacheEntries(), action.Ref.KeyHash)
+			case st.Permanent || st.ExpireAtMs == -1:
+				err = cache.PinPermanent(ctx, m.store.CacheEntries(), action.Ref.KeyHash)
+			default:
+				err = cache.Pin(ctx, m.store.CacheEntries(), action.Ref.KeyHash,
+					time.UnixMilli(st.ExpireAtMs))
+			}
+			if err == nil {
+				rec := pinstate.ToRecord(action.Ref, st, now)
+				err = m.store.PinRecords().Upsert(ctx, &rec)
+			}
+			if err != nil {
+				rep.Failed++
+				slog.Warn("pin.reconcile_apply_failed", "path", action.Ref.AbsPath, "err", err.Error())
+			} else {
+				rep.Applied++
+			}
+		}
+	}
+	slog.Info("pin.reconcile_done", "from", from, "to", to,
+		"kept", rep.Kept, "addedDB", rep.AddedDB, "addedCF", rep.AddedCF,
+		"conflicts", rep.Conflicts, "applied", rep.Applied, "failed", rep.Failed)
+	return rep, nil
 }

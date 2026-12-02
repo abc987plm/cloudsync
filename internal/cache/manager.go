@@ -282,6 +282,19 @@ func (m *Manager) Reserve(ctx context.Context, key Key, size int64, opts Reserve
 // Evictor 返回淘汰器（测试/后台直接驱动用）。
 func (m *Manager) Evictor() *Evictor { return m.evictor }
 
+// SetDehydrateHook 把脱水钩子装到淘汰器（M3 T-21）。
+// 由 app 在按 PlaceholderController.Effective() 选定路径后注入。
+func (m *Manager) SetDehydrateHook(h DehydrateHook) { m.evictor.SetDehydrateHook(h) }
+
+// EvictPreview 返回淘汰影响面（候选数/字节数），不删除任何内容。
+func (m *Manager) EvictPreview(ctx context.Context) (*EvictReport, error) {
+	rep, err := m.evictor.Preview(ctx, 2000)
+	if err != nil {
+		return nil, err
+	}
+	return &rep, nil
+}
+
 // ReconcileUsed 从 store 重算占用（启动或一致性校验后调用）。
 func (m *Manager) ReconcileUsed(ctx context.Context) error {
 	used, err := m.store.SumBytesOnDisk(ctx)

@@ -17,7 +17,16 @@ type EvictReport struct {
 	Evicted    int64 `json:"evicted"`
 	FreedBytes int64 `json:"freedBytes"`
 	Skipped    int64 `json:"skipped"`
+	// Bytes 是 Preview 的影响面字节数（执行时 FreedBytes 才是真实释放量）。
+	Bytes int64 `json:"bytes"`
 }
+
+// DehydrateHook 在删除 .data **之前**把对应占位文件脱水（M3 T-21）。
+//
+// 为什么必须先脱水：先删缓存内容再脱水，中间窗口里占位文件仍是已水合形态，
+// 一旦脱水失败就会留下"看起来有内容、实际读不到"的幽灵文件。
+// 返回 freed 供调用方记账参考；失败时淘汰器跳过该条且**不** MarkEvicted。
+type DehydrateHook func(ctx context.Context, keyHash, absPath string) (freed int64, err error)
 
 // Evictor 按 SDD §8.3 的混合 LRU+LFU 淘汰。
 type Evictor struct {
@@ -26,6 +35,31 @@ type Evictor struct {
 	clock  Clock
 	stats  *Stats
 	used   *atomic.Int64
+
+	dehydrateHook DehydrateHook
+}
+
+// SetDehydrateHook 注入脱水钩子（nil = 只做数据面，M2 行为）。
+func (e *Evictor) SetDehydrateHook(h DehydrateHook) { e.dehydrateHook = h }
+
+// Preview 只做候选筛选与打分，不删除任何内容（供 /cache/evict 影响面确认）。
+func (e *Evictor) Preview(ctx context.Context, limit int) (EvictReport, error) {
+	rep := EvictReport{}
+	nowMs := e.clock.Now().UnixMilli()
+	cands, err := e.store.ListEvictCandidates(ctx, nowMs-recentProtectMs, limit)
+	if err != nil {
+		return rep, err
+	}
+	rep.Candidates = int64(len(cands))
+	for _, c := range cands {
+		if Excluded(c, nowMs) {
+			continue
+		}
+		if c.BytesOnDisk > 0 {
+			rep.Bytes += c.BytesOnDisk
+		}
+	}
+	return rep, nil
 }
 
 // NewEvictor 构造淘汰器。
@@ -93,7 +127,17 @@ func (e *Evictor) Run(ctx context.Context, target int64) (EvictReport, error) {
 			e.stats.addSkipped()
 			continue
 		}
-		// b. 删除 .data / .part（本任务只做数据面：水合脱水在 T-21）。
+		// b. 先脱水占位，再删除 .data / .part（T-21：evict.go:96 的注释落地）。
+		//    脱水失败 → 跳过该条、不 MarkEvicted、不动 .data；
+		//    这样"淘汰成功"的 DB 状态永远对应一个真的已脱水占位。
+		if e.dehydrateHook != nil {
+			dataPath := e.layout.DataPath(fresh.KeyHash)
+			if _, dhErr := e.dehydrateHook(ctx, fresh.KeyHash, dataPath); dhErr != nil {
+				rep.Skipped++
+				e.stats.addSkipped()
+				continue
+			}
+		}
 		_ = removeFile(e.layout.DataPath(fresh.KeyHash))
 		_ = removeFile(e.layout.PartPath(fresh.KeyHash))
 		// c/d. 落库 + 清 sync_state 缓存面（同事务）。
