@@ -33,6 +33,20 @@ type FsProvider interface {
 	Chmod(ctx context.Context, path string, readonly bool) error
 }
 
+// NormalizeAttrs 保证返回给调用方的属性切片永远非 nil。
+//
+// 为什么单列这个纯函数：FUSE Readdir 空目录若把 nil 交给 cgofuse，
+// 在部分 WinFsp 版本上会变成 JSON null / 目录枚举失败；这里把
+// "空集合必须 []" 的契约变成可在无 cgo 环境执行的实现级用例。
+func NormalizeAttrs(in []Attr) []Attr {
+	if len(in) == 0 {
+		return []Attr{}
+	}
+	out := make([]Attr, len(in))
+	copy(out, in)
+	return out
+}
+
 // FileHandle 的一次 Read 只走「缓存命中 → hydrate 补全 → 区间读」，不直连驱动。
 type FileHandle interface {
 	Read(ctx context.Context, off int64, dst []byte) (int, error)

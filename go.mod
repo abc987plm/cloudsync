@@ -43,6 +43,7 @@ require (
 )
 
 require (
+	github.com/winfsp/cgofuse v1.5.0
 	github.com/cloudsync/drive/third_party/alist v0.0.0-00010101000000-000000000000
 	github.com/google/uuid v1.6.0
 	github.com/sirupsen/logrus v1.10.2

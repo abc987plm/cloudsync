@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/cloudsync/drive/internal/fsapi"
 	"github.com/cloudsync/drive/internal/model"
 )
 
@@ -31,6 +32,11 @@ type MountOptions struct {
 	ReadOnly bool
 	// ThreadCount 是 FUSE 回调线程数（SDD §10.3 建议 12）。
 	ThreadCount int
+	// 以下三项供 T-22 的 Provider 构造使用；为空时由 SetProviderFactory 注入。
+	AccountID    string
+	CloudRelPath string
+	CacheRoot    string
+	Provider     fsapi.FsProvider
 }
 
 // Handle 是一个已挂载的卷句柄。

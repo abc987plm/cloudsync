@@ -5,6 +5,8 @@ package winfsp
 import (
 	"context"
 
+	"github.com/cloudsync/drive/internal/fsapi"
+
 	"github.com/cloudsync/drive/internal/model"
 )
 
@@ -27,3 +29,6 @@ func Mount(_ context.Context, opt MountOptions) (Handle, error) {
 
 // Unmount 在无 cgo 的构建里永远是空操作（本来也没挂上）。
 func Unmount(_ context.Context, _ string) error { return nil }
+
+// SetProviderFactory 无 cgo 构建下为空操作（不存在 FUSE Provider）。
+func SetProviderFactory(func(MountOptions) (fsapi.FsProvider, error)) {}
