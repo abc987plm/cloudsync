@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"github.com/cloudsync/drive/internal/api"
+	"github.com/cloudsync/drive/internal/cache"
 	"github.com/cloudsync/drive/internal/config"
 	// 驱动注册的唯一拉入点：blank import 触发各驱动的 init 注册（FR-11）。
 	// 新增驱动只需在 driver/all 加一行，本文件不改。
 	_ "github.com/cloudsync/drive/internal/driver/all"
+	"github.com/cloudsync/drive/internal/hydrate"
 	"github.com/cloudsync/drive/internal/logx"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/notify"
@@ -75,6 +77,9 @@ type Deps struct {
 	OpenStore func(ctx context.Context, path string, logger *slog.Logger) (store.Store, error)
 	// NewServer 构造 HTTP 服务（不启动）。
 	NewServer func(opt api.Options) *api.Server
+	// CacheAPI / MountsAPI 是 M3 后端注入面（本批默认 nil；T-23 装配真实实现）。
+	CacheAPI  api.CacheAPI
+	MountsAPI api.MountsAPI
 }
 
 // DefaultDeps 返回生产环境实现。
@@ -106,6 +111,9 @@ type App struct {
 	server   *api.Server
 	phCtl    *PlaceholderController
 	notifier *notify.Notifier
+	// M3 注入面：本批只装配引用，真实 manager 生命周期在 T-22/T-23 接入。
+	cacheMgr   *cache.Manager
+	hydrateMgr *hydrate.Manager
 	// steps 记录装配顺序（单测断言用）。
 	steps []string
 	// closers 按装配的逆序关闭。
@@ -269,6 +277,8 @@ func New(ctx context.Context, opt Options, deps Deps) (*App, error) {
 		Services:           svc,
 		Settings:           newSettingsBackend(a.phCtl, a.store, logger.Logger),
 		PlaceholderDecider: a.phCtl.Decider(),
+		CacheAPI:           deps.CacheAPI,
+		MountsAPI:          deps.MountsAPI,
 		Logger:             logger.Logger,
 		// 运行期日志级别（B 组）：app 持有 *logx.Logger（含 30 分钟自动回落），
 		// api 只认 LogLevel 窄接口，不认识 logx 的具体类型。
@@ -289,6 +299,16 @@ func (a *App) cacheRoot() string {
 	}
 	return a.paths.CacheDir
 }
+
+// CacheManager 返回缓存数据面引用（本批仅注入面，T-23 装配）。
+func (a *App) CacheManager() *cache.Manager { return a.cacheMgr }
+
+// HydrateManager 返回回源管理器引用（本批仅注入面，T-23 装配）。
+func (a *App) HydrateManager() *hydrate.Manager { return a.hydrateMgr }
+
+// EngineResolver 让 *PlaceholderController 满足 hydrate.EngineResolver。
+// Effective() 读取的正是唯一探测入口的生效结果，hydrate 侧零探测。
+var _ hydrate.EngineResolver = (*PlaceholderController)(nil)
 
 // Steps 返回装配顺序（单测断言用）。
 func (a *App) Steps() []string {

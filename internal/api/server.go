@@ -82,6 +82,10 @@ type Options struct {
 	// LogLevel 是可调日志级别面（nil = PATCH /system/log-level 返回 501）。
 	// 生产由 app 层用 *logx.Logger 实现；api 刻意不依赖 logx 的具体类型。
 	LogLevel LogLevel
+	// CacheAPI / MountsAPI 是 M3 缓存/挂载端点的后端注入面。
+	// 本批只提供注入面，不注册 14 条路由（T-23）；nil 时 handler 自守卫。
+	CacheAPI  CacheAPI
+	MountsAPI MountsAPI
 	// CacheMetrics 是缓存运行态指标来源（nil = /system/metrics 不出现 cache 段）。
 	// 当前生产装配尚无 cache.Manager（T-18 数据面未接入 app），故恒为 nil。
 	CacheMetrics CacheMetrics
