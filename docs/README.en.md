@@ -30,12 +30,12 @@ Status markers: **[Implemented]** engineering closed with test anchors · **[Par
 | Dual placeholder implementation | [Implemented] | Native CfAPI + L1 fallback, runtime adaptation on cold start |
 | Transfer engine | [Partial] | Queue, upload, download, and resumable transfer present; chunk planner / standalone gate not split out |
 | Long-running stability | [Planned] | Only a 1-hour proportional smoke test so far; 72-hour run not executed |
-| WinFsp drive letter mounting | [Planned] | `internal/mount` not created yet |
-| Cache / mount HTTP APIs | [Planned] | 14 contract operations pending |
+| WinFsp drive letter mounting | [Partial] | `internal/mount` built (engineering complete); needs the `cloudsync-winfsp.exe` dual artifact plus WinFsp installed — real-machine acceptance not executed |
+| Cache / mount HTTP APIs | [Implemented] | All 14 contract operations (`/cache/*` ×7 + `/mounts/*` ×7) wired up |
 | Auto-start / four-state tray / Shell badge | [Planned] | Config fields reserved; Windows-side implementation not landed |
 | Weiyun / S3 drivers | [Planned] | Not integrated |
 
-By contract coverage: **74 of 95 operations are reachable**, 2 are equivalent implementations, and 19 are pending (14 M3 cache/mount, 1 M4 authentication, 4 M5 completion). By task coverage: of 44 valid tasks, 26 are complete, 7 partial, and 11 not started. See [`开发进度.md`](../开发进度.md).
+By contract coverage: **88 of 95 operations are reachable**, 2 are equivalent implementations, and 5 are pending (1 M4 authentication, 4 M5 completion). By task coverage: of 44 valid tasks, 30 are complete, 5 partial, and 9 not started. See [`开发进度.md`](../开发进度.md).
 
 ---
 
@@ -130,7 +130,7 @@ On non-Windows platforms these fall back to XDG-style directories so CI can run 
 
 [`openapi.yaml`](openapi.yaml) is the single authoritative contract: 81 paths, 95 operations, and 50 schemas. The service listens on `127.0.0.1:5244` by default; `GET /system/info` returns version and commit information.
 
-Operations marked `M3 待实现` in the contract are not wired up yet and return a not-implemented response. Check section 4 of [`开发进度.md`](../开发进度.md) before calling them.
+The 5 operations still marked `M3 待实现` in the contract are not wired up yet (`POST /events/token`, the three `/cache/verify` operations, and `GET /audit`) and return a not-implemented response; check section 4 of [`开发进度.md`](../开发进度.md) before calling them. The 14 M3 cache/mount operations landed in engineering terms on 2026-12-02, but **real-machine acceptance has not been executed** (see the T-20~T-23 criteria table in section 15 of [`开发规格文档.md`](开发规格文档.md)).
 
 ---
 
