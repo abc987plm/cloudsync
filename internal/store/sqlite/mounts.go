@@ -50,7 +50,7 @@ func (s *mountStore) Upsert(ctx context.Context, m *model.Mount) error {
 			 last_online_at=excluded.last_online_at, updated_at=excluded.updated_at`,
 			m.ID, m.AccountID, m.CloudRelPath, m.DriveLetter, m.VolumeLabel,
 			string(m.Mode), boolToInt(m.AutoMount), m.FallbackLetters, m.CacheLimit,
-			string(m.State), nullString(m.ErrorCode), m.LastOnlineAtMs, m.CreatedAt, m.UpdatedAt)
+			string(m.State), nullString(m.ErrorCode), m.LastOnlineAt, m.CreatedAt, m.UpdatedAt)
 		if err != nil {
 			return model.Wrap(model.CodeStoreIO, err, "写入 mount 失败: %s", m.ID)
 		}
@@ -141,7 +141,7 @@ func scanMount(row mountScanner) (*model.Mount, error) {
 	var mode, state string
 	err := row.Scan(&m.ID, &m.AccountID, &m.CloudRelPath, &m.DriveLetter,
 		&m.VolumeLabel, &mode, &auto, &m.FallbackLetters, &m.CacheLimit,
-		&state, &m.ErrorCode, &m.LastOnlineAtMs, &m.CreatedAt, &m.UpdatedAt)
+		&state, &m.ErrorCode, &m.LastOnlineAt, &m.CreatedAt, &m.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}

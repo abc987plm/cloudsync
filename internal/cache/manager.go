@@ -201,6 +201,17 @@ func (m *Manager) Used() int64 { return m.used.Load() }
 // Limit 返回当前上限。
 func (m *Manager) Limit() int64 { return m.currentConfig().LimitBytes }
 
+// CachePolicyHybrid 是唯一实现的淘汰策略 token（openapi policy 枚举之一）。
+const CachePolicyHybrid = "hybrid"
+
+// Policy 返回当前生效的淘汰策略 token（openapi `lru|lfu|hybrid`）。
+//
+// 为什么恒为 hybrid：本包的淘汰打分（见 score.go）同时用 recency(w1=0.5)、
+// frequency(w2=0.3)、size(w3=0.2) 三项加权（SDD §8.3），是标准 hybrid，
+// 既不是纯 LRU 也不是纯 LFU。Config 目前没有 policy 字段（策略不可选），
+// 所以这里返回唯一实现，而不是回一个「听起来更简单」的 lru 去骗 UI。
+func (m *Manager) Policy() string { return CachePolicyHybrid }
+
 // SetLimit 动态变更上限并立即投递淘汰到新目标水位（FR-41：30s 内开始回落）。
 // 同步触发首轮淘汰，保证"开始回落"可观测；后台 ticker 继续维持水位。
 func (m *Manager) SetLimit(ctx context.Context, limit int64) error {

@@ -41,16 +41,28 @@ type fakeCacheAPI struct {
 	lastPaths   []string
 	lastPinMs   int64
 	lastLimit   int64
+	statusEmpty bool
 }
 
 func (f *fakeCacheAPI) Status(context.Context) (*CacheStatus, error) {
 	if f.statusErr != nil {
 		return nil, f.statusErr
 	}
+	if f.statusEmpty {
+		return &CacheStatus{
+			Root: "C:\\cache", UsedBytes: 10, LimitBytes: 100, Watermark: "normal", Policy: "hybrid",
+			PerSyncRoot: []SyncRootCacheStat{}, TopTypes: []TypeCacheStat{},
+			Largest: []LargestCacheEntry{},
+		}, nil
+	}
 	return &CacheStatus{
 		Root: "C:\\cache", UsedBytes: 10, LimitBytes: 100,
-		PerSyncRoot: []SyncRootCacheStat{}, TopTypes: []TypeCacheStat{},
-		Largest: []LargestCacheEntry{},
+		Watermark: "normal", Policy: "hybrid", HitRate7d: 0.5, CachedFiles: 3,
+		PerSyncRoot: []SyncRootCacheStat{{SyncRootID: "sr1", UsedBytes: 10, LimitBytes: 100, Files: 3}},
+		TopTypes:    []TypeCacheStat{{Ext: ".txt", Bytes: 10, Count: 3}},
+		Largest: []LargestCacheEntry{
+			{Path: "/a.txt", Bytes: 10, LastAccessAt: 1700000000000},
+		},
 	}, nil
 }
 
@@ -60,8 +72,11 @@ func (f *fakeCacheAPI) UpdateSettings(_ context.Context, root string, limit int6
 	if f.settingsErr != nil {
 		return nil, f.settingsErr
 	}
-	return &CacheSettingsResult{Root: root, Limit: limit, Policy: policy,
-		Weights: weights, UpdatedAt: 1700000000000}, nil
+	// 契约 200 形状：{used, limit, evictPreview:{bytes, entries}}。
+	return &CacheSettingsResult{
+		Used: 42, Limit: limit, EvictPreview: SettingsEvictPreview{Bytes: 2048, Entries: 7},
+		Root: root, Policy: policy, Weights: weights, UpdatedAt: 1700000000000,
+	}, nil
 }
 
 func (f *fakeCacheAPI) EvictPreview(_ context.Context, scope, value string) (*EvictPreview, error) {
@@ -126,6 +141,8 @@ type fakeMountsAPI struct {
 	createdReq MountCreateReq
 	lastID     string
 	lastPurge  bool
+	// emptyLetters 让 Letters 返回 nil 切片，验证 handler 补 [] 的口径。
+	emptyLetters bool
 }
 
 func (f *fakeMountsAPI) List(context.Context) ([]model.Mount, error) {
@@ -146,6 +163,10 @@ func (f *fakeMountsAPI) Create(_ context.Context, req MountCreateReq) (*model.Mo
 func (f *fakeMountsAPI) Letters(context.Context) (*LetterView, error) {
 	if f.lettersErr != nil {
 		return nil, f.lettersErr
+	}
+	if f.emptyLetters {
+		// 故意返回 nil 切片：handler 必须补成 []（否则 JSON 是 null）。
+		return &LetterView{}, nil
 	}
 	return &LetterView{Used: []string{"C"}, Available: []string{"D"}}, nil
 }
@@ -368,19 +389,42 @@ func TestM3Contract5CacheRelease(t *testing.T) {
 	}
 }
 
-// TestM3Contract6CacheSettings 契约 6：PATCH /cache/settings → 200 + UpdatedAt 毫秒。
-// 为什么需要：配置变更的时间口径必须 Unix 毫秒（历史秒/毫秒缺陷回归）。
+// TestM3Contract6CacheSettings 契约 6：PATCH /cache/settings → 200 + 契约响应形状。
+// 为什么需要：契约的 200 是 `{used, limit, evictPreview:{bytes, entries}}`——
+// 请求字段叫 limitBytes、响应字段叫 limit，两者不能"统一"，也不能多吐未声明字段。
 func TestM3Contract6CacheSettings(t *testing.T) {
 	h := newM3Harness(t)
 	env := h.assertOK(http.MethodPatch, "/api/v1/cache/settings",
-		map[string]any{"root": "C:\\cache", "limitBytes": int64(2 << 30), "policy": "lru", "weights": map[string]float64{}},
+		map[string]any{"root": "C:\\cache", "limitBytes": int64(2 << 30), "policy": "hybrid", "weights": map[string]float64{}},
 		http.StatusOK)
 	if h.cache.lastLimit != 2<<30 {
 		t.Fatalf("后端收到 limit = %d，期望 2GiB（契约字段 limitBytes）", h.cache.lastLimit)
 	}
 	raw, _ := json.Marshal(env.Data)
-	if !strings.Contains(string(raw), "1700000000000") {
-		t.Fatalf("UpdatedAt 不是 Unix 毫秒: %s", string(raw))
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &data); err != nil {
+		t.Fatalf("settings data 解码失败: %v", err)
+	}
+	for _, key := range []string{"used", "limit", "evictPreview"} {
+		if _, ok := data[key]; !ok {
+			t.Fatalf("settings 200 缺契约字段 %q: %s", key, string(raw))
+		}
+	}
+	// evictPreview 必须是 {bytes, entries} 对象，不是数字。
+	var ep map[string]json.RawMessage
+	if err := json.Unmarshal(data["evictPreview"], &ep); err != nil {
+		t.Fatalf("evictPreview 不是对象: %v", err)
+	}
+	for _, key := range []string{"bytes", "entries"} {
+		if _, ok := ep[key]; !ok {
+			t.Fatalf("evictPreview 缺 %q: %s", key, string(raw))
+		}
+	}
+	// 未声明字段不得出现在 wire 上（internal 专供 json:"-"）。
+	for _, key := range []string{"root", "policy", "weights", "updatedAt"} {
+		if _, ok := data[key]; ok {
+			t.Fatalf("settings 200 多吐了契约未声明的字段 %q: %s", key, string(raw))
+		}
 	}
 	h.assertErr(http.MethodPatch, "/api/v1/cache/settings", map[string]any{"limitBytes": 0},
 		http.StatusBadRequest, model.CodeParamOutOfRange)
@@ -392,12 +436,26 @@ func TestM3Contract6CacheSettings(t *testing.T) {
 	}
 }
 
-// TestM3Contract7CacheStatus 契约 7：GET /cache/status → 200 + 空集合 []。
-// 为什么需要：status 的三段聚合数组必须 [];首次调用无后端时是 SYS_NOT_BUILT(500)。
+// TestM3Contract7CacheStatus 契约 7：GET /cache/status 的形状。
+// 为什么需要：watermark/policy 是契约声明的枚举，perSyncRoot 用 usedBytes/limitBytes
+// （不是 bytes），topTypes 有 count，largest 有 lastAccessAt；且三段聚合空时必须是 []。
 func TestM3Contract7CacheStatus(t *testing.T) {
 	h := newM3Harness(t)
 	env := h.assertOK(http.MethodGet, "/api/v1/cache/status", nil, http.StatusOK)
 	raw, _ := json.Marshal(env.Data)
+	for _, key := range []string{
+		`"watermark":"normal"`, `"policy":"hybrid"`,
+		`"syncRootId":"sr1"`, `"usedBytes":10`, `"limitBytes":100`,
+		`"count":3`, `"lastAccessAt":1700000000000`,
+	} {
+		if !strings.Contains(string(raw), key) {
+			t.Fatalf("status 缺 %s（契约 CacheStatus 字段）: %s", key, string(raw))
+		}
+	}
+	// 空集合口径：三段聚合无数据时必须是 [] 而不是 null。
+	h.cache.statusEmpty = true
+	env = h.assertOK(http.MethodGet, "/api/v1/cache/status", nil, http.StatusOK)
+	raw, _ = json.Marshal(env.Data)
 	for _, key := range []string{`"perSyncRoot":[]`, `"topTypes":[]`, `"largest":[]`} {
 		if !strings.Contains(string(raw), key) {
 			t.Fatalf("status %s 不是空数组: %s", key, string(raw))
@@ -425,35 +483,64 @@ func TestM3Contract8ListMounts(t *testing.T) {
 }
 
 // TestM3Contract9CreateMount 契约 9：POST /mounts → 201；424/400 错误面。
-// 为什么需要：WinFsp 未装是 424（Q3 裁决），非 500；盘符占用/超 8 盘 400。
+// 为什么需要：契约 required 只有 [cloudPath, driveLetter]——accountId 必须可从
+// cloudPath 推导；WinFsp 未装是 424（Q3 裁决），非 500；盘符占用/超 8 盘 400。
 func TestM3Contract9CreateMount(t *testing.T) {
 	h := newM3Harness(t)
+	// 只给契约要求的两项：accountId 由 cloudPath 第二段推导出来，cloudPath 落库为账号内相对路径。
 	h.assertOK(http.MethodPost, "/api/v1/mounts",
-		map[string]any{"accountId": "acc1", "cloudPath": "/aliyun/a", "driveLetter": "Y"},
-		http.StatusCreated)
+		map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"}, http.StatusCreated)
+	if h.mnts.createdReq.AccountID != "acc1" {
+		t.Fatalf("从 cloudPath 推导的 accountId = %q，期望 acc1", h.mnts.createdReq.AccountID)
+	}
+	if h.mnts.createdReq.CloudPath != "docs" {
+		t.Fatalf("落库的 cloudPath = %q，期望账号内相对路径 docs", h.mnts.createdReq.CloudPath)
+	}
+	// 推导不出账号、又没给 accountId → 400（不放行空 accountId 到后端）。
+	h.assertErr(http.MethodPost, "/api/v1/mounts",
+		map[string]any{"cloudPath": "/docs", "driveLetter": "Y"},
+		http.StatusBadRequest, model.CodeParamInvalid)
+	// cloudPath 必填（driveLetter 缺失同理）。
 	h.assertErr(http.MethodPost, "/api/v1/mounts",
 		map[string]any{"accountId": "acc1"},
 		http.StatusBadRequest, model.CodeParamInvalid)
+	// 显式 accountId 与 cloudPath 推导值冲突 → 400（不静默覆盖）。
+	h.assertErr(http.MethodPost, "/api/v1/mounts",
+		map[string]any{"accountId": "other", "cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
+		http.StatusBadRequest, model.CodeParamInvalid)
 	// 424：未装 WinFsp（后端返回的 codeTable 决定 HTTP 状态）。
+	// 注意必须带 driveLetter：它是契约 required，缺了会先在 handler 判 400，走不到后端。
 	h.mnts.createErr = model.E(model.CodeSysWinFspMissing, "未装 WinFsp")
 	h.assertErr(http.MethodPost, "/api/v1/mounts",
-		map[string]any{"accountId": "acc1", "cloudPath": "/aliyun/a"},
+		map[string]any{"accountId": "acc1", "cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
 		424, model.CodeSysWinFspMissing)
 	// 400：MAX_MOUNTS 已按 Q3 从 409 改为 400。
 	h.mnts.createErr = model.E(model.CodeSysMaxMounts, "超过 8 盘")
 	h.assertErr(http.MethodPost, "/api/v1/mounts",
-		map[string]any{"accountId": "acc1", "cloudPath": "/aliyun/a"},
+		map[string]any{"accountId": "acc1", "cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"},
 		http.StatusBadRequest, model.CodeSysMaxMounts)
 }
 
 // TestM3Contract10MountLetters 契约 10：GET /mounts/letters → 200（无 4xx 面）。
-// 为什么需要：字面量段必须优先于 {mountId}，否则 letters 被当成 mountId 解析。
+// 为什么需要：字面量段必须优先于 {mountId}，否则 letters 被当成 mountId 解析；
+// 响应必须是 {used:[], available:[]}（空时 [] 不是 null）。
 func TestM3Contract10MountLetters(t *testing.T) {
 	h := newM3Harness(t)
 	env := h.assertOK(http.MethodGet, "/api/v1/mounts/letters", nil, http.StatusOK)
 	raw, _ := json.Marshal(env.Data)
-	if !strings.Contains(string(raw), "D") || !strings.Contains(string(raw), "C") {
-		t.Fatalf("letters 视图缺盘符: %s", string(raw))
+	for _, key := range []string{`"used":["C"]`, `"available":["D"]`} {
+		if !strings.Contains(string(raw), key) {
+			t.Fatalf("letters 缺 %s: %s", key, string(raw))
+		}
+	}
+	// 后端返回 nil 切片时，handler 必须补成 []。
+	h.mnts.emptyLetters = true
+	env = h.assertOK(http.MethodGet, "/api/v1/mounts/letters", nil, http.StatusOK)
+	raw, _ = json.Marshal(env.Data)
+	for _, key := range []string{`"used":[]`, `"available":[]`} {
+		if !strings.Contains(string(raw), key) {
+			t.Fatalf("letters %s 不是空数组: %s", key, string(raw))
+		}
 	}
 }
 

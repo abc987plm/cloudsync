@@ -32,6 +32,13 @@ const (
 func (m MountMode) IsValid() bool { return m == MountModeRW || m == MountModeRO }
 
 // Mount 是 mounts 表的行结构（T-22 挂载配置 + 运行态；卸载只改 state 不删行）。
+//
+// wire 形状对齐 openapi `Mount`：只输出契约声明过的字段名。
+// 两处刻意的「字段名/可见性」约定：
+//   - `fallbackLetters` 是 DB 列（mounts.fallback_letters，逗号分隔的主盘符回退链），
+//     契约的 **Mount 响应**没有这个字段（它只出现在 POST/PATCH **请求体**且是 array），
+//     所以用 `json:"-"`：内部必须持久化，对外不得多吐契约没声明的字段。
+//   - `lastOnlineAt` 是 Unix 毫秒（契约 `lastOnlineAt`，历史缺陷写成 `lastOnlineAtMs`）。
 type Mount struct {
 	ID              string     `json:"id"`
 	AccountID       string     `json:"accountId"`
@@ -40,11 +47,11 @@ type Mount struct {
 	VolumeLabel     string     `json:"volumeLabel"`
 	Mode            MountMode  `json:"mode"`
 	AutoMount       bool       `json:"autoMount"`
-	FallbackLetters string     `json:"fallbackLetters"`
+	FallbackLetters string     `json:"-"`
 	CacheLimit      int64      `json:"cacheLimit"`
 	State           MountState `json:"state"`
 	ErrorCode       string     `json:"errorCode,omitempty"`
-	LastOnlineAtMs  int64      `json:"lastOnlineAtMs"`
+	LastOnlineAt    int64      `json:"lastOnlineAt"`
 	CreatedAt       int64      `json:"createdAt"`
 	UpdatedAt       int64      `json:"updatedAt"`
 }

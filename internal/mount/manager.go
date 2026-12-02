@@ -305,7 +305,7 @@ func (m *Manager) Mount(ctx context.Context, id string) (*TaskState, error) {
 		}
 		now := m.now()
 		_ = m.store.UpdateState(context.Background(), id, model.MountError,
-			string(model.CodeOf(waitErr)), row.LastOnlineAtMs, now)
+			string(model.CodeOf(waitErr)), row.LastOnlineAt, now)
 		m.mu.Lock()
 		if m.live[id] == s {
 			delete(m.live, id)
@@ -349,7 +349,7 @@ func (m *Manager) Unmount(ctx context.Context, id string) (*TaskState, error) {
 		delete(m.live, id)
 		m.mu.Unlock()
 	}
-	if err := m.store.UpdateState(ctx, id, model.MountUnmounted, "", row.LastOnlineAtMs, m.now()); err != nil {
+	if err := m.store.UpdateState(ctx, id, model.MountUnmounted, "", row.LastOnlineAt, m.now()); err != nil {
 		return nil, err
 	}
 	return &TaskState{TaskID: id, State: "unmounted"}, nil

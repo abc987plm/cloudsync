@@ -42,6 +42,9 @@ func (a *CacheAPIAdapter) now() int64 {
 
 // Status 汇总缓存占用（perSyncRoot/topTypes 的数据库聚合属 T-23 handler 细化，
 // 这里给出零值空切片，绝不返回 nil）。
+//
+// Watermark 按《开发规格文档.md》§1.3「水位」的定义计算（触发 95% / 目标 90%），
+// 与 cache.Config.EvictTrigger/EvictTarget 同源；Policy 取当前生效的淘汰策略。
 func (a *CacheAPIAdapter) Status(ctx context.Context) (*api.CacheStatus, error) {
 	// QA 发现："假设 Store 非 nil"——工厂必须完整注入 Cache+Hydrator+Store；
 	// 任缺其一返回可判定的 SYS_NOT_BUILT，绝不 nil panic。
@@ -52,15 +55,45 @@ func (a *CacheAPIAdapter) Status(ctx context.Context) (*api.CacheStatus, error) 
 	if err != nil {
 		return nil, err
 	}
+	limit := a.Cache.Limit()
 	return &api.CacheStatus{
-		Root: a.Cache.Layout().Root, UsedBytes: used, LimitBytes: a.Cache.Limit(),
+		Root: a.Cache.Layout().Root, UsedBytes: used, LimitBytes: limit,
+		Watermark: watermarkToken(used, limit), Policy: a.Cache.Policy(),
 		PerSyncRoot: make([]api.SyncRootCacheStat, 0),
 		TopTypes:    make([]api.TypeCacheStat, 0),
 		Largest:     make([]api.LargestCacheEntry, 0),
 	}, nil
 }
 
+// 水位阈值常量：《开发规格文档.md》§1.3「水位（Watermark）」= 触发水位 95%、目标水位 90%。
+// 与 cache.DefaultConfig 的 EvictTrigger(0.95)/EvictTarget(0.90) 必须同值，否则
+// 「UI 说 near_full、淘汰器却还没开始动」这种自相矛盾会出现。
+const (
+	watermarkNearFullRatio = 0.90
+	watermarkFullRatio     = 0.95
+)
+
+// watermarkToken 把 (used, limit) 映射成 openapi 的 watermark 枚举。
+// limit <= 0（未配置上限）视为 normal：没有比例可比，绝不输出负比例算出的 full。
+func watermarkToken(used, limit int64) string {
+	if limit <= 0 || used <= 0 {
+		return "normal"
+	}
+	ratio := float64(used) / float64(limit)
+	switch {
+	case ratio >= watermarkFullRatio:
+		return "full"
+	case ratio >= watermarkNearFullRatio:
+		return "near_full"
+	default:
+		return "normal"
+	}
+}
+
 // UpdateSettings 变更缓存上限并立即触发淘汰（FR-41）。
+// 返回契约形状 {used, limit, evictPreview:{bytes, entries}}：evictPreview 取变更后
+// 淘汰器的待淘汰规模（cache.Manager.EvictPreview → EvictReport.Bytes/Candidates），
+// 让 UI 能直接显示「这次降上限将清掉多少」。
 func (a *CacheAPIAdapter) UpdateSettings(ctx context.Context, root string, limit int64,
 	policy string, weights map[string]float64) (*api.CacheSettingsResult, error) {
 
@@ -75,10 +108,21 @@ func (a *CacheAPIAdapter) UpdateSettings(ctx context.Context, root string, limit
 			return nil, err
 		}
 	}
-	return &api.CacheSettingsResult{
-		Root: a.Cache.Layout().Root, Limit: a.Cache.Limit(), Policy: policy,
+	out := &api.CacheSettingsResult{
+		Limit: a.Cache.Limit(), Root: a.Cache.Layout().Root, Policy: policy,
 		Weights: weights, UpdatedAt: a.now(),
-	}, nil
+	}
+	if a.Store != nil {
+		used, err := a.Store.CacheEntries().SumBytesOnDisk(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out.Used = used
+	}
+	if rep, err := a.Cache.EvictPreview(ctx); err == nil && rep != nil {
+		out.EvictPreview = api.SettingsEvictPreview{Bytes: rep.Bytes, Entries: rep.Candidates}
+	}
+	return out, nil
 }
 
 // EvictPreview 返回影响面（确认令牌由 T-23 handler 签发）。

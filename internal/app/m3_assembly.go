@@ -188,12 +188,16 @@ func (a *mountManagerAdapter) List(ctx context.Context) ([]model.Mount, error) {
 }
 
 // Create 实现 api.MountsAPI。
+//
+// 契约的 fallbackLetters 是 **array of string**，而 DB 列 mounts.fallback_letters 是
+// 逗号分隔字符串（mount.splitLetters 按 , ; 空格 | 切分）：数组 ↔ 字符串的转换只在这里做，
+// 不让 api 层知道存储格式，也不让 mount 包知道 wire 格式。
 func (a *mountManagerAdapter) Create(ctx context.Context, req api.MountCreateReq) (*model.Mount, error) {
 	return a.mgr.Create(ctx, mount.CreateRequest{
 		AccountID: req.AccountID, CloudRelPath: req.CloudPath,
 		DriveLetter: req.DriveLetter, VolumeLabel: req.VolumeLabel,
 		Mode: req.Mode, AutoMount: req.AutoMount,
-		FallbackLetters: req.FallbackLetters, CacheLimit: req.CacheLimit,
+		FallbackLetters: strings.Join(req.FallbackLetters, ","), CacheLimit: req.CacheLimit,
 	})
 }
 

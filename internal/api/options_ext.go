@@ -12,11 +12,21 @@ import (
 	"github.com/cloudsync/drive/internal/model"
 )
 
-// CacheStatus 是 GET /cache/status 的返回（model 包目前无此类型，故定义在 api 值类型面）。
+// CacheStatus 是 GET /cache/status 的返回（openapi `CacheStatus`）。
+//
+// Watermark/Policy 的取值域与依据：
+//   - watermark ∈ normal|near_full|full，阈值来自《开发规格文档.md》§1.3 术语「水位」：
+//     「触发水位 95%、目标水位 90%」——与 cache.Config.EvictTrigger(0.95)/EvictTarget(0.90)
+//     同源。计算口径：used/limit >= 95% → full，>= 90% → near_full，否则 normal；
+//     limit <= 0（未装配上限）视为 normal，绝不用负数比例撒谎。
+//   - policy ∈ lru|lfu|hybrid，取自缓存管理器当前生效的淘汰策略（cache.Manager.Policy()），
+//     不是编一个常量：本期打分器是 recency+frequency+size 的混合打分，故是 hybrid。
 type CacheStatus struct {
 	Root        string              `json:"root"`
 	UsedBytes   int64               `json:"usedBytes"`
 	LimitBytes  int64               `json:"limitBytes"`
+	Watermark   string              `json:"watermark"`
+	Policy      string              `json:"policy"`
 	HitRate7d   float64             `json:"hitRate7d"`
 	CachedFiles int64               `json:"cachedFiles"`
 	PerSyncRoot []SyncRootCacheStat `json:"perSyncRoot"`
@@ -24,32 +34,57 @@ type CacheStatus struct {
 	Largest     []LargestCacheEntry `json:"largest"`
 }
 
-// SyncRootCacheStat 是单同步盘的缓存占用摘要。
+// SyncRootCacheStat 是单同步盘的缓存占用摘要（openapi perSyncRoot 项：
+// `{syncRootId, usedBytes, limitBytes}`）。Files 是对契约的兼容性扩充
+// （契约未声明，但文件数对「大量小文件把缓存挤满」这类诊断不可替代）。
 type SyncRootCacheStat struct {
 	SyncRootID string `json:"syncRootId"`
-	Bytes      int64  `json:"bytes"`
+	UsedBytes  int64  `json:"usedBytes"`
+	LimitBytes int64  `json:"limitBytes"`
 	Files      int64  `json:"files"`
 }
 
-// TypeCacheStat 是按文件类型的占用摘要。
+// TypeCacheStat 是按文件类型的占用摘要（openapi topTypes 项：`{ext, bytes, count}`）。
 type TypeCacheStat struct {
 	Ext   string `json:"ext"`
 	Bytes int64  `json:"bytes"`
+	Count int64  `json:"count"`
 }
 
-// LargestCacheEntry 是最大缓存条目摘要。
+// LargestCacheEntry 是最大缓存条目摘要（openapi largest 项：
+// `{path, bytes, lastAccessAt}`）。LastAccessAt 拿不到时填 0（契约未要求可空，
+// 0 表示未知），绝不编造时间戳。
 type LargestCacheEntry struct {
-	Path  string `json:"path"`
-	Bytes int64  `json:"bytes"`
+	Path         string `json:"path"`
+	Bytes        int64  `json:"bytes"`
+	LastAccessAt int64  `json:"lastAccessAt"`
+}
+
+// SettingsEvictPreview 是 PATCH /cache/settings 200 的 evictPreview（契约 {bytes, entries}）。
+//
+// 与 POST /cache/evict 的 EvictPreview 刻意分开：后者是「影响面 + 候选路径」的确认载荷，
+// 前者只是「变更上限后已满足的淘汰规模」，两者字段集合不同，混用会让人误以为有 Paths。
+type SettingsEvictPreview struct {
+	Bytes   int64 `json:"bytes"`
+	Entries int64 `json:"entries"`
 }
 
 // CacheSettingsResult 是 PATCH /cache/settings 的返回。
+//
+// **wire 形状必须与契约一致**：`data: {used, limit, evictPreview:{bytes, entries}}`。
+// 注意请求字段是 `limitBytes`、响应字段是 `limit`——契约本身如此，别「统一」掉。
+//
+// Root/Policy/Weights/UpdatedAt 保留为 Go 字段但 `json:"-"`：它们是内部诊断信息，
+// 契约的 200 响应没有声明，输出出去就是「契约未声明的多余字段」；同时保留字段名
+// 是因为既有构造方（app 适配器、api 测试桩）按名赋值，删字段会是无谓的连锁改动。
 type CacheSettingsResult struct {
-	Root      string             `json:"root"`
-	Limit     int64              `json:"limit"`
-	Policy    string             `json:"policy"`
-	Weights   map[string]float64 `json:"weights"`
-	UpdatedAt int64              `json:"updatedAt"`
+	Used         int64                `json:"used"`
+	Limit        int64                `json:"limit"`
+	EvictPreview SettingsEvictPreview `json:"evictPreview"`
+	Root         string               `json:"-"`
+	Policy       string               `json:"-"`
+	Weights      map[string]float64   `json:"-"`
+	UpdatedAt    int64                `json:"-"`
 }
 
 // EvictPreview 是 POST /cache/evict 的影响面预览（确认令牌载荷来源）。
@@ -91,15 +126,20 @@ type PinResult struct {
 }
 
 // MountCreateReq 是 POST /mounts 的请求面（T-22 实现、T-23 接线）。
+//
+// 契约 required 只有 `cloudPath` + `driveLetter`；`accountId` 是**可选**的：
+// 缺省时由 handler 从 cloudPath 的第二段推导（见 handlers_mounts.go deriveMountAccountID）。
+// `fallbackLetters` 在契约里是 **array**（不是逗号分隔字符串）——DB 列存的是字符串，
+// 转换只在 app 适配器一处做（mount.CreateRequest 仍是 string）。
 type MountCreateReq struct {
-	AccountID       string `json:"accountId"`
-	CloudPath       string `json:"cloudPath"`
-	DriveLetter     string `json:"driveLetter"`
-	VolumeLabel     string `json:"volumeLabel"`
-	Mode            string `json:"mode"`
-	AutoMount       bool   `json:"autoMount"`
-	FallbackLetters string `json:"fallbackLetters"`
-	CacheLimit      int64  `json:"cacheLimit"`
+	AccountID       string   `json:"accountId"`
+	CloudPath       string   `json:"cloudPath"`
+	DriveLetter     string   `json:"driveLetter"`
+	VolumeLabel     string   `json:"volumeLabel"`
+	Mode            string   `json:"mode"`
+	AutoMount       bool     `json:"autoMount"`
+	FallbackLetters []string `json:"fallbackLetters"`
+	CacheLimit      int64    `json:"cacheLimit"`
 }
 
 // MountPatchReq 是 PATCH /mounts/{id} 的请求面。

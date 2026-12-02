@@ -51,3 +51,12 @@ alist 许可证声明（摘自 third_party/alist/LICENSE 前部）：
   - golang.org/x/sync v0.19.0  [BSD-3-Clause]
   - golang.org/x/time v0.12.0  [BSD-3-Clause]
 
+4. cgo 变体专属依赖（仅 cloudsync-winfsp.exe）
+----------
+  - github.com/winfsp/cgofuse v1.5.0 — MIT License
+    Copyright (c) 2017-2020 Bill Zissimopoulos
+    用途: `internal/fs/winfsp` 的 WinFsp 用户态文件系统绑定（FUSE 兼容层）。
+    分发范围: 仅 `cloudsync-winfsp.exe`（cgo 变体）静态链接该库；
+    主程序 `cloudsync.exe` 与 WinFsp 无关，不含该依赖。
+    运行库边界: WinFsp 运行库（WinFsp-x64.msi / winfsp.dll）由用户自行安装，
+    不随本程序分发、不打包进安装包；缺少时程序返回 424 SYS_WINFSP_MISSING 并提示安装。

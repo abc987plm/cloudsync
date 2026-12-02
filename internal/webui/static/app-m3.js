@@ -72,14 +72,18 @@ async function loadM3Cache() {
     m3Cache.history.push(rate);
     if (m3Cache.history.length > 120) m3Cache.history.shift();
     const main = $("#main");
+    // 契约 perSyncRoot 项是 {syncRootId, usedBytes, limitBytes}（不是 bytes）；
+    // files 是契约未声明的兼容扩充，缺失时显示 0 而不是 undefined。
     const perRoot = (st.perSyncRoot || []).map(r =>
-      `<tr><td>${esc(r.syncRootId)}</td><td>${fmtSize(r.bytes)}</td><td>${r.files}</td></tr>`).join("");
+      `<tr><td>${esc(r.syncRootId)}</td><td>${fmtSize(r.usedBytes)} / ${fmtSize(r.limitBytes)}</td><td>${r.files || 0}</td></tr>`).join("");
     const largest = (st.largest || []).map(r =>
       `<tr><td>${esc(r.path)}</td><td>${fmtSize(r.bytes)}</td></tr>`).join("");
     main.innerHTML = `
       <h2>缓存</h2>
       <div class="row" style="gap:16px;margin:10px 0">
         <div>已用 <b>${fmtSize(st.usedBytes)}</b> / ${fmtSize(st.limitBytes)}</div>
+        <div>水位 <b>${esc(st.watermark || "normal")}</b></div>
+        <div>策略 <b>${esc(st.policy || "hybrid")}</b></div>
         <div>条目 <b>${st.cachedFiles || 0}</b></div>
         <div>7 日命中率 <b>${(rate * 100).toFixed(1)}%</b></div>
       </div>
