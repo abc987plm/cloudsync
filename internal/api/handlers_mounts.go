@@ -12,6 +12,10 @@ import (
 	"github.com/cloudsync/drive/internal/model"
 )
 
+// defaultMountCacheLimit 是契约 POST /mounts 的 `cacheLimit` 默认值：
+// -1 = 跟随全局缓存上限（不是"上限为 0"，那会让挂载盘一个字节都缓存不了）。
+const defaultMountCacheLimit int64 = -1
+
 // mountsAPI 返回注入后端；未装配时返回 SYS_NOT_BUILT。
 func (s *Server) mountsAPI() (MountsAPI, error) {
 	if s == nil || s.opt.MountsAPI == nil {
@@ -76,6 +80,11 @@ func (s *Server) handleCreateMount(w http.ResponseWriter, r *http.Request) {
 	if req.AutoMount == nil {
 		autoMount := true
 		req.AutoMount = &autoMount
+	}
+	// 契约 default: -1 —— 省略 cacheLimit 表示"跟随全局上限"，不是"上限 0"。
+	if req.CacheLimit == nil {
+		inheritLimit := defaultMountCacheLimit
+		req.CacheLimit = &inheritLimit
 	}
 	row, err := api.Create(r.Context(), req)
 	if err != nil {

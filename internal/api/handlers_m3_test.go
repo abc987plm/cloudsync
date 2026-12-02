@@ -489,7 +489,7 @@ func TestM3Contract8ListMounts(t *testing.T) {
 func TestM3Contract9CreateMount(t *testing.T) {
 	h := newM3Harness(t)
 	// 只给契约要求的两项：accountId 由 cloudPath 第二段推导出来，cloudPath 落库为账号内相对路径。
-	h.assertOK(http.MethodPost, "/api/v1/mounts",
+	env := h.assertOK(http.MethodPost, "/api/v1/mounts",
 		map[string]any{"cloudPath": "/aliyun/acc1/docs", "driveLetter": "Y"}, http.StatusCreated)
 	if h.mnts.createdReq.AccountID != "acc1" {
 		t.Fatalf("从 cloudPath 推导的 accountId = %q，期望 acc1", h.mnts.createdReq.AccountID)
@@ -500,6 +500,15 @@ func TestM3Contract9CreateMount(t *testing.T) {
 	// 契约 default: true —— 省略 autoMount 必须落成 true（不是 bool 零值 false）。
 	if h.mnts.createdReq.AutoMount == nil || !*h.mnts.createdReq.AutoMount {
 		t.Fatalf("省略 autoMount 应归一为 true，实际 %v", h.mnts.createdReq.AutoMount)
+	}
+	// 契约 default: -1 —— 省略 cacheLimit 表示"跟随全局上限"，不是"上限 0"。
+	if h.mnts.createdReq.CacheLimit == nil || *h.mnts.createdReq.CacheLimit != -1 {
+		t.Fatalf("省略 cacheLimit 应归一为 -1（跟随全局），实际 %v", h.mnts.createdReq.CacheLimit)
+	}
+	// 响应 Mount 必须带契约的 cacheUsed（只读派生字段，适配器回填）。
+	raw, _ := json.Marshal(env.Data)
+	if !strings.Contains(string(raw), `"cacheUsed"`) {
+		t.Fatalf("201 响应缺契约字段 cacheUsed: %s", string(raw))
 	}
 	// 显式 false 必须原样保留（不能被"默认 true"覆盖）。
 	h.assertOK(http.MethodPost, "/api/v1/mounts",

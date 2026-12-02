@@ -140,6 +140,9 @@ type PinResult struct {
 //     用 bool 会让"客户端省略该字段"被存成 false，与契约正好相反。nil = 未提供 = true。
 //   - `fallbackLetters` 是 **array**（不是逗号分隔字符串）——DB 列存的是字符串，
 //     转换只在 app 适配器一处做（mount.CreateRequest 仍是 string）。
+//   - `cacheLimit` 用 `*int64`：契约 `default: -1`（-1 = 跟随全局上限）。
+//     用 int64 会让"省略该字段"被存成 0，而 0 会读成"缓存上限为零"，
+//     与契约默认值正好相反。
 type MountCreateReq struct {
 	AccountID       string   `json:"accountId"`
 	CloudPath       string   `json:"cloudPath"`
@@ -148,7 +151,7 @@ type MountCreateReq struct {
 	Mode            string   `json:"mode"`
 	AutoMount       *bool    `json:"autoMount"`
 	FallbackLetters []string `json:"fallbackLetters"`
-	CacheLimit      int64    `json:"cacheLimit"`
+	CacheLimit      *int64   `json:"cacheLimit"`
 }
 
 // MountPatchReq 是 PATCH /mounts/{id} 的请求面（nil 字段 = 不改）。

@@ -9,6 +9,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"strings"
 
 	"github.com/cloudsync/drive/internal/model"
 )
@@ -209,6 +210,49 @@ func (s *cacheEntryStore) SumBytesOnDisk(ctx context.Context) (int64, error) {
 	}
 	return sum.Int64, nil
 }
+
+// SumBytesByAccountPath 汇总某账号内某个相对路径子树的已缓存字节
+// （openapi `Mount.cacheUsed` 的数据源；口径见 store.CacheEntryStore 的接口注释）。
+//
+// 为什么必须 JOIN nodes：cache_entries 没有路径列，相对路径在 nodes.rel_path；
+// 挂载盘只声明「账号 + 账号内相对路径」，所以要按 nodes.rel_path 前缀收敛。
+//
+// node_id 为 NULL 的行（nodes 行被删，ON DELETE SET NULL）没有路径信息，
+// 前缀口径下**不计入**（只进账号根口径）——猜它属于哪个子树比少算更糟。
+func (s *cacheEntryStore) SumBytesByAccountPath(ctx context.Context, accountID, relPathPrefix string) (int64, error) {
+	if accountID == "" {
+		return 0, model.E(model.CodeParamInvalid, "汇总缓存占用需要 account_id")
+	}
+	prefix := strings.Trim(relPathPrefix, "/")
+	var sum sql.NullInt64
+	if prefix == "" {
+		if err := s.db.read.QueryRowContext(ctx,
+			`SELECT SUM(bytes_on_disk) FROM cache_entries
+			 WHERE account_id=? AND state IN ('cached','partial')`, accountID).Scan(&sum); err != nil {
+			return 0, model.Wrap(model.CodeStoreIO, err, "汇总账号缓存占用失败: %s", accountID)
+		}
+	} else {
+		// 前缀匹配：等于前缀本身（该目录节点）或以 "prefix/" 开头（其子树）。
+		// LIKE 必须带 ESCAPE：目录名里的 % / _ 不能当通配符（同 pins 双解码那类
+		// "路径里的特殊字符"缺陷，在存储层就先堵住）。
+		pattern := escapeLike(prefix) + "/%"
+		if err := s.db.read.QueryRowContext(ctx,
+			`SELECT SUM(ce.bytes_on_disk) FROM cache_entries ce
+			 JOIN nodes n ON n.id = ce.node_id
+			 WHERE ce.account_id=? AND ce.state IN ('cached','partial')
+			   AND (n.rel_path=? OR n.rel_path LIKE ? ESCAPE '\')`,
+			accountID, prefix, pattern).Scan(&sum); err != nil {
+			return 0, model.Wrap(model.CodeStoreIO, err, "汇总路径缓存占用失败: %s", relPathPrefix)
+		}
+	}
+	if !sum.Valid {
+		return 0, nil
+	}
+	return sum.Int64, nil
+}
+
+// escapeLike（见 nodes_extra.go:196）转义 LIKE 的 % _ \ 三个特殊字符，
+// 与本文件的前缀匹配共用同一实现——不要在第二处再写一遍。
 
 // Count 返回行数。
 func (s *cacheEntryStore) Count(ctx context.Context) (int64, error) {

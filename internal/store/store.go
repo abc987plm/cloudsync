@@ -493,6 +493,19 @@ type CacheEntryStore interface {
 	MarkVersionCorrupt(ctx context.Context, keyHash string, atMs int64) error
 	// SumBytesOnDisk 返回 SUM(bytes_on_disk) WHERE state IN ('cached','partial')。
 	SumBytesOnDisk(ctx context.Context) (int64, error)
+	// SumBytesByAccountPath 汇总**某账号内某个相对路径子树**的已缓存字节
+	// （openapi `Mount.cacheUsed` 的数据源）。
+	//
+	// 口径（三条都必须一致，否则 UI 上的数字与真实占用对不上）：
+	//   - 只统计 state IN ('cached','partial')：占位（uncached）没有本地内容、
+	//     corrupt 的内容不可用，都不算占用；与 SumBytesOnDisk 同口径。
+	//   - relPathPrefix == ""（账号根）→ 该账号**全部**条目；
+	//     否则只算 rel_path 等于该前缀或以 "prefix/" 开头的节点 —— 前缀匹配必须
+	//     转义 % _ \ 三个字符，否则目录名里的 % 会成为通配符（误把别的前缀算进来）。
+	//   - cache_entries.node_id 允许为 NULL（nodes 行被删时 ON DELETE SET NULL）：
+	//     这类行**没有路径信息**，无法判断是否落在子树内，因此只计入账号根口径，
+	//     绝不猜。代价是"子树合计"可能略小于"账号合计"，这是诚实的下界。
+	SumBytesByAccountPath(ctx context.Context, accountID, relPathPrefix string) (int64, error)
 	// Count 返回行数（自检）。
 	Count(ctx context.Context) (int64, error)
 	// Delete 删除一行（一致性校验发现损坏时用）。

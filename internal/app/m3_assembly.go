@@ -122,7 +122,7 @@ func buildM3Backends(ctx context.Context, in M3BuildInput) (*M3Backends, error) 
 	}
 	return &M3Backends{
 		CacheAPI:       NewCacheAPIAdapter(cm, hm, in.Store),
-		MountsAPI:      NewMountsAPIAdapter(&mountManagerAdapter{mgr: mm}),
+		MountsAPI:      NewMountsAPIAdapter(&mountManagerAdapter{mgr: mm, store: in.Store}),
 		CacheManager:   cm,
 		HydrateManager: hm,
 		MountManager:   mm,
@@ -176,7 +176,13 @@ func purgeMountCache(ctx context.Context, in M3BuildInput, cm *cache.Manager, m 
 
 // mountManagerAdapter 把 mount.Manager 的值类型转换成 api 层值类型。
 // mount 包不能 import api（分层），api 也不能 import mount，故适配放在 app。
-type mountManagerAdapter struct{ mgr *mount.Manager }
+//
+// store 只用于回填契约的只读派生字段 `Mount.cacheUsed`（按账号+相对路径汇总
+// cache_entries）；mount.Manager 不关心缓存占用，也不该被拖进缓存依赖。
+type mountManagerAdapter struct {
+	mgr   *mount.Manager
+	store store.Store
+}
 
 // List 实现 api.MountsAPI。
 func (a *mountManagerAdapter) List(ctx context.Context) ([]model.Mount, error) {
@@ -184,7 +190,36 @@ func (a *mountManagerAdapter) List(ctx context.Context) ([]model.Mount, error) {
 	if rows == nil {
 		rows = []model.Mount{}
 	}
-	return rows, err
+	if err != nil {
+		return rows, err
+	}
+	for i := range rows {
+		if err := a.decorateMountUsage(ctx, &rows[i]); err != nil {
+			return nil, err
+		}
+	}
+	return rows, nil
+}
+
+// decorateMountUsage 回填 `Mount.cacheUsed`（该挂载盘当前缓冲占用，字节）。
+//
+// 口径（与 store.CacheEntryStore.SumBytesByAccountPath 一致）：
+//   - 账号 ID 取挂载行本身，相对路径取挂载的 cloudPath；
+//   - cloudPath 为空 = 账号根 → 该账号全部条目；
+//   - 只统计 state IN ('cached','partial')；node_id 为 NULL 的孤儿行只进账号根口径。
+//
+// 读失败直接返回错误而不是填 0：宁可让用户看到 500（能被发现并重试），
+// 也不要让一个"占用 0 字节"的假数字出现在 UI 上被当成真的。
+func (a *mountManagerAdapter) decorateMountUsage(ctx context.Context, row *model.Mount) error {
+	if a == nil || row == nil || a.store == nil {
+		return nil
+	}
+	used, err := a.store.CacheEntries().SumBytesByAccountPath(ctx, row.AccountID, row.CloudRelPath)
+	if err != nil {
+		return err
+	}
+	row.CacheUsed = used
+	return nil
 }
 
 // Create 实现 api.MountsAPI。
@@ -194,12 +229,33 @@ func (a *mountManagerAdapter) List(ctx context.Context) ([]model.Mount, error) {
 // fallbackLettersCSV 一处做（Create 与 Patch 共用），不让 api 层知道存储格式，
 // 也不让 mount 包知道 wire 格式。
 func (a *mountManagerAdapter) Create(ctx context.Context, req api.MountCreateReq) (*model.Mount, error) {
-	return a.mgr.Create(ctx, mount.CreateRequest{
+	row, err := a.mgr.Create(ctx, mount.CreateRequest{
 		AccountID: req.AccountID, CloudRelPath: req.CloudPath,
 		DriveLetter: req.DriveLetter, VolumeLabel: req.VolumeLabel,
 		Mode: req.Mode, AutoMount: autoMountOrTrue(req.AutoMount),
-		FallbackLetters: fallbackLettersCSV(req.FallbackLetters), CacheLimit: req.CacheLimit,
+		FallbackLetters: fallbackLettersCSV(req.FallbackLetters),
+		CacheLimit:      cacheLimitOrDefault(req.CacheLimit),
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := a.decorateMountUsage(ctx, row); err != nil {
+		return nil, err
+	}
+	return row, nil
+}
+
+// defaultMountCacheLimit 是契约 `cacheLimit` 的默认值（-1 = 跟随全局上限）。
+// 与 api 层同名常量刻意各写一份：api 层是 wire 默认值，这里是"如果调用方没归一"的兜底，
+// 两处都指向同一个契约条款，值必须是 -1。
+const defaultMountCacheLimit int64 = -1
+
+// cacheLimitOrDefault 落地契约 `cacheLimit default: -1`（-1 = 跟随全局上限）。
+func cacheLimitOrDefault(p *int64) int64 {
+	if p == nil {
+		return defaultMountCacheLimit
+	}
+	return *p
 }
 
 // fallbackLettersCSV 把契约的数组折成 DB 列的逗号分隔串（唯一转换点）。
@@ -240,10 +296,17 @@ func (a *mountManagerAdapter) Patch(ctx context.Context, id string, req api.Moun
 		csv := fallbackLettersCSV(*req.FallbackLetters)
 		fallback = &csv
 	}
-	return a.mgr.Patch(ctx, id, mount.PatchRequest{
+	row, err := a.mgr.Patch(ctx, id, mount.PatchRequest{
 		DriveLetter: req.DriveLetter, VolumeLabel: req.VolumeLabel, Mode: req.Mode,
 		AutoMount: req.AutoMount, CacheLimit: req.CacheLimit, FallbackLetters: fallback,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := a.decorateMountUsage(ctx, row); err != nil {
+		return nil, err
+	}
+	return row, nil
 }
 
 // Delete 实现 api.MountsAPI。

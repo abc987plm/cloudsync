@@ -39,6 +39,11 @@ func (m MountMode) IsValid() bool { return m == MountModeRW || m == MountModeRO 
 //     契约的 **Mount 响应**没有这个字段（它只出现在 POST/PATCH **请求体**且是 array），
 //     所以用 `json:"-"`：内部必须持久化，对外不得多吐契约没声明的字段。
 //   - `lastOnlineAt` 是 Unix 毫秒（契约 `lastOnlineAt`，历史缺陷写成 `lastOnlineAtMs`）。
+//
+// CacheUsed 是**只读派生字段**（契约 `cacheUsed`）：没有对应 DB 列，由 API 适配器
+// 按「该挂载的账号 + 账号内相对路径」实时汇总 cache_entries 得到（口径见
+// store.CacheEntryStore.SumBytesByAccountPath）。写库时 store 只写自己的列清单，
+// 这个字段自然被忽略，所以它可以安全地挂在行结构上。
 type Mount struct {
 	ID              string     `json:"id"`
 	AccountID       string     `json:"accountId"`
@@ -49,6 +54,7 @@ type Mount struct {
 	AutoMount       bool       `json:"autoMount"`
 	FallbackLetters string     `json:"-"`
 	CacheLimit      int64      `json:"cacheLimit"`
+	CacheUsed       int64      `json:"cacheUsed"`
 	State           MountState `json:"state"`
 	ErrorCode       string     `json:"errorCode,omitempty"`
 	LastOnlineAt    int64      `json:"lastOnlineAt"`
