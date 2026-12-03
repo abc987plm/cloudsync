@@ -124,6 +124,25 @@ type t22Vol struct {
 
 func (v *t22Vol) root() string { return v.letter + ":\\" }
 
+// t22RepoDist 返回仓库根下 dist/ 的绝对路径，并确保目录存在。
+//
+// 不能直接用相对路径 "dist"：`go test` 的工作目录是**包目录**
+// （internal/fs/winfsp），相对路径会把曲线写进 internal/fs/winfsp/dist/，
+// 与文档里写的 dist/ 不是同一个地方（第一版就踩了这个，曲线跑到了包目录里）。
+func t22RepoDist(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatalf("定位当前源文件失败（runtime.Caller 返回 !ok），无法确定仓库根")
+	}
+	root := filepath.Clean(filepath.Join(filepath.Dir(file), "..", "..", ".."))
+	dir := filepath.Join(root, "dist")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("创建 %s 失败: %v", dir, err)
+	}
+	return dir
+}
+
 // TestT22_LongRun8Volumes 是 T-22 ⑦ 的 24h 句柄长稳验收。
 func TestT22_LongRun8Volumes(t *testing.T) {
 	if !IsAvailable() {
@@ -142,10 +161,7 @@ func TestT22_LongRun8Volumes(t *testing.T) {
 	}
 
 	// CSV 落盘：dist/ 已在 .gitignore 里，曲线数据不进版本库。
-	if err := os.MkdirAll("dist", 0o755); err != nil {
-		t.Fatalf("创建 dist 目录失败: %v", err)
-	}
-	csvPath := filepath.Join("dist",
+	csvPath := filepath.Join(t22RepoDist(t),
 		fmt.Sprintf("t22-7-handles-%s.csv", time.Now().Format("20060102-150405")))
 	f, err := os.Create(csvPath)
 	if err != nil {
