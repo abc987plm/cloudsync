@@ -1,4 +1,4 @@
-//go:build !windows || !cgo
+//go:build !windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // driveletter_other.go —— 非 Windows 的盘符桩：只认为 C: 存在，便于逻辑测试。

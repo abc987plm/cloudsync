@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // mount_windows.go —— Windows+cgo 下的真实宿主工厂与 WinFsp 安装探测。

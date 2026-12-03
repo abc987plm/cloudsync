@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // filehandle.go —— FUSE 句柄的最小运行态（M3 T-22）。

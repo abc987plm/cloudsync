@@ -1,7 +1,9 @@
-//go:build !windows || !cgo
+//go:build !windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// provider_nocgo.go —— 非 cgo 构建的 Provider 桩（保证 app 装配可编译）。
+// provider_nocgo.go —— 非 Windows 平台的 Provider 桩（保证 app 装配可编译）。
+// 文件名沿用历史：它原先的标签是 `!windows || !cgo`，第二十四轮放开 cgo 门后
+// Windows 在 CGO_ENABLED=0 下也有真实实现（provider.go），故收窄为 `!windows`。
 package winfsp
 
 import (

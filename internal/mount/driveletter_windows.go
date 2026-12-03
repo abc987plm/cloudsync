@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // driveletter_windows.go —— GetLogicalDrives 平台实现（M3 T-22）。

@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // provider.go —— fsapi.FsProvider 的 driver/cache/hydrate 背书实现（M3 T-22）。
@@ -13,15 +13,13 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/cloudsync/drive/internal/cache"
 	"github.com/cloudsync/drive/internal/driver"
 	"github.com/cloudsync/drive/internal/fsapi"
 	"github.com/cloudsync/drive/internal/hydrate"
 	"github.com/cloudsync/drive/internal/model"
-	"github.com/cloudsync/drive/internal/store"
 )
 
-// Provider 实现 fsapi.FsProvider（只在 windows&&cgo 构建）。
+// Provider 实现 fsapi.FsProvider（Windows 构建；不依赖 cgo）。
 type Provider struct {
 	opt ProviderOptions
 }

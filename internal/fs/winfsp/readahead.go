@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // readahead.go —— 顺序读预取窗口（M3 T-22，默认 1MB × 4 块）。

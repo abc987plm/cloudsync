@@ -1,17 +1,23 @@
-// Package winfsp 是 WinFsp 挂载层的**cgo 分区**入口。
+// Package winfsp 是 WinFsp 挂载层的平台分区入口（Windows）。
 //
-// 为什么单独一个包：WinFsp 绑定（cgofuse）必须 cgo，而项目的核心层
-// （model / store / transport / sync）禁止间接依赖任何 cgo 包，否则 CI 的
-// Linux runner 跑不了单测，用户机器也必须先装 MinGW 才能编译（SDD §3.2）。
+// 为什么单独一个包：WinFsp 绑定（cgofuse）与内核回调相关，而项目的核心层
+// （model / store / transport / sync）不依赖它，只需依赖中立的 fsapi.FsProvider。
+// 这样 CI 的 Linux runner 可以照常跑全部核心单测（SDD §3.2）。
 //
-// 本轮（T-01～T-04）构建环境没有 gcc，因此：
-//   - mount_cgo.go（//go:build windows && cgo）只留下接口与"未实现"占位，
-//     真正的 cgofuse 绑定在 M2/M3（T-28 起的挂载任务）落地；
-//   - mount_nocgo.go（//go:build !cgo）返回 model.ErrNotBuilt，
-//     让"当前构建不含挂载能力"成为一个可判定的、可展示给用户的状态，
-//     而不是编译失败或运行期空指针。
+// **cgo 不是分界线（第二十四轮修正）**：cgofuse v1.5.0 自带 `!cgo,windows` 变体
+// （host_nocgo_windows.go / fsop_nocgo_windows.go），纯 Go 走 WinFsp Launcher 服务
+// 加载 winfsp-x64.dll，因此本包在 CGO_ENABLED=0 下即可完整工作——不需要 gcc、
+// 不需要 WinFsp SDK 头文件（inc/fuse 只有 cgo 分支才要），也不产出第二个 exe。
+// 早前"必须 MinGW + 双产物"的结论是基于"cgofuse 必须 cgo"的错误假设，已作废。
 //
-// 这样同一份代码在 CGO_ENABLED=0 与 1 下都能编译，装好 MinGW 后直接切构建开关即可。
+// 现在的分区只按平台：
+//   - mount_cgo.go（//go:build windows）：真实 WinFsp 宿主（文件名沿用历史，
+//     与 cgo 无关），依赖缺失时通过 mount 包的注册表探测给出 SYS_WINFSP_MISSING；
+//   - mount_nocgo.go（//go:build !windows）：返回 model.ErrNotBuilt，
+//     让"当前平台不含挂载能力"成为一个可判定的状态，而不是编译失败或空指针。
+//
+// CGO_ENABLED 取 0 或 1 都能编译，且行为相同（都走 cgofuse 的 nocgo 变体，
+// 因为 cgo 变体要求 WinFsp SDK 头文件，而这条路径不再需要）。
 package winfsp
 
 import (

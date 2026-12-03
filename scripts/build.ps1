@@ -3,14 +3,21 @@
     CloudSync Drive 构建脚本（T-01）。
 
 .DESCRIPTION
-    默认以 CGO_ENABLED=0 构建（本机没有 MinGW）。所有版本信息通过 -ldflags -X 注入
+    以 CGO_ENABLED=0 构建，**不需要 C 编译器**。所有版本信息通过 -ldflags -X 注入
     internal/version 的四个变量。
+
+    WinFsp 盘符挂载在 CGO_ENABLED=0 下即可工作：cgofuse v1.5.0 自带
+    `!cgo,windows` 变体，纯 Go 经 WinFsp Launcher 服务加载 winfsp-x64.dll。
+    因此**不再需要 MinGW，也不再产出第二个 cloudsync-winfsp.exe**（第二十四轮实测）。
 
 .PARAMETER Version
     语义化版本号，默认 dev。
 
 .PARAMETER Cgo
-    1 表示走 cgo 构建（需 MinGW-w64）；默认 0。
+    1 表示走 cgo 构建；默认 0，也是唯一发布配置。
+    注意：cgo 构建反而需要 WinFsp SDK 头文件（`%ProgramFiles(x86)%\WinFsp\inc\fuse`，
+    安装 WinFsp 时须勾选 SDK 组件）与 MinGW-w64，而 !cgo 构建两者都不需要。
+    切到 1 前请确认这两个依赖在位，否则会编译失败。
 
 .PARAMETER LintOnly
     只做 gofmt 检查与 go vet。

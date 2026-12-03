@@ -1,7 +1,9 @@
-//go:build !windows || !cgo
+//go:build !windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// mount_other.go —— 非 Windows/cgo 构建的降级桩（覆盖 linux&&cgo，比 !cgo 更严）。
+// mount_other.go —— 非 Windows 平台的降级桩。
+// 原名语义是"非 Windows 或非 cgo"；第二十四轮放开 cgo 门后，Windows 在
+// CGO_ENABLED=0 下也走真实宿主（mount_windows.go），故收窄为 `!windows`。
 package mount
 
 import "github.com/cloudsync/drive/internal/model"

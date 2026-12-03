@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 package winfsp
 
@@ -9,11 +9,14 @@ import (
 	"github.com/cloudsync/drive/internal/model"
 )
 
-// 本文件是 **CGO_ENABLED=1 + MinGW** 构建下的挂载实现入口（M3 T-22）。
+// 本文件是 Windows 下的挂载实现入口（M3 T-22）。
 //
-// 依赖 github.com/winfsp/cgofuse@v1.5.0，仅 windows&&cgo 文件引用；
-// 默认 CGO_ENABLED=0 构建走 mount_nocgo.go → ErrNotBuilt。
-// 回调 panic 统一在 handlers.go 的 errc/errcFH 中兜成 -EIO。
+// 文件名里的 "cgo" 是历史遗留：它原本只在 `windows && cgo` 下编译，因为当时
+// 误判"cgofuse 必须 cgo"。第二十四轮实测证明 cgofuse v1.5.0 有完整的
+// `!cgo,windows` 变体，于是这里改成 `//go:build windows`——CGO_ENABLED 取 0 或 1
+// 都能编译，实际都走 nocgo 变体（cgo 变体反而要求 WinFsp SDK 的 inc/fuse 头文件）。
+// 依赖 github.com/winfsp/cgofuse@v1.5.0；回调 panic 统一在 handlers.go 的 errc/errcFH
+// 中兜成 -EIO。
 func init() {
 	IsAvailable = func() bool { return true }
 }

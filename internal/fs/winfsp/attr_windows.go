@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // attr_windows.go —— fsapi.Attr → fuse.Stat_t 的唯一转换点（M3 T-22）。

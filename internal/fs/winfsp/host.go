@@ -1,4 +1,4 @@
-//go:build windows && cgo
+//go:build windows
 
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // host.go —— cgofuse 宿主封装（M3 T-22）。
@@ -86,7 +86,9 @@ func (h *Host) DriveLetter() string { return h.opt.DriveLetter }
 
 // Mount 在后台启动 FUSE 循环；ctx 取消只表示调用方放弃等待，不卸载已启动的卷。
 func (h *Host) Mount(ctx context.Context) error {
-	mountpoint := h.DriveLetter() + ":\\"
+	// cgofuse 的挂载点必须写成 "Y:"，不能带尾反斜杠——传 "Y:\" 会被 WinFsp 判
+	// "invalid mount point" 而直接拒绝创建卷（第二十四轮实测）。
+	mountpoint := h.DriveLetter() + ":"
 	opts := []string{"-o", "uid=-1,gid=-1"}
 	if h.opt.VolumeLabel != "" {
 		opts = append(opts, "-o", "VolumeLabel="+h.opt.VolumeLabel)
