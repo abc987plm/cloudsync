@@ -510,6 +510,26 @@ type CacheEntryStore interface {
 	Count(ctx context.Context) (int64, error)
 	// Delete 删除一行（一致性校验发现损坏时用）。
 	Delete(ctx context.Context, keyHash string) error
+
+	// ListForVerify 按 id 键集分页列出「有本地内容」的条目，供 cache/verify 逐条校验：
+	// state IN ('cached','partial','pinning') AND open_handles=0，ORDER BY id ASC。
+	//
+	// 为什么用键集（id > afterID）而不是 OFFSET：校验是长跑作业，期间会有条目被
+	// 淘汰/新增；OFFSET 分页在翻页时会把行整体挪位，导致**漏扫或重扫**，而 id 键集
+	// 单调向前，永远不会回头也不会跳过未扫的行。
+	//
+	// total 只在 afterID==0 时返回满足条件的总行数（后续页返回 0）：ETA 需要总数，
+	// 但每页都跑一次 COUNT 等于把全表数 N 遍。
+	ListForVerify(ctx context.Context, afterID int64, limit int) (items []model.CacheEntry, total int64, err error)
+
+	// MarkCorruptDropped 把条目判为内容损坏并清空其数据面记账：
+	// state='corrupt', bytes_on_disk=0, block_count=0, block_bitmap=NULL, ref_count=0，
+	// 同事务把 sync_state 的 cache_state='uncached'、cached_bytes=0（与 MarkEvicted 同款清理）。
+	//
+	// 与 MarkVersionCorrupt 的区别：后者只做「版本失效」标记，内容仍占盘、ref_count 归零
+	// 交淘汰器回收；本方法用于 FR-47 校验发现**内容本身不可用**（文件缺失/截断/不可读）的场景，
+	// 磁盘内容随即被删，所以占用记账必须同时归零，否则 usedBytes 会永远虚高。
+	MarkCorruptDropped(ctx context.Context, keyHash string, atMs int64) error
 }
 
 // PinStore 是 placeholder_pin 表的读写接口（M3 T-21）。

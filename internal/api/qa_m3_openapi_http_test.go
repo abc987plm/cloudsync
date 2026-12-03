@@ -66,6 +66,12 @@ type m3qaCacheStub struct {
 	unpinFreed int64
 	// pinFailed 是 Pin 回报的失败路径（用于断言 failed[] 的项形状）。
 	pinFailed []string
+	// FR-47 校验作业三条的注入错误与调用记录。
+	verifyStartErr    error
+	verifyProgressErr error
+	verifyCancelErr   error
+	lastVerifyMode    string
+	lastJobID         string
 
 	evictCalls   int
 	unpinCalls   int
@@ -168,6 +174,33 @@ func (s *m3qaCacheStub) Unpin(_ context.Context, path string) (int64, error) {
 		return 0, s.unpinErr
 	}
 	return s.unpinFreed, nil
+}
+
+// ---- FR-47 校验作业三条（M5）----
+
+func (s *m3qaCacheStub) VerifyStart(_ context.Context, mode string) (*VerifyJobView, error) {
+	s.lastVerifyMode = mode
+	if s.verifyStartErr != nil {
+		return nil, s.verifyStartErr
+	}
+	return &VerifyJobView{JobID: "vf-1700000000000-1"}, nil
+}
+
+func (s *m3qaCacheStub) VerifyProgress(_ context.Context, jobID string) (*VerifyProgressView, error) {
+	s.lastJobID = jobID
+	if s.verifyProgressErr != nil {
+		return nil, s.verifyProgressErr
+	}
+	// 四个字段都给非零值：零值会让"字段在 wire 上丢了"看不出来。
+	return &VerifyProgressView{Phase: "running", Checked: 42, Inconsistent: 3, EtaMs: 1200}, nil
+}
+
+func (s *m3qaCacheStub) VerifyCancel(_ context.Context, jobID string) (*VerifyCancelView, error) {
+	s.lastJobID = jobID
+	if s.verifyCancelErr != nil {
+		return nil, s.verifyCancelErr
+	}
+	return &VerifyCancelView{JobID: jobID, Phase: "canceled", Checked: 7, Inconsistent: 2}, nil
 }
 
 // m3qaMountsStub 是 MountsAPI 的替身，并**真的维护一张配置表**：
@@ -1018,9 +1051,13 @@ func TestQA_M3_V2_NoSecondStatusSource(t *testing.T) {
 		if strings.Contains(s, "w.WriteHeader(") {
 			t.Fatalf("%s 直接调用了 w.WriteHeader（错误状态必须由 WriteError 取自 codeTable）", f)
 		}
-		// 允许的状态字面量只有 writeJSONStatus(201) 这一个成功码。
+		// 允许的状态字面量只有两个**成功**码：201（资源已创建）与 202（异步作业已受理）。
+		//
+		// 为什么 202 可以出现：它不是错误码、不出自 codeTable，而是契约直接声明的
+		// 成功响应（POST /cache/verify → 202；handlers_files.go / handlers_transfers.go
+		// 早已按同一口径写 202）。本断言要防的是"错误状态被手写"——4xx/5xx 一个都不许。
 		for _, tok := range m3StatusTokens(s) {
-			if tok != "http.StatusCreated" {
+			if tok != "http.StatusCreated" && tok != "http.StatusAccepted" {
 				t.Fatalf("%s 出现非成功状态字面量 %s（会产生第二状态源）", f, tok)
 			}
 		}

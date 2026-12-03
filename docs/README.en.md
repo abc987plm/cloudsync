@@ -130,7 +130,7 @@ On non-Windows platforms these fall back to XDG-style directories so CI can run 
 
 [`openapi.yaml`](openapi.yaml) is the single authoritative contract: 81 paths, 95 operations, and 50 schemas. The service listens on `127.0.0.1:5244` by default; `GET /system/info` returns version and commit information.
 
-The 5 operations still marked `M3 待实现` in the contract are not wired up yet (`POST /events/token`, the three `/cache/verify` operations, and `GET /audit`) and return a not-implemented response; check section 4 of [`开发进度.md`](../开发进度.md) before calling them. The 14 M3 cache/mount operations landed in engineering terms on 2026-12-02, but **real-machine acceptance has not been executed** (see the T-20~T-23 criteria table in section 15 of [`开发规格文档.md`](开发规格文档.md)).
+The 2 operations still marked `M3 待实现` in the contract are not wired up yet (`POST /events/token` and `GET /audit`) and return a not-implemented response; check section 4 of [`开发进度.md`](../开发进度.md) before calling them. The 14 M3 cache/mount operations landed in engineering terms on 2026-12-02 and the three `/cache/verify` operations (FR-47 integrity-check job) landed on 2026-12-03, but **real-machine acceptance has not been executed** (see the T-20~T-23 criteria table in section 15 of [`开发规格文档.md`](开发规格文档.md)).
 
 ---
 

@@ -5,7 +5,9 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,6 +28,32 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, v any) error {
 		return model.Wrap(model.CodeParamInvalid, err, "请求体不是合法 JSON")
 	}
 	return nil
+}
+
+// decodeOptionalJSON 解析「可选请求体」到 v，返回是否真的带了 body。
+//
+// 为什么需要它：decodeJSON 把空体判成 400（对 required 请求体是对的），但契约里
+// 有些端点的 requestBody **不是 required**（如 POST /cache/verify，缺省 mode=quick）。
+// 在那里照抄 decodeJSON 会把「按契约不带 body」判成参数非法。
+//
+// 判空口径是「去空白后长度为 0」，不是 ContentLength==0——chunked 请求的
+// ContentLength 是 -1，只认 ContentLength 会把带 body 的 chunked 请求当成没带、
+// 静默用默认值（用户发 mode=full 却跑了 quick）。
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, v any) (bool, error) {
+	if r.Body == nil {
+		return false, nil
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	if err != nil {
+		return false, model.Wrap(model.CodeParamInvalid, err, "读取请求体失败")
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false, nil
+	}
+	if err := json.Unmarshal(raw, v); err != nil {
+		return true, model.Wrap(model.CodeParamInvalid, err, "请求体不是合法 JSON")
+	}
+	return true, nil
 }
 
 // pathParam 取 URL 路径参数（Go 1.22 风格 {id}）。

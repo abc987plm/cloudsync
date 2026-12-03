@@ -35,5 +35,6 @@ var (
 		return err
 	}
 	openFileRead = os.Open
+	statFile     = os.Stat
 	absPath      = filepath.Abs
 )

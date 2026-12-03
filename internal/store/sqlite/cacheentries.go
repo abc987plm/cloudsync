@@ -254,6 +254,69 @@ func (s *cacheEntryStore) SumBytesByAccountPath(ctx context.Context, accountID, 
 // escapeLike（见 nodes_extra.go:196）转义 LIKE 的 % _ \ 三个特殊字符，
 // 与本文件的前缀匹配共用同一实现——不要在第二处再写一遍。
 
+// ListForVerify 按 id 键集分页列出「有本地内容」的条目（FR-47 校验作业的数据源）。
+//
+// 三条口径（改了就会漏扫或扫到不该动的行）：
+//   - state IN ('cached','partial','pinning')：只有这三态有本地文件可比；uncached
+//     本来就没内容、corrupt 已被判死，再校验一次只是浪费 I/O。
+//   - open_handles=0：正在被读的条目并发改 state 会打架，留给下一轮校验。
+//   - afterID 键集分页：见接口注释（OFFSET 会因并发增删而漏扫/重扫）。
+func (s *cacheEntryStore) ListForVerify(ctx context.Context, afterID int64, limit int) ([]model.CacheEntry, int64, error) {
+	if limit <= 0 || limit > 2000 {
+		limit = 500
+	}
+	var total int64
+	if afterID == 0 {
+		if err := s.db.read.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM cache_entries
+			 WHERE state IN ('cached','partial','pinning') AND open_handles=0`).Scan(&total); err != nil {
+			return nil, 0, model.Wrap(model.CodeStoreIO, err, "统计待校验缓存条目失败")
+		}
+	}
+	rows, err := s.db.read.QueryContext(ctx, `SELECT `+cacheEntryCols+` FROM cache_entries
+		WHERE id > ? AND state IN ('cached','partial','pinning') AND open_handles=0
+		ORDER BY id ASC LIMIT ?`, afterID, limit)
+	if err != nil {
+		return nil, total, model.Wrap(model.CodeStoreIO, err, "查询待校验缓存条目失败")
+	}
+	defer rows.Close()
+	out := make([]model.CacheEntry, 0, limit)
+	for rows.Next() {
+		e, scanErr := scanCacheEntry(rows)
+		if scanErr != nil {
+			return nil, total, scanErr
+		}
+		out = append(out, *e)
+	}
+	return out, total, rows.Err()
+}
+
+// MarkCorruptDropped 判死一条内容并同步清空记账（FR-47 校验的纠正动作）。
+func (s *cacheEntryStore) MarkCorruptDropped(ctx context.Context, keyHash string, atMs int64) error {
+	return s.db.wr.do(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		var nodeID sql.NullInt64
+		if err := tx.QueryRowContext(ctx,
+			`SELECT node_id FROM cache_entries WHERE key_hash=?`, keyHash).Scan(&nodeID); err != nil {
+			if err == sql.ErrNoRows {
+				return model.E(model.CodeStoreNotFound, "缓存条目不存在: %s", keyHash)
+			}
+			return model.Wrap(model.CodeStoreIO, err, "校验纠错前读取 node_id 失败")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE cache_entries SET
+			state='corrupt', bytes_on_disk=0, block_count=0, block_bitmap=NULL,
+			ref_count=0, open_handles=0, updated_at=? WHERE key_hash=?`, atMs, keyHash); err != nil {
+			return model.Wrap(model.CodeStoreIO, err, "标记缓存内容损坏失败")
+		}
+		if nodeID.Valid {
+			if _, err := tx.ExecContext(ctx, `UPDATE sync_state SET cache_state='uncached', cached_bytes=0, updated_at=?
+				WHERE node_id=?`, atMs, nodeID.Int64); err != nil {
+				return model.Wrap(model.CodeStoreIO, err, "清理 sync_state 缓存面失败")
+			}
+		}
+		return nil
+	})
+}
+
 // Count 返回行数。
 func (s *cacheEntryStore) Count(ctx context.Context) (int64, error) {
 	var n int64

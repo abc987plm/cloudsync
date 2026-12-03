@@ -24,13 +24,22 @@ type CacheAPIAdapter struct {
 	Cache    *cache.Manager
 	Hydrator *hydrate.Manager
 	Store    store.Store
+	Verifier *cache.Verifier
 	Now      func() int64
 }
 
 // NewCacheAPIAdapter 构造缓存 API 适配器。
+//
+// 校验器在这里一并构造：它需要的两样东西（条目存储 + 缓存布局）恰好都来自
+// 本适配器已有的依赖，不必让装配层再多传一个参数——多传一个参数就多一处
+// 「某个测试忘了传 → 校验一路 SYS_NOT_BUILT」的机会。
 func NewCacheAPIAdapter(cm *cache.Manager, hm *hydrate.Manager, st store.Store) *CacheAPIAdapter {
-	return &CacheAPIAdapter{Cache: cm, Hydrator: hm, Store: st,
+	a := &CacheAPIAdapter{Cache: cm, Hydrator: hm, Store: st,
 		Now: func() int64 { return time.Now().UnixMilli() }}
+	if cm != nil && st != nil {
+		a.Verifier = cache.NewVerifier(st.CacheEntries(), cm.Layout(), nil)
+	}
+	return a
 }
 
 func (a *CacheAPIAdapter) now() int64 {
@@ -241,6 +250,65 @@ func (a *CacheAPIAdapter) HydrateManager() *hydrate.Manager {
 		return nil
 	}
 	return a.Hydrator
+}
+
+// ---- FR-47 缓存完整性校验（M5）----
+//
+// 三个方法都只是把 api 值类型 ↔ cache.VerifySnapshot 互相搬运；校验逻辑本身
+// 全在 internal/cache/verify.go（限速、并发位、取消、纠正动作都在那里）。
+// 这里不做任何"顺手补点信息"的事：验证器算不出的东西 handler 也不该编。
+
+// VerifyStart 受理一次校验作业，返回 202 所需的 jobId。
+func (a *CacheAPIAdapter) VerifyStart(ctx context.Context, mode string) (*api.VerifyJobView, error) {
+	v, err := a.verifier()
+	if err != nil {
+		return nil, err
+	}
+	snap, err := v.Start(ctx, mode)
+	if err != nil {
+		return nil, err
+	}
+	return &api.VerifyJobView{JobID: snap.JobID}, nil
+}
+
+// VerifyProgress 返回作业进度（未知 jobId → 404）。
+func (a *CacheAPIAdapter) VerifyProgress(_ context.Context, jobID string) (*api.VerifyProgressView, error) {
+	v, err := a.verifier()
+	if err != nil {
+		return nil, err
+	}
+	snap, err := v.Progress(jobID)
+	if err != nil {
+		return nil, err
+	}
+	return &api.VerifyProgressView{
+		Phase: snap.Phase, Checked: snap.Checked,
+		Inconsistent: snap.Inconsistent, EtaMs: snap.EtaMs,
+	}, nil
+}
+
+// VerifyCancel 取消运行中的作业（已结束 → 409）。
+func (a *CacheAPIAdapter) VerifyCancel(_ context.Context, jobID string) (*api.VerifyCancelView, error) {
+	v, err := a.verifier()
+	if err != nil {
+		return nil, err
+	}
+	snap, err := v.Cancel(jobID)
+	if err != nil {
+		return nil, err
+	}
+	return &api.VerifyCancelView{
+		JobID: snap.JobID, Phase: snap.Phase,
+		Checked: snap.Checked, Inconsistent: snap.Inconsistent,
+	}, nil
+}
+
+// verifier 返回校验器；未装配缓存管理器（无 layout）时给可判定的 SYS_NOT_BUILT。
+func (a *CacheAPIAdapter) verifier() (*cache.Verifier, error) {
+	if a == nil || a.Verifier == nil {
+		return nil, model.ErrNotBuilt.WithMsg("缓存校验器未装配")
+	}
+	return a.Verifier, nil
 }
 
 // requestForPath 把虚拟路径解析成回源请求。

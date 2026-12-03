@@ -4088,7 +4088,11 @@ paths:
       tags: [cache]
       summary: 启动缓存完整性校验
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-03，M5 校验作业）**
+
+        `mode` 缺省 `quick`（**不带请求体也等价于 `quick`**——本 requestBody 不是 required）。
+        同时只允许一个校验作业：已有作业在跑时返回 409 `SYS_BUSY`。
+        作业为进程内状态，**进程重启后 jobId 失效**（GET 返回 404），重跑即可。
       requestBody:
         content:
           application/json:
@@ -4118,7 +4122,11 @@ paths:
       tags: [cache]
       summary: 校验进度
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-03，M5 校验作业）**
+
+        `phase` 取值 `running` | `done` | `failed` | `canceled`（维持 string，未加 schema 枚举）；
+        `etaMs` 是预估剩余毫秒，`0` 表示未知或作业已结束。
+        未知 `jobId` → 404。
       responses:
         "200":
           description: OK
@@ -4140,11 +4148,12 @@ paths:
       tags: [cache]
       summary: 取消校验任务（【评审 P0-03 整改】FR-47「校验可取消」+ UI-8 取消按钮）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-03，M5 校验作业）**
 
         取消运行中的校验作业：停止扫描、释放句柄、把已发现的 `inconsistent` 结果**保留**
         （不丢弃已完成的纠正动作），作业状态转 `canceled`。
         作业已结束（done/failed/canceled）时返回 409 `SYS_INVALID_STATE`。
+        响应里的 `checked`/`inconsistent` 是**取消那一刻**的计数，之后再 GET 也不会变。
       responses:
         "200":
           description: OK

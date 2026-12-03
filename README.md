@@ -130,7 +130,7 @@ dist\cloudsync.exe --log-console
 
 以 [`docs/openapi.yaml`](docs/openapi.yaml) 为唯一权威契约：81 个 path、95 个 operation、50 个 schema。服务默认监听 `127.0.0.1:5244`，`GET /system/info` 可读取版本与提交信息。
 
-契约中标注 `M3 待实现` 的 5 个操作尚未接通（`POST /events/token` + `/cache/verify` 三条 + `GET /audit`），调用会返回未实现响应；调用前请对照 `开发进度.md` 第 4 节的待实现清单。M3 缓存与挂载的 14 条操作已于 2026-12-02 工程落地，但**真机验收未执行**（见 `开发规格文档.md` §15 的 T-20~T-23 判据表）。
+契约中标注 `M3 待实现` 的 2 个操作尚未接通（`POST /events/token` + `GET /audit`），调用会返回未实现响应；调用前请对照 `开发进度.md` 第 4 节的待实现清单。M3 缓存与挂载的 14 条操作已于 2026-12-02 工程落地、`/cache/verify` 三条（FR-47 完整性校验作业）于 2026-12-03 落地，但**真机验收未执行**（见 `开发规格文档.md` §15 的 T-20~T-23 判据表）。
 
 ---
 

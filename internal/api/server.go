@@ -179,6 +179,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST "+prefix+"/cache/release", s.handleCacheRelease)
 	mux.HandleFunc("POST "+prefix+"/cache/pins", s.handleCachePins)
 	mux.HandleFunc("DELETE "+prefix+"/cache/pins/{path}", s.handleCacheUnpin)
+	// FR-47 校验作业三条（M5）：POST 受理 202 → GET 轮询 → DELETE 取消。
+	mux.HandleFunc("POST "+prefix+"/cache/verify", s.handleCacheVerifyStart)
+	mux.HandleFunc("GET "+prefix+"/cache/verify/{jobId}", s.handleCacheVerifyProgress)
+	mux.HandleFunc("DELETE "+prefix+"/cache/verify/{jobId}", s.handleCacheVerifyCancel)
 	// M3 挂载七端点（契约 8~14）：/mounts/letters 是字面量段，优先于 {mountId}。
 	mux.HandleFunc("GET "+prefix+"/mounts", s.handleListMounts)
 	mux.HandleFunc("POST "+prefix+"/mounts", s.handleCreateMount)

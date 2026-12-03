@@ -338,3 +338,108 @@ func (s *Server) handleCacheUnpin(w http.ResponseWriter, r *http.Request) {
 	}
 	WriteOK(w, r, map[string]int64{"removed": removed})
 }
+
+// cacheVerifyReq 是 POST /cache/verify 的请求体。
+//
+// 契约里 `mode` 有 enum [quick, full] + default quick，且 **requestBody 不是 required**：
+// 不带 body 必须等价于 quick，不能因为空体判 400（见 decodeOptionalJSON 的注释）。
+// 大小写不做兼容：`Full` 一律 400，避免"看起来生效其实跑的是默认值"。
+type cacheVerifyReq struct {
+	Mode string `json:"mode"`
+}
+
+// 校验模式 token（与 openapi `mode` 枚举同字面量）。
+const (
+	verifyModeQuick = "quick"
+	verifyModeFull  = "full"
+)
+
+// normalizeVerifyMode 做 wire 层枚举校验并把缺省值补成 quick。
+//
+// 为什么在 handler 也校验一次（后端 cache.Verifier 里还有一份）：这一层负责的是
+// **契约违约的拒绝**（客户端发了枚举外的值 → 400，且请求不会触及任何存储），
+// 后端那一份是防"有人绕过 HTTP 直接调 Verifier"。两处都不许删。
+func normalizeVerifyMode(mode string) (string, error) {
+	switch mode {
+	case "":
+		return verifyModeQuick, nil
+	case verifyModeQuick, verifyModeFull:
+		return mode, nil
+	default:
+		return "", model.E(model.CodeParamInvalid, "mode 只能是 quick 或 full，收到 %q", mode)
+	}
+}
+
+// handleCacheVerifyStart 实现 POST /cache/verify（FR-47 校验作业受理）。
+//
+// 返回 **202** 而不是 200：校验是异步长跑作业，202 才是"已受理、结果稍后取"的
+// 语义（客户端据此去轮询 GET）。错误面：400 mode 非法 / 409 SYS_BUSY 已有作业。
+func (s *Server) handleCacheVerifyStart(w http.ResponseWriter, r *http.Request) {
+	api, err := s.cacheAPI()
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	var req cacheVerifyReq
+	if _, err := decodeOptionalJSON(w, r, &req); err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	mode, err := normalizeVerifyMode(req.Mode)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	view, err := api.VerifyStart(r.Context(), mode)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	writeJSONStatus(w, r, http.StatusAccepted, view)
+}
+
+// handleCacheVerifyProgress 实现 GET /cache/verify/{jobId}（轮询进度）。
+//
+// jobId 不做任何解码：它是服务端生成的 `vf-<毫秒>-<序号>`，没有需要还原的转义。
+// 未知 jobId → 404（契约错误列写的是 CLOUD_NOT_FOUND，客户端按码分支）。
+func (s *Server) handleCacheVerifyProgress(w http.ResponseWriter, r *http.Request) {
+	api, err := s.cacheAPI()
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	jobID := strings.TrimSpace(pathParam(r, "jobId"))
+	if jobID == "" {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "缺少 jobId 路径参数"))
+		return
+	}
+	view, err := api.VerifyProgress(r.Context(), jobID)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, view)
+}
+
+// handleCacheVerifyCancel 实现 DELETE /cache/verify/{jobId}（FR-47「校验可取消」）。
+//
+// 已结束的作业不能取消（409 SYS_INVALID_STATE）——"取消一个跑完的作业"如果返回 200，
+// UI 会把 done 显示成 canceled，用户就再也看不到"查完了、发现 3 个坏条"这个结论了。
+func (s *Server) handleCacheVerifyCancel(w http.ResponseWriter, r *http.Request) {
+	api, err := s.cacheAPI()
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	jobID := strings.TrimSpace(pathParam(r, "jobId"))
+	if jobID == "" {
+		WriteError(w, r, model.E(model.CodeParamInvalid, "缺少 jobId 路径参数"))
+		return
+	}
+	view, err := api.VerifyCancel(r.Context(), jobID)
+	if err != nil {
+		WriteError(w, r, err)
+		return
+	}
+	WriteOK(w, r, view)
+}

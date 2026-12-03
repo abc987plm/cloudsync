@@ -34,6 +34,12 @@ type fakeCacheAPI struct {
 	releaseErr  error
 	pinErr      error
 	unpinErr    error
+	// FR-47 校验作业三条的注入错误与调用记录。
+	verifyStartErr    error
+	verifyProgressErr error
+	verifyCancelErr   error
+	lastVerifyMode    string
+	lastJobID         string
 	preview     *EvictPreview
 	lastScope   string
 	lastValue   string
@@ -128,6 +134,32 @@ func (f *fakeCacheAPI) Unpin(_ context.Context, path string) (int64, error) {
 		return 0, f.unpinErr
 	}
 	return 10, nil
+}
+
+// ---- FR-47 校验作业三条（M5）----
+
+func (f *fakeCacheAPI) VerifyStart(_ context.Context, mode string) (*VerifyJobView, error) {
+	f.lastVerifyMode = mode
+	if f.verifyStartErr != nil {
+		return nil, f.verifyStartErr
+	}
+	return &VerifyJobView{JobID: "vf-test-1"}, nil
+}
+
+func (f *fakeCacheAPI) VerifyProgress(_ context.Context, jobID string) (*VerifyProgressView, error) {
+	f.lastJobID = jobID
+	if f.verifyProgressErr != nil {
+		return nil, f.verifyProgressErr
+	}
+	return &VerifyProgressView{Phase: "running", Checked: 5, Inconsistent: 1, EtaMs: 100}, nil
+}
+
+func (f *fakeCacheAPI) VerifyCancel(_ context.Context, jobID string) (*VerifyCancelView, error) {
+	f.lastJobID = jobID
+	if f.verifyCancelErr != nil {
+		return nil, f.verifyCancelErr
+	}
+	return &VerifyCancelView{JobID: jobID, Phase: "canceled", Checked: 3, Inconsistent: 1}, nil
 }
 
 type fakeMountsAPI struct {

@@ -179,6 +179,34 @@ type LetterView struct {
 	Available []string `json:"available"`
 }
 
+// VerifyJobView 是 POST /cache/verify 的 202 data：`{jobId}`。
+type VerifyJobView struct {
+	JobID string `json:"jobId"`
+}
+
+// VerifyProgressView 是 GET /cache/verify/{jobId} 的 data。
+//
+// **只发契约声明的四个字段**：`phase` 是自由字符串（实现给
+// running/done/failed/canceled），`etaMs` 是预估剩余毫秒（0 = 未知或已结束）。
+// 内部还有 total/mode 等诊断字段，但契约没声明——多发的字段就是客户端
+// 不该依赖的第二份契约。
+type VerifyProgressView struct {
+	Phase        string `json:"phase"`
+	Checked      int64  `json:"checked"`
+	Inconsistent int64  `json:"inconsistent"`
+	EtaMs        int64  `json:"etaMs"`
+}
+
+// VerifyCancelView 是 DELETE /cache/verify/{jobId} 的 data：`{jobId, phase, checked, inconsistent}`。
+// phase 恒为 canceled（契约 enum [canceled]）；checked/inconsistent 是**取消那一刻**的计数，
+// 已发现的损坏条目与其纠正动作全部保留（契约明确要求不丢弃）。
+type VerifyCancelView struct {
+	JobID        string `json:"jobId"`
+	Phase        string `json:"phase"`
+	Checked      int64  `json:"checked"`
+	Inconsistent int64  `json:"inconsistent"`
+}
+
 // CacheAPI 是 T-23 handlers_cache 的后端窄接口。
 type CacheAPI interface {
 	Status(ctx context.Context) (*CacheStatus, error)
@@ -190,6 +218,11 @@ type CacheAPI interface {
 	Release(ctx context.Context, paths []string) (*ReleaseResult, error)
 	Pin(ctx context.Context, paths []string, expireAtMs int64) (*PinResult, error)
 	Unpin(ctx context.Context, path string) (int64, error)
+
+	// 校验作业三条（M5 / FR-47）：POST 受理（202）、GET 轮询、DELETE 取消。
+	VerifyStart(ctx context.Context, mode string) (*VerifyJobView, error)
+	VerifyProgress(ctx context.Context, jobID string) (*VerifyProgressView, error)
+	VerifyCancel(ctx context.Context, jobID string) (*VerifyCancelView, error)
 }
 
 // MountsAPI 是 T-23 handlers_mounts 的后端窄接口。
