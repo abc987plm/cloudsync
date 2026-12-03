@@ -30,7 +30,7 @@ Status markers: **[Implemented]** engineering closed with test anchors · **[Par
 | Dual placeholder implementation | [Implemented] | Native CfAPI + L1 fallback, runtime adaptation on cold start |
 | Transfer engine | [Partial] | Queue, upload, download, and resumable transfer present; chunk planner / standalone gate not split out |
 | Long-running stability | [Planned] | Only a 1-hour proportional smoke test so far; 72-hour run not executed |
-| WinFsp drive letter mounting | [Partial] | `internal/mount` built (engineering complete); needs the `cloudsync-winfsp.exe` dual artifact plus WinFsp installed — real-machine acceptance not executed |
+| WinFsp drive letter mounting | [Partial] | Mounting works in the single `CGO_ENABLED=0` binary (no MinGW needed); mount / readdir / unmount / 8 concurrent volumes pass automated checks — Explorer presentation and 24h stability still need a real-machine window |
 | Cache / mount HTTP APIs | [Implemented] | All 14 contract operations (`/cache/*` ×7 + `/mounts/*` ×7) wired up |
 | Auto-start / four-state tray / Shell badge | [Planned] | Config fields reserved; Windows-side implementation not landed |
 | Weiyun / S3 drivers | [Planned] | Not integrated |
