@@ -150,3 +150,123 @@ func runNode(t *testing.T, name, harness string) {
 		t.Fatalf("%s 未正常完成: %s", name, out)
 	}
 }
+
+// --- startSSE / connectSSE 的并发与令牌探测（真缺陷回归） ---
+
+// sseBlock 截取 index.html 中整段 SSE 建连逻辑（自包含：变量声明 + 全部函数）。
+func sseBlock(t *testing.T, html string) string {
+	t.Helper()
+	return extractJS(t, html, "let sse = null, sseStarting = false", "\nasync function cancelTransfer")
+}
+
+// TestStartSSESingleConnection 锁住缺陷：`sse` 判空在 await 之前 → 并发两次调用
+// 会各签一张票、各建一条 EventSource，前一条失去引用永不 close（白占服务端 4 个名额之一）。
+func TestStartSSESingleConnection(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	blk := sseBlock(t, mustReadIndex(t))
+	harness := `
+const API = "/api/v1";
+let pollTimer = null;
+const applyEvent = () => {};
+const loadTransfers = () => Promise.resolve();
+const showToast = (m) => { globalThis.__toast = m; };
+
+let created = 0, closed = 0, apiCalls = 0, urls = [];
+class FakeES {
+  constructor(u) { created++; urls.push(u); }
+  close() { closed++; }
+  addEventListener() {}
+}
+globalThis.EventSource = FakeES;
+
+let pending = [];
+const api = () => { apiCalls++; return new Promise((res) => { pending.push(res); }); };
+
+` + blk + `
+
+startSSE();
+startSSE();          // 第二次必须被 sseStarting 挡掉
+pending.forEach(function (res) { res({ streamToken: "t1", expiresAt: 1, ipBound: true }); });
+setTimeout(function () {
+  if (created !== 1) { console.error("并发 startSSE 建了 " + created + " 条 EventSource（应为 1）；多出的那条失去引用永不 close，白占服务端 4 个名额之一"); process.exit(1); }
+  if (apiCalls !== 1) { console.error("并发 startSSE 触发了 " + apiCalls + " 次签票（应为 1）"); process.exit(1); }
+  if (closed !== 0) { console.error("不该有连接被关闭: " + closed); process.exit(1); }
+  if (urls[0].indexOf("?streamToken=t1") < 0) { console.error("建连 URL 未带票: " + urls[0]); process.exit(1); }
+  console.log("OK");
+  process.exit(0);
+}, 20);
+`
+	runNode(t, "start_sse_single.js", harness)
+}
+
+// TestStartSSETicket401NoConnect 锁住缺陷后半：TOKEN 缺失/失效时签票 401，
+// 必须**不建**一条必然 401 的事件流，并把准确提示交给用户。
+func TestStartSSETicket401NoConnect(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	blk := sseBlock(t, mustReadIndex(t))
+	harness := `
+const API = "/api/v1";
+let pollTimer = null;
+const applyEvent = () => {};
+const loadTransfers = () => Promise.resolve();
+const showToast = (m) => { globalThis.__toast = m; };
+
+let created = 0, closed = 0;
+class FakeES { constructor() { created++; } close() { closed++; } addEventListener() {} }
+globalThis.EventSource = FakeES;
+
+const authErr = Object.assign(new Error("请用带 #token= 的地址打开"), { authFailed: true });
+const api = () => Promise.reject(authErr);
+
+` + blk + `
+
+startSSE();
+setTimeout(function () {
+  if (created !== 0) { console.error("签票失败却仍建了 EventSource（必然 401 的连接）: " + created); process.exit(1); }
+  if (globalThis.__toast !== authErr.message) { console.error("未给出令牌缺失提示: " + globalThis.__toast); process.exit(1); }
+  clearInterval(pollTimer);
+  console.log("OK");
+  process.exit(0);
+}, 20);
+`
+	runNode(t, "start_sse_401.js", harness)
+}
+
+// TestStartSSEStopDuringTicket 覆盖另一个泄漏出口：签票期间切走页签（stopSSE），
+// 票回来后不得再建连（否则连接无人持有、永不 close）。
+func TestStartSSEStopDuringTicket(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	blk := sseBlock(t, mustReadIndex(t))
+	harness := `
+const API = "/api/v1";
+let pollTimer = null;
+const applyEvent = () => {};
+const loadTransfers = () => Promise.resolve();
+const showToast = (m) => { globalThis.__toast = m; };
+
+let created = 0, closed = 0;
+class FakeES { constructor() { created++; } close() { closed++; } addEventListener() {} }
+globalThis.EventSource = FakeES;
+
+let resolveTicket = null;
+const api = () => new Promise((res) => { resolveTicket = res; });
+
+` + blk + `
+
+startSSE();
+stopSSE();                                  // 签票期间切走页签
+resolveTicket({ streamToken: "t1", expiresAt: 1, ipBound: true });
+setTimeout(function () {
+  if (created !== 0) { console.error("stopSSE 后仍建了 EventSource（泄漏）: " + created); process.exit(1); }
+  console.log("OK");
+  process.exit(0);
+}, 20);
+`
+	runNode(t, "start_sse_stop.js", harness)
+}

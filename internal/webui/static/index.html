@@ -640,12 +640,11 @@ function renderTransfers() {
     </div>`;
 }
 /* ---------- 传输事件（SSE 实时推送，断线自动降级为轮询） ---------- */
-let sse = null;
 // 根据 SSE 事件增量更新本地任务列表；若本地无该任务且列表为全量加载，则补一次全量拉取。
 function applyEvent(ev) {
   if (!ev || !ev.taskId) return;
   const idx = state.transfers.findIndex(t => t.id === ev.taskId);
-  if (idx < 0) { loadTransfers(); return; }
+  if (idx < 0) { loadTransfers().catch(() => {}); return; }
   const t = { ...state.transfers[idx] };
   if (ev.kind === "started" || ev.kind === "progress") {
     t.state = "running";
@@ -661,44 +660,72 @@ function applyEvent(ev) {
   state.transfers[idx] = t;
   renderTransfers();
 }
+let sse = null, sseStarting = false, sseWanted = false;
 let sseRetry = 0, sseRetryTimer = null;
+const SSE_MAX_RETRY = 3;
 
-function sseFallbackPoll() {
-  stopSSE();
-  if (pollTimer === null) { loadTransfers(); pollTimer = setInterval(loadTransfers, 2000); }
+/* closeStream 只关这条连接，不动"是否还想要流"的意图（onerror 重试要用）。 */
+function closeStream() {
+  if (sse) { sse.close(); sse = null; }
+  clearTimeout(sseRetryTimer); sseRetryTimer = null;
 }
 
-/* 建 SSE 连接：访问令牌模式下先 POST /events/token 换一次性票（票 30s 有效、单次使用），
-   再拼 ?streamToken= 建连。EventSource 无法自定义请求头，所以票只能走 query。 */
-async function startSSE() {
-  if (typeof EventSource === "undefined" || sse) return; // 老浏览器直接走轮询
+/* stopSSE 表示"用户/页面不再需要流"：关连接 + 清意图 + 清重试。切页签时调用。 */
+function stopSSE() { sseWanted = false; sseStarting = false; closeStream(); }
+
+/* 请求建立 SSE：幂等。已在签票或已连上就直接返回，避免并发建出两条 EventSource
+   （后一条会覆盖 sse 变量，前一条失去引用后永不 close，白占服务端 4 个名额之一）。 */
+function startSSE() {
+  if (typeof EventSource === "undefined") return; // 老浏览器直接走轮询
+  if (sse || sseStarting) return;
+  sseWanted = true;
+  sseRetry = 0;
+  connectSSE();
+}
+
+/* 真正建连：**不论本地有没有 TOKEN 都先向服务端要票**。
+   未启用访问令牌 → 空令牌（q 留空，无令牌建连，开发期形态）；
+   启用 → 真票；TOKEN 缺失/失效 → 这里 401 抛出，能给出准确提示，
+   而不是先建一条必然 401 的事件流再去 onerror 里猜原因。 */
+async function connectSSE() {
+  if (sseStarting || sse) return;
+  sseStarting = true;
   let q = "";
-  if (TOKEN) {
-    try {
-      const t = await api("POST", "/events/token");
-      if (!t || !t.streamToken) { sseFallbackPoll(); return; } // 服务端未启用令牌：不该发生
-      q = "?streamToken=" + encodeURIComponent(t.streamToken);
-    } catch (e) {
-      // 签票都失败：别建一个必然 401 的连接，直接降级轮询。
-      sseFallbackPoll();
-      return;
-    }
+  try {
+    const t = await api("POST", "/events/token");
+    if (t && t.streamToken) q = "?streamToken=" + encodeURIComponent(t.streamToken);
+  } catch (e) {
+    sseStarting = false;
+    if (sseWanted) sseFallbackPoll(e);
+    return;
   }
+  sseStarting = false;
+  if (!sseWanted) return; // 签票期间被 stopSSE/切页签叫停：不建连，否则又是泄漏
   sse = new EventSource(API + "/events" + q);
   sse.onopen = () => { sseRetry = 0; clearInterval(pollTimer); pollTimer = null; };
   sse.onmessage = (e) => { try { applyEvent(JSON.parse(e.data)); } catch (_) { /* 忽略坏帧 */ } };
-  sse.addEventListener("resync", () => { loadTransfers(); }); // 服务端丢过事件：全量重拉一次
+  sse.addEventListener("resync", () => { loadTransfers().catch(() => {}); }); // 服务端丢过事件：全量重拉一次
   sse.onerror = () => {
     // EventSource 的 onerror 拿不到 HTTP 状态码；它自己会重连，但重连用的是**同一个已作废的票**
     // （票单次使用），所以必须先 close 掉、重签、再新建。
-    stopSSE();
-    if (sseRetry >= 3) { sseFallbackPoll(); return; } // 连续失败：降级轮询，别无限重签
+    closeStream();
+    if (!sseWanted) return;
+    if (sseRetry >= SSE_MAX_RETRY) { sseFallbackPoll(null); return; } // 连续失败：降级轮询，别无限重签
     sseRetry++;
-    clearTimeout(sseRetryTimer);
-    sseRetryTimer = setTimeout(startSSE, 500 * sseRetry);
+    sseRetryTimer = setTimeout(() => { if (sseWanted) connectSSE(); }, 500 * sseRetry);
   };
 }
-function stopSSE() { if (sse) { sse.close(); sse = null; } clearTimeout(sseRetryTimer); sseRetryTimer = null; }
+
+/* 降级到 2s 轮询。err 带 authFailed 时给用户看得懂的提示（否则页面会静默半死）。 */
+function sseFallbackPoll(err) {
+  sseWanted = false;
+  closeStream();
+  if (pollTimer === null) {
+    loadTransfers().catch(() => {});
+    pollTimer = setInterval(() => { loadTransfers().catch(() => {}); }, 2000);
+  }
+  if (err && err.authFailed) showToast(err.message);
+}
 
 async function cancelTransfer(id) {
   try { await api("POST", "/transfers/" + id + "/cancel"); await loadTransfers(); } catch (e) { alert(e.message); }
@@ -911,7 +938,7 @@ function showTab(tab) {
   if (tab === "accounts") { loadAccounts(); }
   if (tab === "drivers") { loadDrivers(true); }
   if (tab === "sync") { loadSyncRoots(); }
-  if (tab === "transfers") { loadTransfers(); startSSE(); if (pollTimer === null) pollTimer = setInterval(loadTransfers, 2000); }
+  if (tab === "transfers") { loadTransfers().catch(() => {}); startSSE(); if (pollTimer === null) pollTimer = setInterval(() => { loadTransfers().catch(() => {}); }, 2000); }
   if (tab === "about") { loadAbout(); }
 }
 function showToast(msg) {

@@ -30,7 +30,8 @@ func TestSSETokenFrontendWiring(t *testing.T) {
 		"history.replaceState",      // 令牌不留在地址栏/历史
 		"sessionStorage",            // 令牌只活在本页签
 		"absorbToken",
-		"async function startSSE()",
+		"async function connectSSE()", // 签票是异步的（startSSE 本体保持同步，防止并发建连）
+		"sseStarting",                 // 并发闸门：签票期间重复 startSSE 必须被挡掉
 	} {
 		if !strings.Contains(s, must) {
 			t.Fatalf("index.html 缺少令牌面接线: %s", must)
