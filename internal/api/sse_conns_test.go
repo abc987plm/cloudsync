@@ -215,3 +215,82 @@ func TestSSEConnUnregisterByIDNotTail(t *testing.T) {
 	s.unregisterSSEConn(idB)  // 被挤掉的旧连接异步退出，再摘一次必须安全
 	s.unregisterSSEConn(9999) // 未知 id 也必须安全
 }
+
+// TestSSEConnEvictedFrame 覆盖「被挤掉的连接要收到 `event: evicted`」：
+//   - 只有被挤掉的那条收到（2~5 不得收到，否则前端会集体转轮询）；
+//   - 该帧之后不再有任何事件数据（收尾即刻返回，前端也不会把后面的帧当成有效推送）；
+//   - **父 ctx 取消（真断网/关页签）时不得写这一帧**：写也收不到，且语义错。
+//
+// 最后一条正是 `r.Context().Err() == nil` 那个判断的守护点：父 ctx 取消时
+// 派生 ctx 与请求 ctx 的 Done 同时就绪，select 随机选，只有判断能保证不写。
+func TestSSEConnEvictedFrame(t *testing.T) {
+	s, _ := newLeanServer(t, nil) // 未启用访问令牌：免签票
+	h := s.Handler()
+
+	conns := make([]*sseConnHandle, 0, sseMaxConns+1)
+	for i := 0; i < sseMaxConns+1; i++ {
+		conns = append(conns, openSSEConn(t, h, "/api/v1/events"))
+	}
+	oldest, rest := conns[0], conns[1:]
+	if !oldest.waitClosed(2 * time.Second) {
+		t.Fatalf("第 1 条连接未被挤出（上限 %d 未生效）", sseMaxConns)
+	}
+
+	// 被挤掉之后再发一条事件：幸存者必须收到，被挤掉的那条不应再有数据。
+	s.svc.PublishEvent(transport.Event{Kind: transport.EventStarted, TaskID: "after-evict"})
+	for i, c := range rest {
+		if !c.waitBody("after-evict", 2*time.Second) {
+			t.Fatalf("第 %d 条连接没收到事件: %q", i+2, c.rec.body())
+		}
+	}
+
+	body := oldest.rec.body()
+	idx := strings.Index(body, "event: evicted")
+	if idx < 0 {
+		t.Fatalf("被挤掉的连接没收到 event: evicted: %q", body)
+	}
+	// evicted 帧必须自带 data（只有 event: 没有 data: 的帧浏览器不派发），且之后没有任何帧。
+	if tail := body[idx:]; tail != "event: evicted\ndata: {}\n\n" {
+		t.Fatalf("evicted 帧之后出现了多余数据: %q", tail)
+	}
+	for i, c := range rest {
+		if strings.Contains(c.rec.body(), "evicted") {
+			t.Fatalf("第 %d 条连接不该收到 evicted 帧（只有被挤掉的旧连接才该收到）", i+2)
+		}
+	}
+
+	// 父 ctx 取消（真断网/关页签）：不得写 evicted。
+	//
+	// 用"请求进来之前就已取消"的 ctx 来构造，而不是连上后再 cancel：
+	// 后者的子 ctx 取消可能走 context 的兜底 goroutine，两个 Done 未必同时就绪，
+	// 用例会变成"偶尔才撞上"的碰运气测试。父 ctx 在入口就取消时，子 ctx 是
+	// 同步取消的（propagateCancel 的首个 select 直接 child.cancel），两个 Done
+	// 一定同时就绪，select 随机选 —— 只有 `r.Context().Err() == nil` 能挡住写入。
+	for i := 0; i < 30; i++ {
+		body := openSSEPrecancelled(t, h, "/api/v1/events")
+		if strings.Contains(body, "evicted") {
+			t.Fatalf("第 %d 次：父 ctx 已取消（真断流）仍写了 evicted 帧，前端收不到、语义也错: %q", i, body)
+		}
+	}
+}
+
+// openSSEPrecancelled 发一个"父 ctx 进来就是取消状态"的请求（模拟建流前客户端已断开），
+// 返回该连接收到的全部字节。
+func openSSEPrecancelled(t *testing.T, h http.Handler, target string) string {
+	t.Helper()
+	rec := newConnRecorder()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 首个 select 会把子 ctx 同步取消
+	req := httptest.NewRequest(http.MethodGet, target, nil).WithContext(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ServeHTTP(rec, req)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("父 ctx 已取消的连接未退出（handler 没在 ctx.Done 上收尾？）")
+	}
+	return rec.body()
+}

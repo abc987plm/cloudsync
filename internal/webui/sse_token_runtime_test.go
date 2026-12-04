@@ -270,3 +270,159 @@ setTimeout(function () {
 `
 	runNode(t, "start_sse_stop.js", harness)
 }
+
+// --- 连接生命周期：evicted 帧、重连对账、重试阈值、票代次、401 不轮询 ---
+
+// ssePrelude 是所有 SSE 建连用例共用的桩环境（EventSource / api / 列表 / 提示）。
+const ssePrelude = `
+const API = "/api/v1";
+let pollTimer = null;
+let loadCalls = 0;
+let created = 0, apiCalls = 0, lastES = null;
+const urls = [];
+const applyEvent = () => {};
+const loadTransfers = () => { loadCalls++; return Promise.resolve(); };
+const showToast = (m) => { globalThis.__toast = m; };
+class FakeES {
+  constructor(u) { created++; urls.push(u); this.url = u; this.listeners = {}; lastES = this; }
+  close() { this.closed = true; }
+  addEventListener(n, f) { this.listeners[n] = f; }
+}
+globalThis.EventSource = FakeES;
+let api = () => Promise.resolve({ streamToken: "t1" });
+async function flush() { for (let i = 0; i < 6; i++) await Promise.resolve(); }
+function fail(msg) { console.error(msg); process.exit(1); }
+`
+
+// runSSEHarness 拼出"桩 + 截取的真实实现 + 用例体"，交给 node 真执行。
+func runSSEHarness(t *testing.T, name, body string) {
+	t.Helper()
+	runNode(t, name, ssePrelude+sseBlock(t, mustReadIndex(t))+"\n"+body)
+}
+
+// TestSSEEvictedSwitchesToPoll 覆盖：收到 `event: evicted`（被并发上限挤掉，
+// 不是网络故障）必须转轮询——继续重连只会再踢别人，形成每 500ms 一次的互踢。
+func TestSSEEvictedSwitchesToPoll(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "sse_evicted.js", `
+(async function () {
+  startSSE();
+  await flush();
+  if (!lastES) fail("未建连");
+  if (typeof lastES.listeners["evicted"] !== "function") fail("未注册 evicted 监听器");
+  lastES.listeners["evicted"]();
+  if (pollTimer === null) fail("收到 event: evicted 后未转轮询（会继续重连互踢）");
+  if (sse !== null) fail("收到 event: evicted 后连接未关闭");
+  clearInterval(pollTimer);
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}
+
+// TestSSEOnOpenResyncs 覆盖：连接（重）建成功后必须全量拉一次列表——
+// 断线/被踢的空窗里丢掉的 done/failed 只有列表接口知道。
+func TestSSEOnOpenResyncs(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "sse_onopen.js", `
+(async function () {
+  startSSE();
+  await flush();
+  if (!lastES) fail("未建连");
+  if (loadCalls !== 0) fail("建连阶段不该拉列表（基线应为 0），实际 " + loadCalls);
+  lastES.onopen();
+  await flush();
+  if (loadCalls < 1) fail("onopen 未做全量对账（loadTransfers 调用 0 次）：空窗期丢的 done/failed 无人兜底");
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}
+
+// TestSSERetryNotResetByOnOpen 覆盖"连上又被踢"的形态：onopen 不得清零重试计数。
+//
+// 不能靠内省读变量（那会把实现细节写死），改用行为断言：每轮「onopen → onerror →
+// 跑掉重试定时器」，正确实现下第 4 次 onerror 必然降级轮询；若 onopen 清零，
+// 计数永远停在 1，10 轮也不会降级。定时器用假实现手动驱动，不真等 500ms×3。
+func TestSSERetryNotResetByOnOpen(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "sse_retry.js", `
+let timerSeq = 0;
+const timers = new Map();
+globalThis.setTimeout = function (fn) { const id = ++timerSeq; timers.set(id, fn); return id; };
+globalThis.clearTimeout = function (id) { timers.delete(id); };
+function runNextTimer() {
+  const it = timers.entries().next();
+  if (it.done) return false;
+  timers.delete(it.value[0]);
+  it.value[1]();
+  return true;
+}
+(async function () {
+  startSSE();
+  await flush();
+  if (!lastES) fail("未建连");
+  let rounds = 0;
+  while (pollTimer === null && rounds < 10) {
+    rounds++;
+    lastES.onopen();   // 曾经连上：不得清零重试计数
+    lastES.onerror();
+    if (runNextTimer()) await flush();
+  }
+  if (pollTimer === null) fail("连续 onerror " + rounds + " 轮仍未降级轮询：onopen 把重试计数清零了");
+  clearInterval(pollTimer);
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}
+
+// TestSSEStopDuringTicketSingleConn 覆盖第二个泄漏出口：签票期间 stopSSE 再 startSSE，
+// 第一代那张票回来时不得再建连（否则两条都建、前者失去引用永不 close）。
+func TestSSEStopDuringTicketSingleConn(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "sse_epoch.js", `
+const pending = [];
+api = function () { apiCalls++; return new Promise(function (res) { pending.push({ res: res, n: apiCalls }); }); };
+// 按发起顺序解析两张票。注：这里断言的重点是**用哪张票**——去掉票代次判断后，
+// 第一代（已被 stopSSE 作废）的那条会抢先建连，第二代反而因为 sse 已被占而放弃，
+// 于是"最终连接用的是上一代的票"，这正是代次要防的错配。
+function resolveAll() { pending.forEach(function (p) { p.res({ streamToken: "t" + p.n }); }); }
+(async function () {
+  startSSE();
+  stopSSE();
+  startSSE();
+  if (apiCalls !== 2) fail("应发起两次签票（第一代已作废），实际 " + apiCalls);
+  resolveAll();
+  await flush();
+  if (created !== 1) fail("stopSSE→startSSE 建了 " + created + " 条 EventSource（应为 1，多出的那条永久泄漏）: " + JSON.stringify(urls));
+  if (urls[0].indexOf("streamToken=t2") < 0) fail("建连用的不是第二代票: " + urls[0]);
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}
+
+// TestSSEAuthFailedNoPoll 覆盖：令牌缺失/失效时不得启动 2s 轮询——
+// 那只会每 2 秒发一个必然 401 的请求，永久持续，用户却只看到一次 toast。
+func TestSSEAuthFailedNoPoll(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "sse_authfail.js", `
+const authErr = Object.assign(new Error("请用带 #token= 的地址打开"), { authFailed: true });
+api = function () { return Promise.reject(authErr); };
+(async function () {
+  startSSE();
+  await flush();
+  if (created !== 0) fail("签票 401 却仍建了 EventSource");
+  if (globalThis.__toast !== authErr.message) fail("未给出令牌缺失提示: " + globalThis.__toast);
+  if (pollTimer !== null) { clearInterval(pollTimer); fail("401 后启动了必然每 2s 失败的轮询"); }
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}

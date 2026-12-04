@@ -661,6 +661,10 @@ function applyEvent(ev) {
   renderTransfers();
 }
 let sse = null, sseStarting = false, sseWanted = false;
+/* 票代次：每轮"签票→建连"属于某一代，stopSSE 递增即宣告所有在途签票作废。
+   光靠 sseWanted 不够——stopSSE 之后立刻 startSSE 会把 sseWanted 重新置 true，
+   上一代那张票回来时也会看到 true，于是两条都建连、sse 被后者覆盖、前者永久泄漏。 */
+let sseEpoch = 0;
 let sseRetry = 0, sseRetryTimer = null;
 const SSE_MAX_RETRY = 3;
 
@@ -670,8 +674,8 @@ function closeStream() {
   clearTimeout(sseRetryTimer); sseRetryTimer = null;
 }
 
-/* stopSSE 表示"用户/页面不再需要流"：关连接 + 清意图 + 清重试。切页签时调用。 */
-function stopSSE() { sseWanted = false; sseStarting = false; closeStream(); }
+/* stopSSE 表示"用户/页面不再需要流"：关连接 + 清意图 + 作废在途签票 + 清重试。切页签时调用。 */
+function stopSSE() { sseWanted = false; sseStarting = false; sseEpoch++; closeStream(); }
 
 /* 请求建立 SSE：幂等。已在签票或已连上就直接返回，避免并发建出两条 EventSource
    （后一条会覆盖 sse 变量，前一条失去引用后永不 close，白占服务端 4 个名额之一）。 */
@@ -688,23 +692,36 @@ function startSSE() {
    启用 → 真票；TOKEN 缺失/失效 → 这里 401 抛出，能给出准确提示，
    而不是先建一条必然 401 的事件流再去 onerror 里猜原因。 */
 async function connectSSE() {
-  if (sseStarting || sse) return;
+  if (sse) return;
+  const myEpoch = sseEpoch;
   sseStarting = true;
   let q = "";
   try {
     const t = await api("POST", "/events/token");
     if (t && t.streamToken) q = "?streamToken=" + encodeURIComponent(t.streamToken);
   } catch (e) {
-    sseStarting = false;
-    if (sseWanted) sseFallbackPoll(e);
+    if (myEpoch === sseEpoch) { sseStarting = false; if (sseWanted) sseFallbackPoll(e); }
     return;
   }
+  // 这一代已作废（被 stopSSE 或新一轮取代）：不建连，也**不碰 sseStarting**
+  // ——否则会把新一代刚设的 sseStarting 清掉。这一句必须在 sseStarting = false 之前。
+  if (myEpoch !== sseEpoch) return;
   sseStarting = false;
-  if (!sseWanted) return; // 签票期间被 stopSSE/切页签叫停：不建连，否则又是泄漏
+  if (!sseWanted || sse) return;
   sse = new EventSource(API + "/events" + q);
-  sse.onopen = () => { sseRetry = 0; clearInterval(pollTimer); pollTimer = null; };
+  sse.onopen = () => {
+    // （重）连成功即全量对账一次：断线/被踢的空窗期里丢掉的 done/failed 只有列表接口知道。
+    // 这一步是 SSE「断线恢复」的通用要求，与并发上限无关——任何断流重连都该做。
+    // 注意这里**不重置 sseRetry**：连上又被踢的形态下，重置会让重试阈值永远失效。
+    loadTransfers().catch(() => {});
+    clearInterval(pollTimer); pollTimer = null;
+  };
   sse.onmessage = (e) => { try { applyEvent(JSON.parse(e.data)); } catch (_) { /* 忽略坏帧 */ } };
   sse.addEventListener("resync", () => { loadTransfers().catch(() => {}); }); // 服务端丢过事件：全量重拉一次
+  sse.addEventListener("evicted", () => {
+    // 被并发上限挤掉（不是网络故障）：重连只会再踢别人，直接转轮询分工。
+    sseFallbackPoll(null);
+  });
   sse.onerror = () => {
     // EventSource 的 onerror 拿不到 HTTP 状态码；它自己会重连，但重连用的是**同一个已作废的票**
     // （票单次使用），所以必须先 close 掉、重签、再新建。
@@ -720,11 +737,13 @@ async function connectSSE() {
 function sseFallbackPoll(err) {
   sseWanted = false;
   closeStream();
+  // 令牌缺失/失效时轮询也只会 401（已给过 toast）：不要启动一个必然失败的 2s 定时器。
+  // 用户修好令牌（带 #token= 重开）后，切到传输页会重新走 startSSE。
+  if (err && err.authFailed) { showToast(err.message); return; }
   if (pollTimer === null) {
     loadTransfers().catch(() => {});
     pollTimer = setInterval(() => { loadTransfers().catch(() => {}); }, 2000);
   }
-  if (err && err.authFailed) showToast(err.message);
 }
 
 async function cancelTransfer(id) {

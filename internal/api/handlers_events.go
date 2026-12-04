@@ -114,7 +114,19 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		select {
 		case <-ctx.Done():
-			return // 被新连接挤掉的旧连接：立刻收尾（defer 会注销登记与订阅）
+			// 派生 ctx 只在我们被新连接挤掉时取消（父 ctx 取消走下面的 case）。
+			// 必须显式告知前端"这不是网络故障"：否则它会以为断流、500ms 后重连，
+			// 再挤掉别人 —— 5 个以上页签常开时会形成每 500ms 一次的互踢循环，永不终止。
+			// 同时这帧也是"你可能错过了事件"的信号，前端据此降级轮询做全量对账。
+			//
+			// `r.Context().Err() == nil` 不能省：父 ctx 取消时两个 case 都可能就绪，
+			// select 随机选，会往一条已经断开的连接写帧（写失败无害，但语义错——
+			// 而且前端此时根本收不到，等于白写）。
+			if r.Context().Err() == nil {
+				fmt.Fprint(w, "event: evicted\ndata: {}\n\n")
+				flusher.Flush()
+			}
+			return // 立刻收尾（defer 会注销登记与订阅）
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
