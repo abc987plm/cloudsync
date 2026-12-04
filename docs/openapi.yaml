@@ -315,6 +315,34 @@ info:
       **破坏性**的，但那种客户端**本来就取不到数据**（响应里根本没有 `items` 键），
       且 1.x 未发布、无实际受影响客户端——故性质是**更正而非破坏**。
 
+      **第三十轮回写（2026-12-05，契约最后两条实现：M4 `POST /events/token` + M5 `GET /audit`；
+      代码 `081b061` / `a4b03f3` / `2875825`）**：
+      实测 `paths` 81 / `operations` 95 不变，`schemas` 50 不变（本轮未新增 schema）。
+      计数变化：`已实现` **91 → 93**、`M3 待实现` **2 → 0**、`等价实现` 2（不变）
+      ——**契约首次达到「93 可达 + 2 等价 = 95」，零待实现**。
+      ①**`/events/token` 转已实现**，并把三条此前没写进契约的实测口径写清：**启用访问令牌时
+      才签发**（未启用 = 空令牌 + `ipBound=false` + `expiresAt=0`，此时 `/events` 也不校验该参数）；
+      令牌表是**进程内、上限 64 条、按签发序淘汰最旧**（一次性令牌下与 LRU 等价，无需记录访问序）；
+      日志**只打前 6 字符**，且**短于 6 字符的令牌只打一半**——拒绝日志里的令牌是调用方提供的
+      任意串（`?streamToken=abc`），长度不受服务端控制（QA 实测旧实现对 6 字符令牌整串落日志，
+      违反 SDD §12.3.1 / NFR-61，已修）。
+      ②**`/events` 的 `streamToken` 从「规划中」改为「已实现·启用时必填」**：401 描述从
+      「预留、当前不返回」改为四类失败（缺失 / 已被淘汰 / 已过期 / 已使用 / 绑定不符）
+      **且明确「连接不建立」**（响应是 JSON，不是 `text/event-stream`）。
+      ③**`StreamToken.ipBound` 原文「恒为 true」是错的，已更正**为「启用时 true、未启用时 false」：
+      未启用模式返回的是空令牌，声称"已绑定"等于谎报。
+      ④**`/audit` 转已实现**，并补两处契约缺口：**400 响应**（原契约只声明 200，而坏游标 /
+      `from>to` / 负数实际返回 400）与 **`limit` 参数**（复用 `Limit` 组件，默认 100、上限 1000——
+      原契约给了 `cursor` 却漏了 `limit`，分页端点不给页大小没法用）。同时写清
+      **排序 `at DESC, id DESC`**（同一毫秒多条必须靠 id 定序）、游标是 `(at,id)` 复合键的
+      **不透明串**（坏游标 400，绝不静默回首页）、`action` 精确匹配且**不校验值域**、
+      `from`/`to` 是 **Unix 毫秒闭区间**、`items[]` **只有 5 个字段**（不返回恒为
+      `local_user` / 回环地址的 `actor`/`ip`）、**覆盖面仅限 8 类 action**（上传/建目录/改名/
+      移动/复制不埋点）、批量删除「一条用户动作一行 + `ok`/`failed` 真实计数」、
+      `settings.update` **只记键名不记值**、埋点是 **best-effort**（写失败不影响主操作）。
+      ⑤**图例计数段同步更正**：原「74 / 2 / 19（第二十二轮实测）」自第二十二轮后再未刷新，
+      累计少算了第二十四~二十九轮的 17 条；现为「**93 / 2 / 0（第三十轮脚本实测）**」。
+
     - **1.2.0**：ADR-04 改判为「代码复用 + 整体 AGPL-3.0」（用户决定 D1），ADR-05 降级为
       「单进程内置 + 编译期裁剪」，OneDrive 移出 MVP（D3，P0 由 5 驱动降为 4）。
       **删除 3 个 path / 3 个操作**：`/drivers/{driveId}/install`（sidecar 安装语义消失）、
@@ -387,16 +415,19 @@ info:
 
     **计数（脚本实测，勿口算；`python .workbuddy/check_coverage.py` 可复现）**：
     `paths` **81** / `operations` **95** / `schemas` **50**；
-    其中**已实现（无标记 + 显式已实现标记）74**、**`等价实现` 2**（`POST /downloads` →
+    其中**已实现（无标记 + 显式已实现标记）93**、**`等价实现` 2**（`POST /downloads` →
     `POST /transfers`、`POST /uploads` → `POST /files/upload`）、
-    **`M3 待实现` 19**。等式：**74 + 2 + 19 = 95 = operation 总数**（第二十二轮实测）。
+    **`M3 待实现` 0**。等式：**93 + 2 + 0 = 95 = operation 总数**（第三十轮实测）。
+    ⚠️ 本段旧数字「74 / 2 / 19」标注为第二十二轮实测，此后未随第二十四~二十九轮刷新，
+    **累计少算 17 条**；以本条为准，可用 `python .workbuddy/check_coverage.py` 复核。
 
-    **剩下 19 条 M3 操作全部「能力确实未实现」**（不再是「未达安全要求」——files 组的
-    批量删除确认流已在第二十二轮落地），契约保留不删：删契约等于悄悄砍掉 SRS 已承诺的能力。
-    其中 `POST /uploads` 与 `POST /downloads` 两条**能力已可用**（经另一条已实现端点，
-    `/uploads` 还带性能代价），故标「等价实现」、不计入 M3。
+    **`M3 待实现` 已清零（2026-12-05）**：最后两条 `POST /events/token`（M4）与 `GET /audit`
+    （M5）落地后，95 个操作里已实现 93、等价实现 2，**没有任何"契约承诺了但调不通"的操作**。
+    仍保留「等价实现」的两条是 `POST /uploads` 与 `POST /downloads`：**能力已可用**（经
+    `POST /files/upload` / `POST /transfers`，`/uploads` 还带性能代价），形状不实现，
+    故不计入 M3、也不改标。
 
-    **逐条的里程碑、前置条件与排期状态见 SDD §12.2.1「契约 M3 待实现清单」（19 条）**。
+    **逐条的里程碑、前置条件与排期状态见 SDD §12.2.1「契约 M3 待实现清单」（现 0 条，清单已清空）**。
     这张映射表是**唯一**回答「某条 M3 什么时候能用上」的地方：本文件的标记只说明
     「现在调不通」，不携带排期；标记会随代码推进而过期（第十九轮就发生过一次——
     `/drivers/{driveId}/capabilities` 打完 M3 的同一批里被实现），因此**判断能不能调
@@ -696,8 +727,17 @@ paths:
           in: query
           required: false
           description: |
-            **规划中，M1 未实现**（SDD §12.3.1：30s 有效、单次使用、绑定 IP+UA 哈希）。
-            由 `POST /events/token` 签发；该支持列入后续任务，当前版本服务端不校验本参数。
+            **一次性令牌**（M4，2026-12-05 已实现；SDD §12.3.1 全部规则生效）。
+            由 `POST /events/token` 签发：**TTL 30 秒、单次使用、绑定签发时的客户端 IP + User-Agent 哈希**。
+
+            **启用访问令牌时必填**（`config.accessToken` 非空）：缺失/过期/已使用/绑定不符
+            一律 **401 `AUTH_SSE_TOKEN_INVALID`，且连接不建立**（不是先 200 再断流）。
+            校验通过即作废，连接存续期间不再校验。
+
+            **未启用访问令牌时忽略该参数**（开发期便利，SDD §12.3.1 明文的例外）：
+            此时 `POST /events/token` 返回空令牌、本参数传不传都能建连。
+            `EventSource` 自动重连会复用旧 URL，第二次必得 401——**前端必须实现
+            「401 → 重新签发 → 新建 EventSource」**，否则断线后永不恢复（T-17 验收项）。
           schema: { type: string }
         - name: topics
           in: query
@@ -720,22 +760,37 @@ paths:
                   `detail`（人类可读补充）、`at`（Unix 毫秒）。
         "401":
           description: |
-            `AUTH_SSE_TOKEN_INVALID`：**预留**——`streamToken` 查询参数鉴权（后续任务）生效后启用；
-            M1 当前版本不返回本状态。
+            `AUTH_SSE_TOKEN_INVALID`：**仅启用访问令牌时**出现。`streamToken` 缺失 / 不在表内
+            （未签发或已被 64 条上限淘汰）/ 已过期（>30s）/ 已使用（一次性）/ 与签发时的
+            IP+UA 绑定不符，任一成立即返回，**且不建立 SSE 流**（响应是 JSON，不是
+            `text/event-stream`）。message 会区分这四类（前端据「已使用」判重签即可）。
 
   /events/token:
     post:
       tags: [events]
-      summary: 签发 SSE 一次性令牌（【评审 P1-01 整改】；**后续任务实现，M1 未含**）
+      summary: 签发 SSE 一次性令牌（【评审 P1-01 整改】）
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-05，M4；代码 `081b061`）**
 
-        SSE 连接建立前的票据申请端点。**需要正常的 `X-CSD-Token` 鉴权**（与其它端点一致）。
-        返回的 `streamToken` 仅可用于 `GET /events?streamToken=`，30 秒有效、单次使用、
-        绑定客户端 IP + User-Agent 哈希。前端每次（重）连接前都必须重新申请。
+        SSE 连接建立前的票据申请端点。**需要正常的 `X-CSD-Token` 鉴权 + `X-CSD-Request: 1`**
+        （与其它 mutating 端点一致——刻意**不**加入 `/events` 的豁免：否则本机任意进程都能
+        自己签一张票，豁免就白做了）。返回的 `streamToken` 仅可用于
+        `GET /events?streamToken=`，**30 秒有效、单次使用、绑定签发时的客户端 IP + UA 哈希**。
+        前端每次（重）连接前都必须重新申请。
+
+        **未启用访问令牌时（`config.accessToken` 为空）**：端点仍可调用，但**不签发也不存储**，
+        直接返回 `{streamToken: "", expiresAt: 0, ipBound: false}`；此时 `/events` 也不校验
+        该参数（开发期便利，SDD §12.3.1 明文的例外）。
+
+        **令牌表是进程内内存态**：上限 64 条、超限按**签发顺序淘汰最旧**（一次性令牌下与
+        LRU 等价，无需记录访问序），进程重启即全部失效。**不进响应、不进日志全串**：
+        服务端日志只打印前 6 个字符（NFR-61 脱敏；短于 6 字符的令牌只打印一半，
+        因为拒绝日志里的令牌是调用方提供的任意串，长度不受服务端控制）。
       responses:
         "200":
-          description: OK
+          description: |
+            OK。`data` 为 `StreamToken`。启用访问令牌时 `ipBound=true`；
+            未启用时为空令牌 + `ipBound=false` + `expiresAt=0`。
           content:
             application/json:
               schema:
@@ -4434,18 +4489,44 @@ paths:
       tags: [settings]
       summary: 用户操作审计
       description: |
-        **实现状态：M3 待实现**
+        **实现状态：已实现（2026-12-05，M5；代码 `081b061`）**
+
+        **排序固定 `at DESC, id DESC`**（最新在前）：同一毫秒可能落多条（一次批量操作会写多类
+        审计），只按 `at` 排的游标必然漏行或重复行，故游标是 `(at, id)` 复合键。
+
+        **`cursor` 是不透明串**，实现形态为 `"<at>|<id>"`（上一页最后一行的值），**调用方不得
+        解析或构造**；坏游标（`abc` / `1` / `1|` / `1|2|3` / `-1|5`）一律 **400 `PARAM_INVALID`**，
+        **不会**静默回到首页（那会让分页看起来死循环）。`nextCursor` 为空串 = 没有下一页。
+
+        **`action` 精确匹配、不校验值域**：未知值返回空列表而不是 400（筛选框残留值不该
+        变成请求失败）。**`from`/`to` 是 Unix 毫秒闭区间**（与全项目时间口径一致，不是秒）；
+        `0`/缺省 = 不限；`from > to` 或负数 → **400 `PARAM_INVALID`**。
+
+        **`items[]` 只有 5 个字段**（`id/action/target/detail/at`）：本机单用户场景下
+        `actor` 恒为 `local_user`、`ip` 恒为回环地址，返回它们只会让调用方误以为存在多用户语义。
+        空结果必须是 `[]`（不是 `null`）。
+
+        **覆盖面（重要，别把它当"全量操作日志"）**：只埋 `account.create` / `account.delete` /
+        `account.reauth` / `sync.unbind` / `file.delete` / `settings.update` / `mount.create` /
+        `mount.delete` 八类（DDL 的 `action` 取值域）。上传/建目录/改名/移动/复制**不埋点**；
+        批量删除**一条用户动作 = 一行**（`n` 是提交数、`ok`/`failed` 是真实结果，`sample` ≤5 条、
+        detail 截到 512 字节）；`settings.update` **只记键名、绝不记值**（可能含凭据）。
+        埋点是 **best-effort**：写审计失败只记 `api.audit.write_failed` 警告，**不影响主操作**。
       parameters:
         - name: action
           in: query
+          description: 动作精确匹配（如 `file.delete`）；缺省 = 不限；未知值返回空列表
           schema: { type: string }
         - name: from
           in: query
+          description: 起始时间（**Unix 毫秒**，闭区间，含边界）；0 或省略 = 不限
           schema: { type: integer, format: int64 }
         - name: to
           in: query
+          description: 结束时间（**Unix 毫秒**，闭区间，含边界）；0 或省略 = 不限
           schema: { type: integer, format: int64 }
         - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
       responses:
         "200":
           description: OK
@@ -4461,6 +4542,7 @@ paths:
                         properties:
                           items:
                             type: array
+                            description: 审计条目，按 `at DESC, id DESC`；无结果时为 `[]`（不是 null）
                             items:
                               type: object
                               properties:
@@ -4470,6 +4552,7 @@ paths:
                                 detail: { type: string }
                                 at: { type: integer, format: int64 }
                           nextCursor: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
 
   /proxy/test:
     get:
@@ -5080,13 +5163,25 @@ components:
     StreamToken:
       type: object
       description: |
-        `POST /events/token` 的响应。30 秒有效、单次使用、绑定客户端 IP+UA 哈希。
+        `POST /events/token` 的响应。启用访问令牌时：30 秒有效、单次使用、绑定客户端 IP+UA 哈希。
         前端每次（重）连接 SSE 前重新申请；服务端日志只记录令牌前 6 位。
+        **未启用访问令牌时**返回空令牌（`streamToken=""`、`expiresAt=0`、`ipBound=false`）——
+        此时 `/events` 也不校验该参数。
       required: [streamToken, expiresAt]
       properties:
-        streamToken: { type: string }
-        expiresAt: { type: integer, format: int64 }
-        ipBound: { type: boolean, description: 恒为 true（绑定签发时客户端 IP） }
+        streamToken:
+          type: string
+          description: 一次性令牌；**未启用访问令牌时为空串**（此时前端走无令牌建连）
+        expiresAt:
+          type: integer
+          format: int64
+          description: 过期时刻（Unix 毫秒）；空令牌时为 `0`（0 = 不适用，不是 1970）
+        ipBound:
+          type: boolean
+          description: |
+            **启用访问令牌时恒为 `true`**（令牌已绑定签发时的客户端 IP + UA 哈希）；
+            **未启用时恒为 `false`**（没有令牌，也没有绑定）。
+            ⚠️ 早前写「恒为 true」是错的：未启用模式下返回空令牌，声称已绑定等于谎报。
 
     Health:
       type: object
