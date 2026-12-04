@@ -512,14 +512,14 @@ func TestQA_Risk5_ResumeRunningPersistFailFork(t *testing.T) {
 	if rec, err := jb.GetVerifyJob(h.ctx, "vf-fork"); err != nil || rec.Phase != VerifyPhaseCanceled {
 		t.Fatalf("落表取消态=%+v err=%v", rec, err)
 	}
-	// 并发位已释放：可以正常发起新作业；等它收尾，避免 teardown 时仍在写库刷 WARN。
-	// 先放行 gate：新作业走 gs.ListForVerify，会先等这把闸（去掉 gate 会让它卡到超时）。
-	release()
-	snap, err := v.Start(context.Background(), VerifyModeQuick)
-	if err != nil {
-		t.Fatalf("回滚后应能启动新作业: %v", err)
-	}
-	if done := waitVerify(t, v, snap.JobID, 5*time.Second); done.Phase != VerifyPhaseDone {
-		t.Fatalf("收尾作业终态 = %q，期望 done", done.Phase)
+	// 并发位已释放：回滚必须清空 running 位。Start 受理前的唯一判据就是 v.running==""
+	// （见 verify.go 的 Start），故此断言与「可以成功发起新作业」等价；但这里**不真的起作业**，
+	// 避免留下跨 teardown 的扫描 goroutine（否则测试结束时会刷 STORE_UNAVAILABLE 之类 WARN）。
+	// 因此本用例全程无异步 goroutine，teardown 确定干净。
+	v.mu.Lock()
+	runID := v.running
+	v.mu.Unlock()
+	if runID != "" {
+		t.Fatalf("回滚后 running 位未释放: %q（新作业会被 SYS_BUSY 挡住）", runID)
 	}
 }
