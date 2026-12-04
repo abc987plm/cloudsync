@@ -154,6 +154,7 @@ async function api(method, path, body, raw) {
       ? "访问令牌无效或已失效，请用带 #token=… 的地址重新打开控制台"
       : "本控制台已启用访问令牌，请用 http://127.0.0.1:<端口>/#token=<令牌> 打开一次");
     e.authFailed = true;
+    markAuthBlocked(e.message); // 单点裁决：令牌问题只在这里宣告一次
     throw e;
   }
   if (!res.ok) throw new Error(env.message || env.code || ("HTTP " + res.status));
@@ -661,6 +662,7 @@ function applyEvent(ev) {
   renderTransfers();
 }
 let sse = null, sseStarting = false, sseWanted = false;
+let authBlocked = false; // 令牌缺失/失效：所有 API 都会 401，别再起任何定时器空转
 /* 票代次：每轮"签票→建连"属于某一代，stopSSE 递增即宣告所有在途签票作废。
    光靠 sseWanted 不够——stopSSE 之后立刻 startSSE 会把 sseWanted 重新置 true，
    上一代那张票回来时也会看到 true，于是两条都建连、sse 被后者覆盖、前者永久泄漏。 */
@@ -680,7 +682,7 @@ function stopSSE() { sseWanted = false; sseStarting = false; sseEpoch++; closeSt
 /* 请求建立 SSE：幂等。已在签票或已连上就直接返回，避免并发建出两条 EventSource
    （后一条会覆盖 sse 变量，前一条失去引用后永不 close，白占服务端 4 个名额之一）。 */
 function startSSE() {
-  if (typeof EventSource === "undefined") return; // 老浏览器直接走轮询
+  if (typeof EventSource === "undefined" || authBlocked) return; // 老浏览器走轮询；令牌失效不白签票
   if (sse || sseStarting) return;
   sseWanted = true;
   sseRetry = 0;
@@ -733,13 +735,26 @@ async function connectSSE() {
   };
 }
 
+/* 令牌缺失/失效：此后每个请求都会 401，任何轮询/重试都只是在空转打卡。
+   统一在这里裁决，而不是让每个调用点各自判断——`showTab` 起轮询那行、
+   `sseFallbackPoll` 起轮询、SSE 重试，三处都受它管。
+   注意这里必须**清掉已启动的定时器**：`showTab` 是先发请求、再同步起定时器，
+   401 回来时定时器早已设上，只做到"以后不再起"等于没修。
+   用户带 #token= 重开后页面重新加载，状态自然重置。 */
+function markAuthBlocked(msg) {
+  authBlocked = true;
+  if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
+  if (msg) showToast(msg);
+}
+
 /* 降级到 2s 轮询。err 带 authFailed 时给用户看得懂的提示（否则页面会静默半死）。 */
 function sseFallbackPoll(err) {
   sseWanted = false;
   closeStream();
   // 令牌缺失/失效时轮询也只会 401（已给过 toast）：不要启动一个必然失败的 2s 定时器。
   // 用户修好令牌（带 #token= 重开）后，切到传输页会重新走 startSSE。
-  if (err && err.authFailed) { showToast(err.message); return; }
+  // api() 抛错前已经 markAuthBlocked 过（同一个 err 对象），这里只在没提示过时补一次。
+  if (err && err.authFailed) { if (!authBlocked) markAuthBlocked(err.message); return; }
   if (pollTimer === null) {
     loadTransfers().catch(() => {});
     pollTimer = setInterval(() => { loadTransfers().catch(() => {}); }, 2000);
@@ -957,7 +972,12 @@ function showTab(tab) {
   if (tab === "accounts") { loadAccounts(); }
   if (tab === "drivers") { loadDrivers(true); }
   if (tab === "sync") { loadSyncRoots(); }
-  if (tab === "transfers") { loadTransfers().catch(() => {}); startSSE(); if (pollTimer === null) pollTimer = setInterval(() => { loadTransfers().catch(() => {}); }, 2000); }
+  if (tab === "transfers") {
+    loadTransfers().catch(() => {});
+    startSSE();
+    // 令牌已判定失效时不要再起轮询（每次必然 401）。
+    if (!authBlocked && pollTimer === null) pollTimer = setInterval(() => { loadTransfers().catch(() => {}); }, 2000);
+  }
   if (tab === "about") { loadAbout(); }
 }
 function showToast(msg) {

@@ -426,3 +426,88 @@ api = function () { return Promise.reject(authErr); };
 })().catch(function (e) { fail(e.message); });
 `)
 }
+
+// --- 令牌失效后的单点裁决（showTab 的 2s 定时器绕过了 401 早退） ---
+
+// TestMarkAuthBlockedClearsRunningPoll 锁住缺陷：`showTab` 先发请求、再同步起 2s 轮询，
+// 401 回来时定时器早已设上——"以后不再起"不管用，必须把**已经起好的**清掉。
+func TestMarkAuthBlockedClearsRunningPoll(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "auth_blocked_clear.js", `
+(async function () {
+  pollTimer = setInterval(function () {}, 2000); // 模拟 showTab 已经起好的轮询
+  await flush();
+  markAuthBlocked("令牌失效");
+  if (pollTimer !== null) { clearInterval(pollTimer); fail("markAuthBlocked 未清掉已启动的 2s 轮询：会每 2s 打一个必然 401 的请求"); }
+  if (globalThis.__toast !== "令牌失效") fail("markAuthBlocked 未给出提示: " + globalThis.__toast);
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}
+
+// TestAuthBlockedStopsSSE 覆盖：令牌已判定失效后 startSSE 直接返回，不白签票。
+func TestAuthBlockedStopsSSE(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "auth_blocked_sse.js", `
+(async function () {
+  markAuthBlocked("x");
+  startSSE();
+  await flush();
+  if (apiCalls !== 0) fail("authBlocked 后仍发起了签票请求（" + apiCalls + " 次）");
+  if (created !== 0) fail("authBlocked 后仍建了 EventSource（" + created + " 条）");
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}
+
+// apiPrelude 供「api() 401 + SSE 块」联调用例：不含 api 桩（api 用 index.html 里的真实现）。
+const apiPrelude = `
+const API = "/api/v1";
+let pollTimer = null;
+let TOKEN = "";
+let loadCalls = 0;
+const applyEvent = () => {};
+const loadTransfers = () => { loadCalls++; return Promise.resolve(); };
+const showToast = (m) => { globalThis.__toast = m; globalThis.__toastCount = (globalThis.__toastCount || 0) + 1; };
+class FakeES { constructor() {} close() {} addEventListener() {} }
+globalThis.EventSource = FakeES;
+async function flush() { for (let i = 0; i < 6; i++) await Promise.resolve(); }
+function fail(msg) { console.error(msg); process.exit(1); }
+async function fetch() {
+  return {
+    status: 401, ok: false,
+    headers: { get: function () { return "application/json"; } },
+    json: function () { return Promise.resolve({ code: "AUTH_FAILED", message: "访问令牌缺失或不匹配" }); }
+  };
+}
+`
+
+// TestAPI401BlocksAndToastsOnce 覆盖：api() 收到 401 时置 authBlocked、提示一次；
+// 同一错误再交给 sseFallbackPoll 时**不得重复弹第二次**。
+func TestAPI401BlocksAndToastsOnce(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	html := mustReadIndex(t)
+	apiFn := extractJS(t, html, "async function api(method, path, body, raw) {", "\nfunction fmtSize")
+	harness := apiPrelude + apiFn + "\n" + sseBlock(t, html) + `
+(async function () {
+  let err = null;
+  try { await api("GET", "/accounts"); } catch (e) { err = e; }
+  if (!err) fail("401 未抛错");
+  if (!err.authFailed) fail("401 未标记 authFailed");
+  if (authBlocked !== true) fail("api() 收到 401 未置 authBlocked");
+  if (globalThis.__toastCount !== 1) fail("首次 401 应只提示一次，实际 " + globalThis.__toastCount + " 次");
+  if (String(globalThis.__toast).indexOf("#token=") < 0) fail("提示未引导用户带 #token= 打开控制台: " + globalThis.__toast);
+  sseFallbackPoll(err); // 同一个 err 对象再走一次降级路径
+  if (globalThis.__toastCount !== 1) fail("同一个 401 被重复提示 " + globalThis.__toastCount + " 次");
+  if (pollTimer !== null) { clearInterval(pollTimer); fail("401 后仍起了轮询"); }
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`
+	runNode(t, "auth_blocked_api.js", harness)
+}
