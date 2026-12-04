@@ -173,6 +173,7 @@ function esc(s) { const d = document.createElement("i"); d.textContent = s == nu
 
 /* ---------- 系统信息 ---------- */
 async function loadSys() {
+  if (authBlocked) return; // 令牌已失效：心跳也只会 401，白打（10s 一次，永久）
   try {
     const info = await api("GET", "/system/info");
     $("#sysinfo").textContent = `v${info.version.version} · 127.0.0.1:${info.port} · ${info.winfsp && info.winfsp.installed ? "WinFsp 已装" : "WinFsp 未装（挂载不可用）"}`;
@@ -690,6 +691,10 @@ function startSSE() {
 }
 
 /* 真正建连：**不论本地有没有 TOKEN 都先向服务端要票**。
+   调用点约束：**只允许 startSSE 与 onerror 的重试定时器调用**。
+   本函数不再判 sseStarting（并发靠 startSSE 的同步闸门 + 票代次兜底），
+   若在别处新增调用点，请先自问是否会和在途签票并发——那会重新引入双建连。
+   （见 sseEpoch 的说明：stopSSE 会作废在途签票，作废的实例不建连。）
    未启用访问令牌 → 空令牌（q 留空，无令牌建连，开发期形态）；
    启用 → 真票；TOKEN 缺失/失效 → 这里 401 抛出，能给出准确提示，
    而不是先建一条必然 401 的事件流再去 onerror 里猜原因。 */
@@ -742,6 +747,8 @@ async function connectSSE() {
    401 回来时定时器早已设上，只做到"以后不再起"等于没修。
    用户带 #token= 重开后页面重新加载，状态自然重置。 */
 function markAuthBlocked(msg) {
+  // 幂等：401 会反复出现（10s 心跳、并发的列表请求都是），不能让每次 401 都弹一次提示。
+  if (authBlocked) return;
   authBlocked = true;
   if (pollTimer !== null) { clearInterval(pollTimer); pollTimer = null; }
   if (msg) showToast(msg);

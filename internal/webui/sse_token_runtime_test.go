@@ -436,12 +436,19 @@ func TestMarkAuthBlockedClearsRunningPoll(t *testing.T) {
 		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
 	}
 	runSSEHarness(t, "auth_blocked_clear.js", `
+// 记账式 stub 定时器：断言"还有几个待触发的 interval"，而不是看 pollTimer 指针。
+// 只看指针等于让被测代码自己报告结果——删掉 clearInterval 后指针照样是 null，用例照样绿。
+let intervalSeq = 0;
+const pendingIntervals = new Map();
+globalThis.setInterval = function (fn) { const id = ++intervalSeq; pendingIntervals.set(id, fn); return id; };
+globalThis.clearInterval = function (id) { pendingIntervals.delete(id); };
 (async function () {
   pollTimer = setInterval(function () {}, 2000); // 模拟 showTab 已经起好的轮询
-  await flush();
+  if (pendingIntervals.size !== 1) fail("前置失败：应恰有 1 个待触发 interval，实际 " + pendingIntervals.size);
   markAuthBlocked("令牌失效");
-  if (pollTimer !== null) { clearInterval(pollTimer); fail("markAuthBlocked 未清掉已启动的 2s 轮询：会每 2s 打一个必然 401 的请求"); }
-  if (globalThis.__toast !== "令牌失效") fail("markAuthBlocked 未给出提示: " + globalThis.__toast);
+  if (pendingIntervals.size !== 0) fail("markAuthBlocked 未真正清掉 interval：剩余 " + pendingIntervals.size + " 个（会每 2s 打一个必然 401 的请求）");
+  if (pollTimer !== null) fail("pollTimer 指针未置空");
+  if (globalThis.__toast !== "令牌失效") fail("未提示: " + globalThis.__toast);
   console.log("OK");
 })().catch(function (e) { fail(e.message); });
 `)
@@ -510,4 +517,72 @@ func TestAPI401BlocksAndToastsOnce(t *testing.T) {
 })().catch(function (e) { fail(e.message); });
 `
 	runNode(t, "auth_blocked_api.js", harness)
+}
+
+// TestMarkAuthBlockedIdempotent 覆盖：401 会反复出现（10s 心跳 + 并发列表请求），
+// 不能让每次 401 都弹一次提示——否则页面每 10 秒弹一次"令牌缺失"，永久。
+func TestMarkAuthBlockedIdempotent(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	runSSEHarness(t, "auth_blocked_idem.js", `
+let intervalSeq = 0;
+const pendingIntervals = new Map();
+globalThis.setInterval = function (fn) { const id = ++intervalSeq; pendingIntervals.set(id, fn); return id; };
+globalThis.clearInterval = function (id) { pendingIntervals.delete(id); };
+(async function () {
+  pollTimer = setInterval(function () {}, 2000);
+  markAuthBlocked("第一次");
+  if (globalThis.__toast !== "第一次") fail("首次 401 未提示: " + globalThis.__toast);
+  if (pendingIntervals.size !== 0) fail("首次 markAuthBlocked 未清 interval：剩余 " + pendingIntervals.size);
+  globalThis.__toast = null;
+  markAuthBlocked("第二次");
+  if (globalThis.__toast !== null) fail("markAuthBlocked 不幂等：第二次 401 又弹了一次提示");
+  if (authBlocked !== true) fail("authBlocked 未保持置位");
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`)
+}
+
+// loadSysPrelude 供 loadSys 用例：计数式 api + 最小 DOM 桩。
+const loadSysPrelude = `
+const API = "/api/v1";
+let pollTimer = null;
+let apiCalls = 0, loadCalls = 0;
+const applyEvent = () => {};
+const loadTransfers = () => { loadCalls++; return Promise.resolve(); };
+const showToast = (m) => { globalThis.__toast = m; };
+const nodes = { "#sysinfo": { textContent: "" } };
+const $ = function (s) { return nodes[s]; };
+const api = function () {
+  apiCalls++;
+  return Promise.resolve({ version: { version: "9.9.9" }, port: 1, winfsp: { installed: true } });
+};
+class FakeES { constructor() {} close() {} addEventListener() {} }
+globalThis.EventSource = FakeES;
+async function flush() { for (let i = 0; i < 6; i++) await Promise.resolve(); }
+function fail(msg) { console.error(msg); process.exit(1); }
+`
+
+// TestLoadSysSkipsWhenAuthBlocked 覆盖：10s 系统信息心跳同样受 authBlocked 管，
+// 令牌失效后不得再每 10 秒打一个必然 401 的请求。
+func TestLoadSysSkipsWhenAuthBlocked(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node 不在 PATH，跳过 JS 运行时回归")
+	}
+	html := mustReadIndex(t)
+	fn := extractJS(t, html, "async function loadSys()", "\n\n/* ---------- 账号")
+	harness := loadSysPrelude + sseBlock(t, html) + "\n" + fn + `
+(async function () {
+  await loadSys();               // 正常路径：应该真的请求一次
+  if (apiCalls !== 1) fail("未失效时 loadSys 应请求一次，实际 " + apiCalls);
+  markAuthBlocked("令牌缺失");
+  const before = apiCalls;
+  await loadSys();               // 已失效：必须是 no-op
+  await flush();
+  if (apiCalls !== before) fail("authBlocked 后 loadSys 仍打了 /system/info（心跳每 10s 一个必然 401 的请求）");
+  console.log("OK");
+})().catch(function (e) { fail(e.message); });
+`
+	runNode(t, "loadsys_blocked.js", harness)
 }
