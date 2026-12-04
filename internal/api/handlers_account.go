@@ -3,8 +3,10 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 
+	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/service"
 )
 
@@ -33,6 +35,8 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
+	s.auditWrite(r, model.AuditAccountCreate, acc.ID,
+		fmt.Sprintf("drive=%s label=%s", req.DriveID, req.Alias))
 	writeJSONStatus(w, r, http.StatusCreated, acc)
 }
 
@@ -63,10 +67,12 @@ func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
 
 // handleDeleteAccount DELETE /accounts/{id}。
 func (s *Server) handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.DeleteAccount(r.Context(), pathParam(r, "id")); err != nil {
+	id := pathParam(r, "id")
+	if err := s.svc.DeleteAccount(r.Context(), id); err != nil {
 		WriteError(w, r, err)
 		return
 	}
+	s.auditWrite(r, model.AuditAccountDelete, id, "")
 	w.WriteHeader(http.StatusNoContent)
 }
 

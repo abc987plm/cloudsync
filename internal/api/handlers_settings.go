@@ -104,5 +104,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
+	// 只记键名（settings 可能含代理/路径等敏感值，绝不落值）。
+	s.auditWrite(r, model.AuditSettingsUpdate, auditChangedKeys(applied), "")
 	WriteOK(w, r, map[string]any{"applied": applied, "restartRequired": restart})
 }

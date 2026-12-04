@@ -164,6 +164,11 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 		"mode", body.Mode, "ok", len(res.Succeeded), "failed", len(res.Failed),
 		"dur_ms", time.Since(start).Milliseconds())
 
+	// 一条用户动作 = 一行审计（不是每条路径一行）。sample 取影响面聚合的抽样，
+	// 已在 handler 里算过，不为审计再查一次库。
+	s.auditWrite(r, model.AuditFileDelete, "",
+		auditBatchDeleteDetail(len(kept), body.Mode, impact.Sample))
+
 	s.commitIdempotent(idemEndpointDelete, idemKeyVal, idemHash, http.StatusOK, res)
 	WriteOK(w, r, res)
 }

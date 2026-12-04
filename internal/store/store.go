@@ -235,7 +235,12 @@ type SettingStore interface {
 // AuditLogStore 是 audit_log 表的追加/查询接口。
 type AuditLogStore interface {
 	Append(ctx context.Context, e *model.AuditEntry) error
-	List(ctx context.Context, limit int) ([]model.AuditEntry, error)
+	// List 按过滤条件做 keyset 分页，返回本页条目与下一页游标。
+	//
+	// 第 2 个返回值是 wire 形态的游标 `"<at>|<id>"`，空串 = 无更多。
+	// 不分页条件 → 首页；排序固定 `at DESC, id DESC`（同毫秒靠 id 定序，
+	// 否则游标会漏行/重复行）。
+	List(ctx context.Context, f model.AuditFilter) ([]model.AuditEntry, string, error)
 }
 
 // USNIndexStore 是 usn_frn_index 表的读写接口（ADR-02 的 FRN 上溯索引）。

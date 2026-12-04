@@ -138,6 +138,10 @@ type Server struct {
 	// 幂等表（M3 批量写端点）：内存态、24h TTL、带端点前缀（见 idempotency.go）。
 	// 惰性初始化（不改 New 的签名，也让"直构造 Server"的测试照常工作）。
 	idem *idempotencyTable
+	// SSE 一次性令牌表（M4，见 sse_tokens.go）：同样惰性初始化，
+	// 由 sseMu 保护"首次创建"这一动作本身（表内并发由表自己的锁负责）。
+	sseMu     sync.Mutex
+	sseTokens *sseTokenTable
 	// 诊断限流（B6）：accountID → 上次诊断时刻。诊断会真实请求云端，
 	// 不做限流会把账号推进风控名单（见 handlers_account_ops.go）。
 	diagMu   sync.Mutex
@@ -203,6 +207,9 @@ func (s *Server) routes() {
 	if s.svc == nil {
 		return // 服务层未装配（系统自检模式）
 	}
+	// 用户操作审计（M5，openapi /audit）：数据面在服务层 store 上，
+	// 故必须注册在 svc 早退**之后**（早退前注册会得到一个必然 500 的端点）。
+	mux.HandleFunc("GET "+prefix+"/audit", s.handleListAudit)
 	// T-41 授权登录全链路（openapi 既有契约；收口复用 POST /accounts.authSessionId）。
 	mux.HandleFunc("POST "+prefix+"/auth/sessions", s.handleCreateAuthSession)
 	mux.HandleFunc("GET "+prefix+"/auth/sessions/{sessionId}", s.handleGetAuthSession)
@@ -250,6 +257,9 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET "+prefix+"/files/search", s.handleSearchFiles)
 	// 事件（SSE 实时推送）
 	mux.HandleFunc("GET "+prefix+"/events", s.handleEvents)
+	// SSE 一次性令牌签发（M4，SDD §12.3.1）：**走正常鉴权**（不带 CSRF/令牌豁免），
+	// 只因 EventSource 不能带头，才把"带头的签发"与"带 query 的建连"拆成两步。
+	mux.HandleFunc("POST "+prefix+"/events/token", s.handleIssueEventToken)
 	// 传输
 	mux.HandleFunc("GET "+prefix+"/transfers", s.handleListTransfers)
 	mux.HandleFunc("POST "+prefix+"/transfers", s.handleCreateTransfer)

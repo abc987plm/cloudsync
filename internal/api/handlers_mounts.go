@@ -5,6 +5,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -91,6 +92,8 @@ func (s *Server) handleCreateMount(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
+	s.auditWrite(r, model.AuditMountCreate, row.ID,
+		fmt.Sprintf("account=%s letter=%s mode=%s", row.AccountID, row.DriveLetter, row.Mode))
 	writeJSONStatus(w, r, http.StatusCreated, row)
 }
 
@@ -197,6 +200,7 @@ func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
+	s.auditWrite(r, model.AuditMountDelete, id, fmt.Sprintf("purgeCache=%v", purge))
 	WriteOK(w, r, res)
 }
 

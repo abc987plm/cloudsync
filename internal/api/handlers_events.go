@@ -10,8 +10,10 @@
 // 为什么不用 WebSocket：SSE 是单向推送（服务端 → UI），传输进度恰好只需要这个方向；
 // EventSource 浏览器原生支持、断线自动重连，代码量是 WS 的 1/5。
 //
-// 鉴权：本端点**免 X-CSD-Token**（EventSource 无法自定义请求头，见 server.go 的豁免）；
-// 它只读事件流、无副作用，且服务只监听 127.0.0.1，风险可控。
+// 鉴权：本端点**免 X-CSD-Token**（EventSource 无法自定义请求头，见 server.go 的豁免），
+// 改由 query 参数 `streamToken` 承载一次性令牌（M4，SDD §12.3.1）：
+// 访问令牌**启用时**缺失/过期/已用/绑定不符一律 401 且连接不建立；未启用时
+// 完全跳过（保留开发期便利——那种形态下本端点本来就是开放的）。
 
 package api
 
@@ -28,11 +30,48 @@ import (
 // eventHeartbeat 是 SSE 心跳间隔。
 const eventHeartbeat = 15 * time.Second
 
+// streamTokenResp 是 `POST /events/token` 的响应体（openapi `StreamToken`）。
+//
+// 未启用访问令牌时返回 `{streamToken:"", expiresAt:0, ipBound:false}`：
+// 契约写明"未启用时仍可调用并直接返回空令牌"，前端据此走无令牌建连分支。
+type streamTokenResp struct {
+	StreamToken string `json:"streamToken"`
+	ExpiresAt   int64  `json:"expiresAt"`
+	IPBound     bool   `json:"ipBound"`
+}
+
+// handleIssueEventToken POST /api/v1/events/token（M4）。
+//
+// 该端点走**正常鉴权**（X-CSD-Token + CSRF 头），刻意不加入 `/events` 的豁免：
+// 否则本机任意进程都能自己签一张票，豁免就白做了。
+func (s *Server) handleIssueEventToken(w http.ResponseWriter, r *http.Request) {
+	if s.opt.AccessToken == "" {
+		// 未启用访问令牌：不签发、不存储（否则表里会攒一堆永不被消费的令牌）。
+		WriteOK(w, r, streamTokenResp{StreamToken: "", ExpiresAt: 0, IPBound: false})
+		return
+	}
+	token, expiresAt := s.sseTokenStore().issue(clientIP(r), r.UserAgent())
+	if token == "" {
+		WriteError(w, r, model.E(model.CodeSysInternal, "签发 SSE 令牌失败"))
+		return
+	}
+	WriteOK(w, r, streamTokenResp{StreamToken: token, ExpiresAt: expiresAt, IPBound: true})
+}
+
 // handleEvents GET /api/v1/events（SSE）。
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if s.svc == nil {
 		WriteError(w, r, model.E(model.CodeSysInternal, "服务层未装配"))
 		return
+	}
+	// 令牌校验必须发生在**建立流之前**：一旦写出 200 + SSE 头，就无法再改回 401。
+	// 未启用访问令牌的模式维持原状（忽略该参数），否则开发期每次连事件流都得先签票。
+	if s.opt.AccessToken != "" {
+		if err := s.sseTokenStore().consume(
+			r.URL.Query().Get("streamToken"), clientIP(r), r.UserAgent()); err != nil {
+			WriteError(w, r, err)
+			return
+		}
 	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {

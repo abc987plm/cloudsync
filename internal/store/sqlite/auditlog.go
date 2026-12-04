@@ -3,6 +3,8 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/cloudsync/drive/internal/model"
@@ -42,33 +44,70 @@ func (s *auditLogStore) Append(ctx context.Context, e *model.AuditEntry) error {
 	})
 }
 
-// List 实现 store.AuditLogStore（按时间倒序，单页上限 1000）。
-func (s *auditLogStore) List(ctx context.Context, limit int) ([]model.AuditEntry, error) {
+// List 实现 store.AuditLogStore（keyset 分页，单页上限 1000）。
+//
+// 排序 `at DESC, id DESC`：同一毫秒可能落多条（批量操作与埋点同帧），
+// 只按 at 排序的游标一定漏行或重复行。游标条件因此必须是
+// `(at < c.at OR (at = c.at AND id < c.id))` 的复合形式。
+//
+// 取 `limit+1` 行判"还有没有下一页"，多出的那一行丢掉——不额外跑 COUNT
+// （大表上 COUNT 比多取一行贵得多，而且仍然有竞态）。
+func (s *auditLogStore) List(ctx context.Context, f model.AuditFilter) ([]model.AuditEntry, string, error) {
+	limit := f.Limit
 	if limit <= 0 {
 		limit = defaultAuditListLimit
 	}
 	if limit > 1000 {
 		limit = 1000
 	}
-	rows, err := s.db.read.QueryContext(ctx,
-		`SELECT id, actor, action, target, detail, ip, at FROM audit_log
-		 ORDER BY at DESC LIMIT ?`, limit)
+	var conds []string
+	var args []any
+	if f.Action != "" {
+		conds = append(conds, "action = ?")
+		args = append(args, f.Action)
+	}
+	if f.From > 0 {
+		conds = append(conds, "at >= ?")
+		args = append(args, f.From)
+	}
+	if f.To > 0 {
+		conds = append(conds, "at <= ?")
+		args = append(args, f.To)
+	}
+	if f.CursorAt > 0 {
+		conds = append(conds, "(at < ? OR (at = ? AND id < ?))")
+		args = append(args, f.CursorAt, f.CursorAt, f.CursorID)
+	}
+	q := `SELECT id, actor, action, target, detail, ip, at FROM audit_log`
+	if len(conds) > 0 {
+		q += " WHERE " + strings.Join(conds, " AND ")
+	}
+	q += " ORDER BY at DESC, id DESC LIMIT ?"
+	args = append(args, limit+1)
+
+	rows, err := s.db.read.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, model.Wrap(model.CodeStoreIO, err, "查询审计日志失败")
+		return nil, "", model.Wrap(model.CodeStoreIO, err, "查询审计日志失败")
 	}
 	defer func() { _ = rows.Close() }()
-	out := make([]model.AuditEntry, 0, limit)
+	out := make([]model.AuditEntry, 0, limit+1)
 	for rows.Next() {
 		var e model.AuditEntry
 		if scanErr := rows.Scan(&e.ID, &e.Actor, &e.Action, &e.Target, &e.Detail, &e.IP, &e.At); scanErr != nil {
-			return nil, model.Wrap(model.CodeStoreIO, scanErr, "读取审计日志行失败")
+			return nil, "", model.Wrap(model.CodeStoreIO, scanErr, "读取审计日志行失败")
 		}
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, model.Wrap(model.CodeStoreIO, err, "遍历审计日志失败")
+		return nil, "", model.Wrap(model.CodeStoreIO, err, "遍历审计日志失败")
 	}
-	return out, nil
+	next := ""
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		next = fmt.Sprintf("%d|%d", last.At, last.ID)
+	}
+	return out, next, nil
 }
 
 // 编译期断言。

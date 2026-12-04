@@ -247,9 +247,9 @@ func TestSettingsAndAudit(t *testing.T) {
 	if err := db.AuditLog().Append(ctx, entry); err != nil {
 		t.Fatalf("写入审计失败: %v", err)
 	}
-	list, err := db.AuditLog().List(ctx, 10)
-	if err != nil || len(list) != 1 {
-		t.Fatalf("查询审计失败: %v len=%d", err, len(list))
+	list, next, err := db.AuditLog().List(ctx, model.AuditFilter{Limit: 10})
+	if err != nil || len(list) != 1 || next != "" {
+		t.Fatalf("查询审计失败: %v len=%d next=%q", err, len(list), next)
 	}
 	if list[0].Actor != model.DefaultAuditActor {
 		t.Fatalf("审计默认 actor 错误: %s", list[0].Actor)

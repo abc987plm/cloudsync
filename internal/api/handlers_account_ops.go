@@ -95,6 +95,7 @@ func (s *Server) handleReauthorizeAccount(w http.ResponseWriter, r *http.Request
 		WriteError(w, r, err)
 		return
 	}
+	s.auditWrite(r, model.AuditAccountReauth, pathParam(r, "id"), "")
 	WriteOK(w, r, acc)
 }
 

@@ -34,6 +34,25 @@ const (
 // DefaultAuditActor 是本地单用户场景下的固定操作者（无登录体系，SRS §7.4）。
 const DefaultAuditActor = "local_user"
 
+// AuditFilter 是 GET /audit 的查询条件（keyset 分页）。
+//
+// 排序口径固定为 `at DESC, id DESC`：同一毫秒内多条审计必须靠 id 定序，
+// 否则游标会漏行或重复行（`at` 单独不是唯一键）。
+type AuditFilter struct {
+	// Action 精确匹配；空表示不限。**不校验值域**——未知值返回空列表即可，
+	// 为它报 400 只会让客户端的"筛选框残留值"变成请求失败。
+	Action string
+	// From / To 是 Unix 毫秒闭区间；0 表示不限。
+	From int64
+	To   int64
+	// CursorAt / CursorID 是 keyset 游标（handler 已解析成结构化值）；
+	// CursorAt <= 0 表示首页。
+	CursorAt int64
+	CursorID int64
+	// Limit 是本页条数（<=0 走 store 默认值）。
+	Limit int
+}
+
 // SyncAction 是 sync_actions 表的一行（同步动作审计）。
 type SyncAction struct {
 	ID         int64  `json:"id"`

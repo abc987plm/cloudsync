@@ -190,6 +190,7 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
+	s.auditWrite(r, model.AuditFileDelete, body.Path, "single")
 	w.WriteHeader(http.StatusNoContent)
 }
 
