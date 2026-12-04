@@ -18,6 +18,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -79,8 +80,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, ch := s.svc.SubscribeEvents()
+	// 客户端请求 ctx 是父：连接数上限挤掉旧连接时只取消派生 ctx，
+	// 不触碰请求本身（写反了会把"新连接"自己取消掉）。
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	id, ch, takeResync := s.svc.SubscribeEvents()
 	defer s.svc.UnsubscribeEvents(id)
+	// 登记活跃连接（SDD §12.3：最多 4 个，超出的**旧连接**被关闭）。
+	// 登记必须在写 SSE 头之前：否则被挤掉的新连接已经回了 200，无法再改。
+	connID := s.registerSSEConn(cancel)
+	defer s.unregisterSSEConn(connID)
 
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -95,7 +105,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	defer heartbeat.Stop()
 
 	for {
+		// 每轮 select 之前先看"是否曾丢过状态类事件"：丢了就下发 resync，
+		// 前端据此全量重拉一次（它无从得知丢的是哪一条）。
+		// 注意 `data: {}` 不能省：只有 event: 没有 data: 的帧浏览器不会派发给监听器。
+		if takeResync() {
+			fmt.Fprint(w, "event: resync\ndata: {}\n\n")
+			flusher.Flush()
+		}
 		select {
+		case <-ctx.Done():
+			return // 被新连接挤掉的旧连接：立刻收尾（defer 会注销登记与订阅）
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:

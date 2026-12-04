@@ -118,6 +118,22 @@ dialog::backdrop{background:rgba(0,0,0,.6)}
 <script>
 "use strict";
 const API = "/api/v1";
+/* 访问令牌：URL fragment（#token=…）→ sessionStorage → 全局请求头。
+   fragment 只在这里消费一次并立刻从地址栏清掉：留在地址栏会进浏览器历史、
+   截图和"复制链接"里，等于把令牌发给下一个人。 */
+function absorbToken() {
+  const m = /(?:^#|&)token=([^&]*)/.exec(location.hash || "");
+  if (m) {
+    try {
+      const t = decodeURIComponent(m[1]);
+      if (t) sessionStorage.setItem("csd_token", t);
+      else sessionStorage.removeItem("csd_token");
+    } catch (_) { /* 坏 URL 编码：忽略，不覆盖已存的 */ }
+    history.replaceState(null, "", location.pathname + location.search);
+  }
+  return sessionStorage.getItem("csd_token") || "";
+}
+let TOKEN = absorbToken();
 const $ = s => document.querySelector(s);
 let curPath = "", state = { accounts: [], transfers: [], roots: [],
   syncStates: { rows: [], cursor: "", filter: "" },
@@ -125,6 +141,7 @@ let curPath = "", state = { accounts: [], transfers: [], roots: [],
 
 async function api(method, path, body, raw) {
   const opt = { method, headers: { "X-CSD-Request": "1" } };
+  if (TOKEN) opt.headers["X-CSD-Token"] = TOKEN;
   if (body !== undefined && !raw) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
   if (raw) opt.body = body;
   const res = await fetch(API + path, opt);
@@ -132,6 +149,13 @@ async function api(method, path, body, raw) {
   const ct = res.headers.get("content-type") || "";
   if (!ct.includes("application/json")) return { ok: res.ok, status: res.status, blob: await res.blob() };
   const env = await res.json();
+  if (res.status === 401 && /^AUTH_/.test(env.code || "")) {
+    const e = new Error(TOKEN
+      ? "访问令牌无效或已失效，请用带 #token=… 的地址重新打开控制台"
+      : "本控制台已启用访问令牌，请用 http://127.0.0.1:<端口>/#token=<令牌> 打开一次");
+    e.authFailed = true;
+    throw e;
+  }
   if (!res.ok) throw new Error(env.message || env.code || ("HTTP " + res.status));
   return env.data;
 }
@@ -637,17 +661,44 @@ function applyEvent(ev) {
   state.transfers[idx] = t;
   renderTransfers();
 }
-function startSSE() {
+let sseRetry = 0, sseRetryTimer = null;
+
+function sseFallbackPoll() {
+  stopSSE();
+  if (pollTimer === null) { loadTransfers(); pollTimer = setInterval(loadTransfers, 2000); }
+}
+
+/* 建 SSE 连接：访问令牌模式下先 POST /events/token 换一次性票（票 30s 有效、单次使用），
+   再拼 ?streamToken= 建连。EventSource 无法自定义请求头，所以票只能走 query。 */
+async function startSSE() {
   if (typeof EventSource === "undefined" || sse) return; // 老浏览器直接走轮询
-  sse = new EventSource(API + "/events");
-  sse.onopen = () => { clearInterval(pollTimer); pollTimer = null; };
+  let q = "";
+  if (TOKEN) {
+    try {
+      const t = await api("POST", "/events/token");
+      if (!t || !t.streamToken) { sseFallbackPoll(); return; } // 服务端未启用令牌：不该发生
+      q = "?streamToken=" + encodeURIComponent(t.streamToken);
+    } catch (e) {
+      // 签票都失败：别建一个必然 401 的连接，直接降级轮询。
+      sseFallbackPoll();
+      return;
+    }
+  }
+  sse = new EventSource(API + "/events" + q);
+  sse.onopen = () => { sseRetry = 0; clearInterval(pollTimer); pollTimer = null; };
   sse.onmessage = (e) => { try { applyEvent(JSON.parse(e.data)); } catch (_) { /* 忽略坏帧 */ } };
-  sse.onerror = () => { // 断流：降级回 2s 轮询
+  sse.addEventListener("resync", () => { loadTransfers(); }); // 服务端丢过事件：全量重拉一次
+  sse.onerror = () => {
+    // EventSource 的 onerror 拿不到 HTTP 状态码；它自己会重连，但重连用的是**同一个已作废的票**
+    // （票单次使用），所以必须先 close 掉、重签、再新建。
     stopSSE();
-    if (pollTimer === null) { loadTransfers(); pollTimer = setInterval(loadTransfers, 2000); }
+    if (sseRetry >= 3) { sseFallbackPoll(); return; } // 连续失败：降级轮询，别无限重签
+    sseRetry++;
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = setTimeout(startSSE, 500 * sseRetry);
   };
 }
-function stopSSE() { if (sse) { sse.close(); sse = null; } }
+function stopSSE() { if (sse) { sse.close(); sse = null; } clearTimeout(sseRetryTimer); sseRetryTimer = null; }
 
 async function cancelTransfer(id) {
   try { await api("POST", "/transfers/" + id + "/cancel"); await loadTransfers(); } catch (e) { alert(e.message); }

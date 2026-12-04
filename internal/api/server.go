@@ -142,6 +142,12 @@ type Server struct {
 	// 由 sseMu 保护"首次创建"这一动作本身（表内并发由表自己的锁负责）。
 	sseMu     sync.Mutex
 	sseTokens *sseTokenTable
+	// SSE 活跃连接登记（SDD §12.3：最多 4 个，超出的**旧连接**被关闭）。由 sseConnMu 保护。
+	// 与上面的令牌表分开加锁：令牌表只在建连前用一次，连接登记是长连接生命周期，
+	// 两者互不阻塞（挤掉旧连接时不需要去等签发）。
+	sseConnMu   sync.Mutex
+	sseConns    []*sseConn // 按注册序，[0] 最旧
+	sseConnNext int64
 	// 诊断限流（B6）：accountID → 上次诊断时刻。诊断会真实请求云端，
 	// 不做限流会把账号推进风控名单（见 handlers_account_ops.go）。
 	diagMu   sync.Mutex
