@@ -334,8 +334,9 @@ func TestAuditInstrumentation(t *testing.T) {
 			}
 		case strings.HasPrefix(it.Detail, "n="):
 			batch++
-			if !strings.Contains(it.Detail, "n=2 mode=trash") {
-				t.Fatalf("批量删除 detail = %q，期望含 n=2 mode=trash", it.Detail)
+			// n=提交数、ok=真实删除成功数：只记 n 会把「提交 2 条成功 1 条」记成删了 2 条。
+			if !strings.Contains(it.Detail, "n=2 ok=2 failed=0 mode=trash") {
+				t.Fatalf("批量删除 detail = %q，期望含 n=2 ok=2 failed=0 mode=trash", it.Detail)
 			}
 			if it.Target != "" {
 				t.Fatalf("批量删除的 target 应为空串，实际 %q", it.Target)

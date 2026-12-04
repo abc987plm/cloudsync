@@ -185,16 +185,21 @@ func auditChangedKeys(applied map[string]any) string {
 	return strings.Join(keys, ",")
 }
 
-// auditBatchDeleteDetail 组装批量删除的 detail：`n=<N> mode=<mode> sample=<p1>;<p2>;…`。
+// auditBatchDeleteDetail 组装批量删除的 detail：
+// `n=<提交数> ok=<成功> failed=<失败> mode=<mode> sample=<p1>;<p2>;…`。
+//
+// **必须区分 n 与 ok**：`n` 是提交（确认通过）的条数，`ok` 是实际删成的条数。
+// 只记 `n` 会让"提交 100 条、成功 3 条"的审计看起来像删掉了 100 条——
+// 事后追溯时这正是最需要知道的事。
 //
 // 批量删除**只写一行**审计（一条用户动作一条记录）：逐条写会把 500 条删除变成
 // 500 行审计，既淹没真正的高危动作，也让 /audit 的首屏失去意义。
-func auditBatchDeleteDetail(n int, mode string, sample []string) string {
+func auditBatchDeleteDetail(submitted, ok, failed int, mode string, sample []string) string {
 	const sampleLimit = 5
 	if len(sample) > sampleLimit {
 		sample = sample[:sampleLimit]
 	}
-	detail := fmt.Sprintf("n=%d mode=%s", n, mode)
+	detail := fmt.Sprintf("n=%d ok=%d failed=%d mode=%s", submitted, ok, failed, mode)
 	if len(sample) > 0 {
 		detail += " sample=" + strings.Join(sample, ";")
 	}

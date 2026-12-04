@@ -219,12 +219,25 @@ func sseBindingHash(ip, ua string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// sseMaskToken 只保留令牌前 6 字符（NFR-61 脱敏；短令牌整体加省略号）。
+// sseMaskToken 只保留令牌开头几个字符（NFR-61 脱敏）。
+//
+// 规则：正常令牌（43 字符）露前 **6** 个字符；**短于 6 字符的令牌只露一半**。
+// 早前对短令牌直接 `return token + "…"`——那等于把整串写进日志。虽然真实令牌
+// 恒为 32 字节 base64url（43 字符），但**拒绝日志里的令牌是客户端提供的任意串**
+// （`?streamToken=abc`），长度不受服务端控制：短串会被整串落盘，长串会被当日志
+// 内容放大。所以这里对"看清楚是哪张票"和"永不留全串"取交集。
 func sseMaskToken(token string) string {
-	if len(token) <= sseTokenLogPrefix {
-		return token + "…"
+	if token == "" {
+		return ""
 	}
-	return token[:sseTokenLogPrefix] + "…"
+	n := sseTokenLogPrefix
+	if len(token) <= n {
+		n = len(token) / 2 // 短令牌只露一半：永远留一半没打印
+	}
+	if n <= 0 {
+		return "…" // 单字符令牌一个字符都不露
+	}
+	return token[:n] + "…"
 }
 
 // clientIP 取客户端 IP（`RemoteAddr` 去端口）。

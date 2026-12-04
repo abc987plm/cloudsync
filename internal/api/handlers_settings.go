@@ -105,6 +105,10 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 只记键名（settings 可能含代理/路径等敏感值，绝不落值）。
-	s.auditWrite(r, model.AuditSettingsUpdate, auditChangedKeys(applied), "")
+	// 一个键都没生效时不写审计：空补丁/全是未知键不是"用户改了设置"，
+	// 写一行 target="" 的空记录只会让审计表里长出无法解释的行。
+	if keys := auditChangedKeys(applied); keys != "" {
+		s.auditWrite(r, model.AuditSettingsUpdate, keys, "")
+	}
 	WriteOK(w, r, map[string]any{"applied": applied, "restartRequired": restart})
 }

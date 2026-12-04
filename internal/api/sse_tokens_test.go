@@ -363,3 +363,28 @@ func codeOf(t *testing.T, err error) string {
 	}
 	return string(appErr.Code)
 }
+
+// TestSSEMaskTokenNeverPrintsWholeShortToken 锁住 NFR-61 的边界：
+// **拒绝日志里的令牌是客户端提供的任意串**（`?streamToken=abc`），长度不受服务端
+// 控制。早前实现对「长度 ≤6」的令牌直接 `token + "…"`，等于整串落日志（QA 实测
+// `token=abcdef…` 命中）。这里逐个长度断言：日志里出现的掩码**永远短于原串**。
+func TestSSEMaskTokenNeverPrintsWholeShortToken(t *testing.T) {
+	for n := 1; n <= 12; n++ {
+		token := strings.Repeat("x", n)
+		masked := sseMaskToken(token)
+		if strings.HasPrefix(masked, token) {
+			t.Fatalf("长度 %d 的令牌被整串写入日志掩码：%q", n, masked)
+		}
+		if !strings.HasSuffix(masked, "…") {
+			t.Fatalf("长度 %d 的掩码缺少省略号：%q", n, masked)
+		}
+	}
+	// 正常令牌（43 字符）仍保持「前 6 + …」的可辨识度。
+	full := strings.Repeat("y", 43)
+	if got := sseMaskToken(full); got != "yyyyyy…" {
+		t.Fatalf("正常令牌掩码 = %q，期望 yyyyyy…", got)
+	}
+	if got := sseMaskToken(""); got != "" {
+		t.Fatalf("空令牌掩码应为空串，实际 %q", got)
+	}
+}
