@@ -282,11 +282,10 @@ func (c *client) propfind(ctx context.Context, rel string, depth int) (*multiSta
 		raw, _ := readBody(resp, 8<<10)
 		return nil, mapStatusError("PROPFIND", resp.StatusCode, resp.Header, raw)
 	}
-	raw, err := readBody(resp, maxXMLBytes)
-	if err != nil {
-		return nil, err
-	}
-	return parseMultiStatus(raw)
+	// 流式解析：不再把整个响应读进内存，也不再有 16MB 静默截断
+	//（大目录见 xml.go 的 parseMultiStatusStream 与 maxPropfindEntries）。
+	defer func() { _ = resp.Body.Close() }()
+	return parseMultiStatusStream(resp.Body)
 }
 
 // propfindOne 对单个路径做 Depth:0 探测并转换成 CloudEntry。

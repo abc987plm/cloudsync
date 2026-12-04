@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cloudsync/drive/internal/driver"
 	"github.com/cloudsync/drive/internal/model"
@@ -84,6 +85,10 @@ func sortKeyOf(e model.CloudEntry) string {
 // 因此这里的分页是"服务端一次取全、驱动侧切片"的视图分页：
 // 游标是上一页最后一项的排序键，下一页从"键更大"的位置开始。
 // 这样即使两次调用之间目录有新增，也不会重复返回已给过的条目。
+//
+// 目录枚举结果走 TTL 缓存（见 cache.go）：Readdir 会在一次打开里翻 N 页，
+// 没有缓存就是 N 次全量 PROPFIND + N 次全量排序。缓存命中时只做二分切片。
+// 写操作成功后会主动失效受影响目录，正确性不依赖 TTL 自然过期。
 func (d *Driver) List(ctx context.Context, dir model.CloudPath, page model.Page) (*model.ListResult, error) {
 	cli, err := d.requireClient()
 	if err != nil {
@@ -93,24 +98,17 @@ func (d *Driver) List(ctx context.Context, dir model.CloudPath, page model.Page)
 	if err != nil {
 		return nil, err
 	}
-	ms, err := cli.propfind(ctx, rel, 1)
+	var entries []model.CloudEntry
+	if d.listCache != nil && !d.cacheOff {
+		entries, err = d.listCache.get(rel, d.clock, func() ([]model.CloudEntry, error) {
+			return cli.fetchListing(ctx, rel)
+		})
+	} else {
+		entries, err = cli.fetchListing(ctx, rel)
+	}
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]model.CloudEntry, 0, len(ms.Responses))
-	for _, r := range ms.Responses {
-		ent, eerr := cli.entryOf(r)
-		if eerr != nil {
-			return nil, eerr
-		}
-		if ent.CloudID == rel || ent.Name == "" {
-			continue // PROPFIND Depth:1 会把目录自己也算进来
-		}
-		entries = append(entries, ent)
-	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		return sortKeyOf(entries[i]) < sortKeyOf(entries[j])
-	})
 
 	start := 0
 	if page.Cursor != "" {
@@ -129,12 +127,63 @@ func (d *Driver) List(ctx context.Context, dir model.CloudPath, page model.Page)
 	if end > len(entries) {
 		end = len(entries)
 	}
-	res.Entries = entries[start:end]
+	// 拷出本页而不是直接切片返回：缓存里的 entries 是只读快照，
+	// 不能让调用方拿到与其共享底层数组的子切片后被意外改写。
+	res.Entries = make([]model.CloudEntry, end-start)
+	copy(res.Entries, entries[start:end])
 	if end < len(entries) {
 		res.HasMore = true
 		res.NextCursor = sortKeyOf(entries[end-1])
 	}
 	return res, nil
+}
+
+// fetchListing 抓取并排序某目录的全部子项（缓存未命中的真实工作）。
+//
+// 与协议/缓存无关的纯抓取：PROPFIND Depth:1 → 逐条 entryOf → 跳过目录自身 → 排序。
+// 返回的切片一旦发布给缓存即视为只读。
+func (c *client) fetchListing(ctx context.Context, rel string) ([]model.CloudEntry, error) {
+	ms, err := c.propfind(ctx, rel, 1)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]model.CloudEntry, 0, len(ms.Responses))
+	for _, r := range ms.Responses {
+		ent, eerr := c.entryOf(r)
+		if eerr != nil {
+			return nil, eerr
+		}
+		if ent.CloudID == rel || ent.Name == "" {
+			continue // PROPFIND Depth:1 会把目录自己也算进来
+		}
+		entries = append(entries, ent)
+	}
+	sort.SliceStable(entries, func(i, j int) bool {
+		return sortKeyOf(entries[i]) < sortKeyOf(entries[j])
+	})
+	return entries, nil
+}
+
+// invalidateDir 使某个目录的枚举缓存失效（写操作成功后调用）。
+func (d *Driver) invalidateDir(rel string) {
+	if d.listCache != nil {
+		d.listCache.invalidate(rel)
+	}
+}
+
+// invalidateSubtree 使 rel 及其子树的枚举缓存失效（删除/移动/覆盖复制后调用）。
+func (d *Driver) invalidateSubtree(rel string) {
+	if d.listCache != nil {
+		d.listCache.invalidateUnder(rel)
+	}
+}
+
+// clock 返回注入的时钟函数（缺省回落真实时间），供缓存按"取时刻"读时间。
+func (d *Driver) clock() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
 }
 
 // Stat 实现 driver.Driver。
@@ -177,6 +226,8 @@ func (d *Driver) Mkdir(ctx context.Context, dir model.CloudPath, name string) (*
 	if err := cli.mkcol(ctx, rel); err != nil {
 		return nil, err
 	}
+	// 新目录出现在父目录的枚举里：失效父目录缓存（正确性，不能等 TTL）。
+	d.invalidateDir(parent)
 	return cli.propfindOne(ctx, rel)
 }
 
@@ -210,6 +261,7 @@ func (d *Driver) Move(ctx context.Context, from, to model.CloudPath) error {
 	if d.Capability().SupportsMove {
 		err := cli.move(ctx, fromRel, toRel, true)
 		if err == nil {
+			d.invalidateAfterMove(fromRel, toRel)
 			return nil
 		}
 		if !isMethodUnsupported(err) {
@@ -222,7 +274,21 @@ func (d *Driver) Move(ctx context.Context, from, to model.CloudPath) error {
 	if cerr := d.copyInner(ctx, cli, fromRel, toRel); cerr != nil {
 		return cerr
 	}
-	return cli.remove(ctx, fromRel)
+	if rerr := cli.remove(ctx, fromRel); rerr != nil {
+		return rerr
+	}
+	d.invalidateAfterMove(fromRel, toRel)
+	return nil
+}
+
+// invalidateAfterMove 让一次移动/重命名影响的目录缓存失效：
+// 源目录、目标目录（可能不同）以及源/目标各自的子树。
+// 只失效父目录是不够的——整棵子树换了 rel，旧子目录缓存也会张冠李戴。
+func (d *Driver) invalidateAfterMove(fromRel, toRel string) {
+	d.invalidateDir(parentRel(fromRel))
+	d.invalidateDir(parentRel(toRel))
+	d.invalidateSubtree(fromRel)
+	d.invalidateSubtree(toRel)
 }
 
 // Copy 实现 driver.Driver：优先原生 COPY，不支持时降级为递归 GET+PUT。
@@ -248,7 +314,13 @@ func (d *Driver) Copy(ctx context.Context, from, to model.CloudPath) error {
 	if strings.HasPrefix(toRel, fromRel+"/") {
 		return model.E(model.CodeParamMoveIntoSelf, "不能把 %s 复制到它自己的子目录 %s", fromRel, toRel)
 	}
-	return refineSourceMissing(ctx, cli, fromRel, d.copyInner(ctx, cli, fromRel, toRel))
+	cerr := refineSourceMissing(ctx, cli, fromRel, d.copyInner(ctx, cli, fromRel, toRel))
+	if cerr == nil {
+		// 复制会新建/覆盖目标：失效目标目录及其子树（源目录不变）。
+		d.invalidateDir(parentRel(toRel))
+		d.invalidateSubtree(toRel)
+	}
+	return cerr
 }
 
 // copyInner 执行一次复制：原生 COPY 失败于 405 时退化为递归复制。
@@ -341,5 +413,12 @@ func (d *Driver) Delete(ctx context.Context, p model.CloudPath, opts driver.Dele
 	if rel == "" {
 		return model.E(model.CodeParamInvalid, "不能删除账号根")
 	}
-	return cli.remove(ctx, rel)
+	if err := cli.remove(ctx, rel); err != nil {
+		return err
+	}
+	// 删除是幂等的（404 也算成功），但"上一次已删掉"时缓存同样需要清掉残留：
+	// 无论服务端回 204 还是 404，都失效父目录与 rel 子树。
+	d.invalidateDir(parentRel(rel))
+	d.invalidateSubtree(rel)
+	return nil
 }

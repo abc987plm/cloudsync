@@ -9,10 +9,12 @@
 package webdav
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -336,4 +338,56 @@ func readAllN(r io.Reader, n int64) ([]byte, error) {
 	buf := make([]byte, n)
 	_, err := io.ReadFull(r, buf)
 	return buf, err
+}
+
+// ---- 大目录：生成式 multistatus（不去造 4 万个真实文件） ----
+
+// largeDirResponseTemplate 是生成式 multistatus 的单条目模板。
+//
+// 刻意写齐驱动会请求的全部属性（含 RFC 4331 的 quota-*），使单条约 500 字节——
+// 与真实 Nextcloud 的 446B/条 同量级。40000 条 ≈ 20MB，足以超过旧的 16MB 读取上限，
+// 从而让"修前必须红"成立（旧实现 io.LimitReader 静默截断 → XML 解析失败）。
+const largeDirResponseTemplate = `<D:response><D:href>/f%05d.txt</D:href>` +
+	`<D:propstat><D:prop>` +
+	`<D:displayname>f%05d.txt</D:displayname>` +
+	`<D:resourcetype/>` +
+	`<D:getcontentlength>%d</D:getcontentlength>` +
+	`<D:getlastmodified>Mon, 02 Jan 2006 15:04:05 GMT</D:getlastmodified>` +
+	`<D:creationdate>2006-01-02T15:04:05Z</D:creationdate>` +
+	`<D:getetag>"0123456789abcdef0123456789abcdef"</D:getetag>` +
+	`<D:getcontenttype>application/octet-stream</D:getcontenttype>` +
+	`<D:quota-available-bytes>98765432100</D:quota-available-bytes>` +
+	`<D:quota-used-bytes>1234567</D:quota-used-bytes>` +
+	`</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+
+// withGeneratedListing 拦截 PROPFIND Depth:1，直接生成 entries 条子项的 multistatus。
+//
+// 只拦 Depth:1：Init/Stat/Quota 走的 Depth:0 仍交给真实 x/net/webdav 处理，
+// 这样夹具本身依旧是"真实协议服务端"，生成式响应只用于压大目录路径。
+func withGeneratedListing(entries int) fixtureOption {
+	return func(next http.Handler, _ *fixture) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != "PROPFIND" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if strings.TrimSpace(r.Header.Get("Depth")) != "1" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
+			w.WriteHeader(http.StatusMultiStatus)
+			bw := bufio.NewWriterSize(w, 64<<10)
+			defer func() { _ = bw.Flush() }()
+			_, _ = bw.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">`)
+			// 目录自身（Depth:1 必带），驱动会按 CloudID==rel 跳过。
+			_, _ = bw.WriteString(`<D:response><D:href>/</D:href><D:propstat><D:prop>` +
+				`<D:resourcetype><D:collection/></D:resourcetype>` +
+				`</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`)
+			for i := 0; i < entries; i++ {
+				_, _ = fmt.Fprintf(bw, largeDirResponseTemplate, i, i, 1024+i)
+			}
+			_, _ = bw.WriteString(`</D:multistatus>`)
+		})
+	}
 }

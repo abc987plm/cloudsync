@@ -66,13 +66,19 @@ type Driver struct {
 	closed bool
 	// now 可注入的时钟（测试用）。
 	now func() time.Time
+	// listCache 是目录枚举缓存（见 cache.go）：消掉 Readdir 循环里的重复 PROPFIND。
+	listCache *dirListCache
+	// cacheOff 关闭 List 缓存（**仅测试用**：验证"缓存与绕过缓存结果一致"）。
+	// 构造后只读，不在运行期并发修改，故不纳入 mu 保护。
+	cacheOff bool
 }
 
 // New 创建一个未初始化的 WebDAV 驱动。
 func New() *Driver {
 	return &Driver{
-		caps: DefaultCapability(),
-		now:  time.Now,
+		caps:      DefaultCapability(),
+		now:       time.Now,
+		listCache: newDirListCache(),
 	}
 }
 
@@ -131,6 +137,10 @@ func (d *Driver) Init(ctx context.Context, cfg model.AccountConfig) error {
 		d.caps = cfg.CapsOverride.Normalize()
 	}
 	d.mu.Unlock()
+	// 换账号/换配置：旧目录缓存一律作废（rel 是相对路径，跨账号会张冠李戴）。
+	if d.listCache != nil {
+		d.listCache.reset()
+	}
 	if old != nil {
 		old.close()
 	}
@@ -146,6 +156,9 @@ func (d *Driver) Close() error {
 	d.mu.Unlock()
 	if cli != nil {
 		cli.close()
+	}
+	if d.listCache != nil {
+		d.listCache.reset()
 	}
 	return nil
 }

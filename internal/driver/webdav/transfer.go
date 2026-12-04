@@ -101,6 +101,9 @@ func (d *Driver) Upload(ctx context.Context, sess driver.UploadSession, r io.Rea
 	if err != nil {
 		return nil, err
 	}
+	// 上传成功：父目录的枚举缓存必须失效，否则"刚上传的文件刷新看不到"
+	//（正确性依赖这一步，不能等 TTL 自然过期）。目标若是覆盖已有的同名文件同理。
+	d.invalidateDir(parentRel(rel))
 	ent, statErr := cli.propfindOne(ctx, rel)
 	if statErr != nil {
 		// PUT 成功但 PROPFIND 暂时读不到（少数最终一致的实现）：

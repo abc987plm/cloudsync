@@ -13,6 +13,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -44,11 +45,46 @@ var propfindBody = []byte(`<?xml version="1.0" encoding="utf-8"?>
   </D:prop>
 </D:propfind>`)
 
-// maxXMLBytes 是单次 multistatus 响应的读取上限。
+// maxPropfindEntries 是单次 PROPFIND 允许解析的条目数上限。
 //
-// 20000 个条目的 PROPFIND ≈ 6–8MB，16MB 留一倍余量；超出即判协议异常，
-// 而不是让 io.ReadAll 把内存吃光（恶意/故障服务器可能吐无限流）。
-const maxXMLBytes = 16 << 20
+// 依据：真实 Nextcloud 实测 446B/条，100000 条 ≈ 44.6MB —— 已是"单个目录一次枚举"
+// 的实用上限（WinFsp 每次 Readdir 只取 1000 条，十万条目录本身就该拆分或改用支持
+// 分页的服务端）。**这不等于旧的 16MB 字节上限**：按字节截断会把 37565 条的正常目录
+// 误判为协议错误（那是缺陷本身），而按条目上限只在真正超大的目录上给出明确提示。
+const maxPropfindEntries = 100000
+
+// maxPropfindBytes 是流式读取的字节软上限，仅用于防恶意/故障服务端的无限流
+// （或单条属性异常长的畸形响应）。100k 条 ≈ 44.6MB，128MB 留约 3 倍余量；
+// 正常大目录先命中 maxPropfindEntries，不会命中这里。
+const maxPropfindBytes = 128 << 20
+
+// errPropfindTooLarge 是"响应超过字节软上限"的哨兵，用于与 XML 语法错误区分。
+var errPropfindTooLarge = errors.New("webdav: PROPFIND 响应超过读取上限")
+
+// cappedReader 是带上限的流式读取器：读满 remaining 后再探一个字节，
+// 若仍有内容则返回 errPropfindTooLarge（而不是让 XML 解析器把"截断"当语法错误）。
+type cappedReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+// Read 实现 io.Reader。
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		var probe [1]byte
+		n, err := c.r.Read(probe[:])
+		if n > 0 {
+			return 0, errPropfindTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(p)) > c.remaining {
+		p = p[:c.remaining]
+	}
+	n, err := c.r.Read(p)
+	c.remaining -= int64(n)
+	return n, err
+}
 
 // multiStatus 对应 <multistatus>。
 type multiStatus struct {
@@ -90,20 +126,76 @@ type davResourceType struct {
 // isDir 判断该属性集合描述的是否为目录。
 func (p davProp) isDir() bool { return p.ResourceType.Collection != nil }
 
-// parseMultiStatus 解析 multistatus 响应体。
-func parseMultiStatus(raw []byte) (*multiStatus, error) {
-	if len(raw) == 0 {
+// parseMultiStatusStream 以**流式**方式解析 multistatus 响应体。
+//
+// 为什么必须流式（FR：webdav 大目录）：旧实现把整个响应 io.ReadAll 进内存并限制
+// 16MB，超限**静默截断**，于是合法的 40000 条目录被误报成"服务器返回了 HTML 错误页"。
+// 现在逐条 DecodeElement `<response>`，内存峰值只与"单条 + 结果集"有关，不再整段缓存。
+//
+// 护栏：条目数上限 maxPropfindEntries（超限给"目录过大"的明确错误）、字节软上限
+// maxPropfindBytes（防无限流）。两者都不再产生"HTML 错误页"这类误导文案。
+// 命名空间按 local name 匹配（与 davResponse 的 struct tag 一致），不做前缀假设。
+func parseMultiStatusStream(r io.Reader) (*multiStatus, error) {
+	if r == nil {
 		return nil, model.E(model.CodeCloudBusinessUnmapped, "WebDAV 返回了空的 multistatus 响应")
 	}
-	var ms multiStatus
-	if err := xml.Unmarshal(raw, &ms); err != nil {
-		return nil, model.Wrap(model.CodeCloudBusinessUnmapped, err,
-			"WebDAV multistatus 解析失败（可能是服务器返回了 HTML 错误页）")
+	dec := xml.NewDecoder(&cappedReader{r: r, remaining: maxPropfindBytes})
+	ms := &multiStatus{Responses: make([]davResponse, 0, 256)}
+	sawRoot := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, multiStatusStreamError(err)
+		}
+		start, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if !sawRoot {
+			// 根元素必须是 multistatus：HTML 错误页（<html>）、代理登录页（<form>）在这里
+			// 就被明确拒绝，而不是退化成"没有 response 节点"这种模糊提示。
+			if start.Name.Local != "multistatus" {
+				return nil, model.E(model.CodeCloudBusinessUnmapped,
+					"PROPFIND 响应根元素是 <%s>，不是 <multistatus>；可能不是 WebDAV 服务或命中了代理错误页",
+					start.Name.Local)
+			}
+			sawRoot = true
+			continue
+		}
+		if start.Name.Local != "response" {
+			continue
+		}
+		if len(ms.Responses) >= maxPropfindEntries {
+			return nil, model.E(model.CodeCloudBusinessUnmapped,
+				"PROPFIND 响应条目数超过上限 %d（目录过大，请拆分目录或改用支持分页的服务端）",
+				maxPropfindEntries)
+		}
+		var resp davResponse
+		if derr := dec.DecodeElement(&resp, &start); derr != nil {
+			return nil, multiStatusStreamError(derr)
+		}
+		ms.Responses = append(ms.Responses, resp)
+	}
+	if !sawRoot {
+		return nil, model.E(model.CodeCloudBusinessUnmapped, "WebDAV 返回了空的 multistatus 响应")
 	}
 	if len(ms.Responses) == 0 {
 		return nil, model.E(model.CodeCloudBusinessUnmapped, "WebDAV multistatus 不含任何 response 节点")
 	}
-	return &ms, nil
+	return ms, nil
+}
+
+// multiStatusStreamError 把流式解析中的错误翻译成可判定的业务错误。
+func multiStatusStreamError(err error) error {
+	if errors.Is(err, errPropfindTooLarge) {
+		return model.E(model.CodeCloudBusinessUnmapped,
+			"PROPFIND 响应超过读取上限 %d 字节（目录过大或服务端返回了异常长的响应）", maxPropfindBytes)
+	}
+	return model.Wrap(model.CodeCloudBusinessUnmapped, err,
+		"WebDAV multistatus 解析失败（响应不完整或不是合法 XML）")
 }
 
 // mergeProp 把多条 propstat 里 **状态成功** 的属性合并成一条。
