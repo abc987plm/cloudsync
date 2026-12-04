@@ -564,6 +564,28 @@ type MountStore interface {
 	Delete(ctx context.Context, id string) error
 }
 
+// VerifyJobStore 是 verify_jobs 表的读写接口（FR-47 校验作业「落表 + 断点续传」，migration v9）。
+//
+// 作业进度是**唯一事实源**：进程重启后从这里恢复作业，而不是把它当成"可重跑的一次性扫描"。
+// 时间口径统一 Unix 毫秒，0 = 未知/未结束。
+type VerifyJobStore interface {
+	// CreateVerifyJob 幂等写入一行（同 job_id 覆盖进度与阶段），受理新作业时调用。
+	CreateVerifyJob(ctx context.Context, j *model.VerifyJob) error
+	// GetVerifyJob 按 job_id 读取；不存在返回 ErrNodeNotFound（与其它 Get* 同口径，
+	// 调用方 errors.Is 判别后翻译成端点契约要求的 CLOUD_NOT_FOUND）。
+	GetVerifyJob(ctx context.Context, jobID string) (*model.VerifyJob, error)
+	// UpdateVerifyJobProgress 落一页的进度（**每页一次，不是每条一次**）：
+	// cursor/checked/inconsistent/total 以及本次写入时刻 atMs。
+	UpdateVerifyJobProgress(ctx context.Context, jobID string, cursor, checked, inconsistent, total, atMs int64) error
+	// FinishVerifyJob 置阶段；finishedAtMs = 0 表示非终态（续传回到 running），
+	// 终态（done/failed/canceled/interrupted）传入结束时刻。
+	FinishVerifyJob(ctx context.Context, jobID, phase string, finishedAtMs int64) error
+	// ListUnfinishedVerifyJobs 返回 phase='running' 的作业，按 started_at 倒序（最新在前）；
+	// limit <= 0 表示不限制。启动恢复据此把「running」一律改判 interrupted，
+	// 并只自动续传最近若干个。
+	ListUnfinishedVerifyJobs(ctx context.Context, limit int) ([]model.VerifyJob, error)
+}
+
 // Store 是索引存储的聚合根：一个实例对应一个 index.db。
 type Store interface {
 	// UpsertDrive 写入/更新驱动注册镜像（drives 表；账号行的外键目标）。
@@ -588,6 +610,8 @@ type Store interface {
 	PinRecords() PinStore
 	// Mounts 返回 mounts 表（T-22 挂载实现的持久化面）。
 	Mounts() MountStore
+	// VerifyJobs 返回 verify_jobs 表（FR-47 校验作业断点续传的持久化面）。
+	VerifyJobs() VerifyJobStore
 	// SchemaVersion 返回当前库的 PRAGMA user_version。
 	SchemaVersion(ctx context.Context) (int, error)
 	// Ping 检查读写连通性（健康检查用）。

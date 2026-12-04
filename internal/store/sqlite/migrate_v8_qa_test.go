@@ -9,6 +9,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"testing"
@@ -81,10 +82,10 @@ func TestQA_MigrateV7ToV8PreservesOldData(t *testing.T) {
 		t.Fatalf("迁移起点 = %d，期望 7", from)
 	}
 
-	// ① 版本号推进到 8。
+	// ① 版本号推进到最新（v8 之后又加了 v9 verify_jobs，这里跟 SupportedUserVersion 走）。
 	var v int
-	if err := raw.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != 8 {
-		t.Fatalf("迁移后 user_version = %d，期望 8 err=%v", v, err)
+	if err := raw.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != SupportedUserVersion() {
+		t.Fatalf("迁移后 user_version = %d，期望 %d err=%v", v, SupportedUserVersion(), err)
 	}
 
 	// ② 旧表数据全在：逐表断言具体值，而不是只数行数。
@@ -146,8 +147,8 @@ func TestQA_MigrateV7ToV8PreservesOldData(t *testing.T) {
 	}
 	defer func() { _ = db.Close() }()
 	gotV, err := db.SchemaVersion(ctx)
-	if err != nil || gotV != 8 {
-		t.Fatalf("Open 后版本 = %d，期望 8 err=%v", gotV, err)
+	if err != nil || gotV != SupportedUserVersion() {
+		t.Fatalf("Open 后版本 = %d，期望 %d err=%v", gotV, SupportedUserVersion(), err)
 	}
 	// 顺带验证 PinStore 接线可用：老库升级后 placeholder_pin 真的可写可读。
 	if err := db.PinRecords().Upsert(ctx, &model.PinRecord{
@@ -161,19 +162,22 @@ func TestQA_MigrateV7ToV8PreservesOldData(t *testing.T) {
 	}
 }
 
-// TestQA_OpenV9DBStillRejected 反向护栏：新程序打开更高版本库仍必须报 CodeSysDBVersionTooNew，
-// 绝不能因为 v8 迁移落地就悄悄放宽版本检查（评审 P1-15）。
-func TestQA_OpenV9DBStillRejected(t *testing.T) {
+// TestQA_OpenTooNewDBStillRejected 反向护栏：新程序打开更高版本库仍必须报 CodeSysDBVersionTooNew，
+// 绝不能因为迁移落地就悄悄放宽版本检查（评审 P1-15）。
+//
+// 构造的版本号必须**比 SupportedUserVersion 大**：写死 9 在 v9 迁移落地后就会变成
+// "拿当前版本的库去测拒绝"，必然失败。这里用 +1。
+func TestQA_OpenTooNewDBStillRejected(t *testing.T) {
 	ctx := context.Background()
 	path := qaSeedV7DB(t, ctx)
 	raw := openRawDB(t, path)
-	if _, err := raw.ExecContext(ctx, "PRAGMA user_version = 9"); err != nil {
-		t.Fatalf("构造 v9 库失败: %v", err)
+	if _, err := raw.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SupportedUserVersion()+1)); err != nil {
+		t.Fatalf("构造高版本库失败: %v", err)
 	}
 
 	_, err := Open(ctx, Options{Path: path, SkipQuickCheck: true})
 	if err == nil {
-		t.Fatal("v9 库被错误放行")
+		t.Fatal("高版本库被错误放行")
 	}
 	if code := model.CodeOf(err); code != model.CodeSysDBVersionTooNew {
 		t.Fatalf("错误码 = %s，期望 %s（原始 err=%v）", code, model.CodeSysDBVersionTooNew, err)

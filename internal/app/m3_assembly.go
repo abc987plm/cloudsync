@@ -120,8 +120,21 @@ func buildM3Backends(ctx context.Context, in M3BuildInput) (*M3Backends, error) 
 		cm.Close()
 		return nil, err
 	}
+	adapter := NewCacheAPIAdapter(cm, hm, in.Store)
+	// 启动恢复（FR-47「落表 + 断点续传」）：把库里遗留的 running 作业判为 interrupted，
+	// 并自动续传最近一个。恢复失败不阻断启动——校验是幂等只读扫描，最坏是这批作业
+	// 本次不自动续跑（GET 仍可查、DELETE 仍可取消）。
+	if adapter.Verifier != nil {
+		if rErr := adapter.Verifier.Recover(ctx); rErr != nil {
+			log := in.Logger
+			if log == nil {
+				log = slog.Default()
+			}
+			log.Warn("cache_verify_recover_failed", "err", rErr.Error())
+		}
+	}
 	return &M3Backends{
-		CacheAPI:       NewCacheAPIAdapter(cm, hm, in.Store),
+		CacheAPI:       adapter,
 		MountsAPI:      NewMountsAPIAdapter(&mountManagerAdapter{mgr: mm, store: in.Store}),
 		CacheManager:   cm,
 		HydrateManager: hm,

@@ -16,6 +16,7 @@ package cache
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -35,12 +36,17 @@ const (
 	VerifyModeFull  = "full"  // 额外整文件读一遍（发现截断/坏道/短读）
 )
 
-// 作业状态（openapi GET 的 `phase` 是自由字符串，这里给四个取值）。
+// 作业状态（openapi GET 的 `phase` 是自由字符串，这里给五个取值）。
+//
+// interrupted 是本轮新增：进程重启后库里 phase 仍为 running、但没有进程在跑，
+// 说明作业**必然被中断**（依据 internal/app/singleinstance_windows.go 的单实例锁——
+// 同一用户同一数据目录只允许一个进程，库里 running 却没人持有作业 = 上一个进程已死）。
 const (
-	VerifyPhaseRunning  = "running"
-	VerifyPhaseDone     = "done"
-	VerifyPhaseFailed   = "failed"
-	VerifyPhaseCanceled = "canceled"
+	VerifyPhaseRunning     = "running"
+	VerifyPhaseInterrupted = "interrupted" // 重启后发现的中断作业（可续传、可取消）
+	VerifyPhaseDone        = "done"
+	VerifyPhaseFailed      = "failed"
+	VerifyPhaseCanceled    = "canceled"
 )
 
 // 作业参数。
@@ -54,6 +60,14 @@ const (
 	verifyKeepFinished = 32
 	// verifyReadBuf 是全量校验的读缓冲（64KiB 对顺序读足够，不吃内存）。
 	verifyReadBuf = 64 << 10
+	// verifyRecoverLimit 是启动恢复时**自动续传**的作业上限。
+	//
+	// 取 1 的理由：校验作业有单作业并发位（同 package 的 running 字段 / 契约 SYS_BUSY），
+	// 同时只能跑一个；一次重启把历史上十几个 running 作业全部拉起来既没有并发位可用、
+	// 也毫无价值（旧的长跑作业多半已经过时，用户会重新发起）。所以「一律转 interrupted、
+	// 只把最近一个续到 running，其余保持 interrupted 可查可取消」。要改这个数得先放开
+	// 并发位——那是另一条契约决策，不是调参。
+	verifyRecoverLimit = 1
 )
 
 // VerifySnapshot 是一次作业的进度快照（值类型，出锁后不再变）。
@@ -86,12 +100,15 @@ type verifyJob struct {
 
 // Verifier 是校验作业管理器（进程内单例，由 app 装配进 CacheAPIAdapter）。
 //
-// 作业状态**只在内存**：进程重启后校验作业消失，GET 会 404。这是有意的——
-// 校验是幂等的只读扫描，重启后重跑一次即可，没有必要为它建表和迁移。
+// 作业状态**内存 + 落表双源**（M5「落表 + 断点续传」）：
+//   - 落表（VerifyJobStore）是唯一事实源：进程重启后作业仍可查，并可从 cursor 续传；
+//   - 内存 map 是热态缓存与并发位持有者（running 字段）；
+//   - 未装配 jobStore（老测试/未注入）时退化为纯内存，行为与 v8 前一致。
 type Verifier struct {
 	st     store.CacheEntryStore
 	layout *Layout
 	clock  Clock
+	vjobs  store.VerifyJobStore // 作业持久化面（可为 nil：纯内存模式）
 
 	// interval 可被同包测试改成 0（关闭节流）；生产恒为 verifyInterval。
 	interval     time.Duration
@@ -114,6 +131,140 @@ func NewVerifier(st store.CacheEntryStore, layout *Layout, clock Clock) *Verifie
 		interval: verifyInterval, batch: verifyBatch, keepFinished: verifyKeepFinished,
 		jobs: make(map[string]*verifyJob),
 	}
+}
+
+// SetJobStore 注入作业持久化面（app 装配处调用；不注入则退化为纯内存模式）。
+func (v *Verifier) SetJobStore(js store.VerifyJobStore) {
+	if v != nil {
+		v.vjobs = js
+	}
+}
+
+// Recover 是进程启动时的作业恢复（FR-47「落表 + 断点续传」）。
+//
+// 两步：
+//  1. **一律**把库里 phase='running' 的作业转 interrupted。依据是
+//     internal/app/singleinstance_windows.go 的单实例锁：本进程拿锁成功 ⇒ 不可能有
+//     另一个进程在跑同一份索引 ⇒ 库里还写着 running 的作业必然是上一个进程留下的
+//     死作业。不转的话 GET 会永远显示一个"跑不完的 running"。
+//  2. 只把最近 verifyRecoverLimit 个**自动续传**：phase 回 running，从 cursor 继续，
+//     checked/inconsistent 接着累加；其余保持 interrupted，可查可取消。
+//
+// 续传不改变任何既有约束：并发位（只起一个）、10ms/条限速、open_handles>0 跳过、
+// 判死先库后文件、游标严格前进、作业 ctx 挂 Background，全部照旧。
+//
+// 三条边界（改之前先读）：
+//
+//	a) open_handles>0 被跳过的条目重启后**不再扫**——与不重启完全一致（跳过就是跳过），
+//	   续传不会使它变差，也不会回头补扫。
+//	b) full 模式只能按**文件粒度**续传：读到一半的文件不保留字节进度，重启后从
+//	   cursor 指向的下一个文件开始，那个半途文件本轮不重读（下一轮再看）。
+//	c) 「running 必为中断」的唯一依据是单实例锁；若未来放开多实例（同库共享），
+//	   这条推断就不成立，必须改成租约/心跳，否则会把活着的作业误判中断。
+func (v *Verifier) Recover(ctx context.Context) error {
+	if v == nil || v.st == nil || v.layout == nil || v.vjobs == nil {
+		return nil // 未装配持久化面：无从恢复，纯内存模式照旧
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	unfinished, err := v.vjobs.ListUnfinishedVerifyJobs(ctx, 0)
+	if err != nil {
+		return err
+	}
+	if len(unfinished) == 0 {
+		return nil
+	}
+	resumed := 0
+	for i := range unfinished {
+		rec := unfinished[i]
+		// ① 先落库转 interrupted（顺序：先落表后起协程，避免 GET 读到 running 的假活状态）。
+		if err := v.vjobs.FinishVerifyJob(ctx, rec.JobID, VerifyPhaseInterrupted, 0); err != nil {
+			slog.Warn("cache_verify_recover_mark_failed", "job", rec.JobID, "err", err.Error())
+			continue
+		}
+		j := &verifyJob{
+			id: rec.JobID, mode: rec.Mode, phase: VerifyPhaseInterrupted,
+			checked: rec.Checked, inconsistent: rec.Inconsistent, total: rec.Total,
+			cursor: rec.Cursor, startedAt: rec.StartedAt,
+			done: make(chan struct{}),
+		}
+		v.mu.Lock()
+		v.jobs[j.id] = j
+		v.mu.Unlock()
+		// ② 只自动续传最近 N 个（ListUnfinished 已按 started_at 倒序）。
+		if resumed >= verifyRecoverLimit {
+			continue
+		}
+		if v.resume(j) {
+			resumed++
+		}
+	}
+	if resumed > 0 {
+		slog.Info("cache_verify_recovered", "unfinished", len(unfinished), "resumed", resumed)
+	}
+	return nil
+}
+
+// resume 把一条 interrupted 作业拉起为 running 并从 cursor 继续；并发位被占时返回 false。
+//
+// KNOWN-3（本轮修复）：`FinishVerifyJob(running)` 落库失败时**不续跑**。否则库里是
+// `interrupted`、内存是 `running`：用户 GET 走持久化回落看到 interrupted，以为作业停了；
+// 而真崩溃后新进程的 Recover 只捞 phase='running'，这条作业永远捞不回来。宁可明确停在
+// 「可查可取消的 interrupted」，也不要「GET 说断了、实际在跑」。回滚在 v.mu 内做。
+func (v *Verifier) resume(j *verifyJob) bool {
+	v.mu.Lock()
+	if v.running != "" {
+		v.mu.Unlock()
+		return false
+	}
+	if j.phase != VerifyPhaseInterrupted && j.phase != VerifyPhaseRunning {
+		v.mu.Unlock()
+		return false
+	}
+	j.phase = VerifyPhaseRunning
+	j.finishedAt = 0
+	v.running = j.id
+	v.mu.Unlock()
+
+	if v.vjobs != nil {
+		if err := v.vjobs.FinishVerifyJob(context.Background(), j.id, VerifyPhaseRunning, 0); err != nil {
+			slog.Warn("cache_verify_resume_mark_failed", "job", j.id, "err", err.Error())
+			// 回滚到 interrupted：只回滚「仍是我们刚置的状态」，避免覆盖期间被 Cancel 的终态。
+			v.mu.Lock()
+			if j.phase == VerifyPhaseRunning && v.running == j.id {
+				j.phase = VerifyPhaseInterrupted
+				j.finishedAt = 0
+				v.running = ""
+			}
+			v.mu.Unlock()
+			return false
+		}
+	}
+
+	// 落库成功后才创建 ctx/cancel 并起协程。落库窗口内若被 Cancel（phase 已 canceled），
+	// 这里不应再起一个"复活"的循环。
+	ctx, cancel := context.WithCancel(context.Background())
+	v.mu.Lock()
+	if j.phase != VerifyPhaseRunning || v.running != j.id {
+		v.mu.Unlock()
+		cancel()
+		return false
+	}
+	j.done = make(chan struct{})
+	j.cancel = cancel
+	v.mu.Unlock()
+
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("cache_verify_panic", "job", j.id, "panic", rec)
+				v.finish(j, VerifyPhaseFailed)
+			}
+		}()
+		v.run(ctx, j)
+	}()
+	return true
 }
 
 // Start 受理一次校验（异步执行），返回初始快照。
@@ -157,6 +308,17 @@ func (v *Verifier) Start(_ context.Context, mode string) (*VerifySnapshot, error
 	snap := v.snapshotLocked(j)
 	v.mu.Unlock()
 
+	// 落表受理记录：重启后这个 jobId 仍可查、可从 cursor 续传（cursor=0 即从头）。
+	// 落库失败不拒绝受理——校验本身是幂等只读扫描，最坏是这次作业不能续传。
+	if v.vjobs != nil {
+		if err := v.vjobs.CreateVerifyJob(context.Background(), &model.VerifyJob{
+			JobID: j.id, Mode: j.mode, Phase: VerifyPhaseRunning,
+			StartedAt: j.startedAt,
+		}); err != nil {
+			slog.Warn("cache_verify_create_failed", "job", j.id, "err", err.Error())
+		}
+	}
+
 	go func() {
 		defer func() {
 			// panic 兜底：一个坏行不该带走整个进程（P1 十八轮口径）。
@@ -172,6 +334,10 @@ func (v *Verifier) Start(_ context.Context, mode string) (*VerifySnapshot, error
 
 // Progress 返回作业进度；未知 jobID 返回 404。
 //
+// 重启后可查（M5「落表」）：内存里没有该作业时回落到 verify_jobs 表，而不是直接 404。
+// 这样即使作业不属于"最近 N 个自动续传"的那批（只标 interrupted 不续跑），
+// GET 仍能看到它的进度与阶段；真续传起来时 checked 会继续涨（running）。
+//
 // 为什么用 CLOUD_NOT_FOUND 而不是 STORE_NOT_FOUND：契约第 75 行把该端点的 404
 // 码写死成 CLOUD_NOT_FOUND，客户端是按码分支的（STORE_NOT_FOUND 也会拼出 404，
 // 但落到 UI 上是另一句提示）。要改这条得先改契约，别只改代码。
@@ -180,12 +346,29 @@ func (v *Verifier) Progress(jobID string) (*VerifySnapshot, error) {
 		return nil, model.ErrNotBuilt.WithMsg("缓存校验器未装配")
 	}
 	v.mu.Lock()
-	defer v.mu.Unlock()
 	j := v.jobs[jobID]
-	if j == nil {
+	if j != nil {
+		snap := v.snapshotLocked(j)
+		v.mu.Unlock()
+		return snap, nil
+	}
+	v.mu.Unlock()
+	return v.progressFromStore(jobID)
+}
+
+// progressFromStore 是 Progress 的持久化回落：按 job_id 读 verify_jobs 拼快照。
+func (v *Verifier) progressFromStore(jobID string) (*VerifySnapshot, error) {
+	if v.vjobs == nil {
 		return nil, model.E(model.CodeCloudNotFound, "校验作业不存在: %s", jobID)
 	}
-	return v.snapshotLocked(j), nil
+	rec, err := v.vjobs.GetVerifyJob(context.Background(), jobID)
+	if err != nil {
+		if errors.Is(err, store.ErrNodeNotFound) {
+			return nil, model.E(model.CodeCloudNotFound, "校验作业不存在: %s", jobID)
+		}
+		return nil, err
+	}
+	return v.snapshotFromRecord(rec), nil
 }
 
 // Cancel 取消运行中的作业；已结束（done/failed/canceled）返回 SYS_INVALID_STATE 409。
@@ -199,32 +382,73 @@ func (v *Verifier) Cancel(jobID string) (*VerifySnapshot, error) {
 	v.mu.Lock()
 	j := v.jobs[jobID]
 	if j == nil {
+		// 只标 interrupted、未续跑的作业不在内存里——走持久化回落，别 404。
 		v.mu.Unlock()
-		return nil, model.E(model.CodeCloudNotFound, "校验作业不存在: %s", jobID)
+		return v.cancelFromStore(jobID)
 	}
-	if j.phase != VerifyPhaseRunning {
+	if j.phase != VerifyPhaseRunning && j.phase != VerifyPhaseInterrupted {
 		phase := j.phase
 		v.mu.Unlock()
 		return nil, model.E(model.CodeSysInvalidState, "校验作业已结束（%s），无法取消", phase)
 	}
 	// 先置终态再取消：run 每处理一条之前都会读 phase，看到非 running 就收手，
 	// 所以返回给客户端的 checked/inconsistent 不会被后续条目改掉。
+	// interrupted 也允许取消（重启留下的作业，用户可以选择放弃而不是等它续跑）。
 	j.phase = VerifyPhaseCanceled
 	j.finishedAt = v.clock.Now().UnixMilli()
+	finished := j.finishedAt
 	if v.running == jobID {
 		v.running = ""
 	}
-	j.cancel()
+	cancel := j.cancel
+	if cancel != nil {
+		cancel()
+	}
 	snap := v.snapshotLocked(j)
 	v.mu.Unlock()
 
+	// 落表：重启后不能还在库里看到一条"取消不掉的 running/interrupted"。
+	if v.vjobs != nil {
+		if err := v.vjobs.FinishVerifyJob(context.Background(), jobID, VerifyPhaseCanceled, finished); err != nil {
+			slog.Warn("cache_verify_cancel_persist_failed", "job", jobID, "err", err.Error())
+		}
+	}
+
 	// 等 goroutine 退出（最多 2s）：不等的话调用方拿到 200 时文件句柄可能还没释放，
 	// 紧接着的"重新扫描"会和上一轮的残影抢文件。
-	select {
-	case <-j.done:
-	case <-time.After(2 * time.Second):
+	// interrupted 从未起过 run goroutine（cancel==nil），没有需要等的协程。
+	if cancel != nil {
+		select {
+		case <-j.done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 	return snap, nil
+}
+
+// cancelFromStore 取消一条不在内存里的持久化作业（重启后未自动续传的那批）。
+// 终态（done/failed/canceled）返回 SYS_INVALID_STATE 409，与内存路径同口径。
+func (v *Verifier) cancelFromStore(jobID string) (*VerifySnapshot, error) {
+	if v.vjobs == nil {
+		return nil, model.E(model.CodeCloudNotFound, "校验作业不存在: %s", jobID)
+	}
+	rec, err := v.vjobs.GetVerifyJob(context.Background(), jobID)
+	if err != nil {
+		if errors.Is(err, store.ErrNodeNotFound) {
+			return nil, model.E(model.CodeCloudNotFound, "校验作业不存在: %s", jobID)
+		}
+		return nil, err
+	}
+	if rec.Phase != VerifyPhaseRunning && rec.Phase != VerifyPhaseInterrupted {
+		return nil, model.E(model.CodeSysInvalidState, "校验作业已结束（%s），无法取消", rec.Phase)
+	}
+	now := v.clock.Now().UnixMilli()
+	if err := v.vjobs.FinishVerifyJob(context.Background(), jobID, VerifyPhaseCanceled, now); err != nil {
+		return nil, err
+	}
+	rec.Phase = VerifyPhaseCanceled
+	rec.FinishedAt = now
+	return v.snapshotFromRecord(rec), nil
 }
 
 // run 是作业主循环：分页取 → 逐条校验 → 落纠正 → 更新计数。
@@ -286,6 +510,9 @@ func (v *Verifier) run(ctx context.Context, j *verifyJob) {
 			return
 		}
 		j.cursor = next
+		// 页边界落库（每页一次）：崩溃后从下一页继续，不会重扫已完成的页。
+		// 放在 cursor 前进之后：若放在之前，重启会从本页头再扫一遍 → 重复计数。
+		v.persistProgress(j)
 	}
 }
 
@@ -410,18 +637,53 @@ func (v *Verifier) advance(j *verifyJob, bad bool) {
 	v.mu.Unlock()
 }
 
-// finish 收尾：置终态、释放并发位、裁剪历史快照。
+// finish 收尾：落表终态、置内存终态、释放并发位、裁剪历史快照。
+//
+// 顺序（先落表后置内存态，且全程持锁）是刻意的：客户端一旦 GET 到 done/failed，
+// 库里必然也已经是终态——否则"内存已 done、库还 running"的窗口里若进程崩溃，
+// 下次重启会把一个其实已经跑完的作业再判一次 interrupted（还要多续跑一轮空扫描）。
+// 代价是收尾那一刻持锁做一次写事务（经单写者，毫秒级），只发生在作业结束，不在热路径。
 func (v *Verifier) finish(j *verifyJob, phase string) {
 	v.mu.Lock()
-	if j.phase == VerifyPhaseRunning {
-		j.phase = phase
-		j.finishedAt = v.clock.Now().UnixMilli()
+	defer v.mu.Unlock()
+	if j.phase != VerifyPhaseRunning {
+		if v.running == j.id {
+			v.running = ""
+		}
+		v.pruneLocked()
+		return
 	}
+	finished := v.clock.Now().UnixMilli()
+	if v.vjobs != nil {
+		if err := v.vjobs.FinishVerifyJob(context.Background(), j.id, phase, finished); err != nil {
+			slog.Warn("cache_verify_finish_persist_failed", "job", j.id, "phase", phase, "err", err.Error())
+		}
+	}
+	j.phase = phase
+	j.finishedAt = finished
 	if v.running == j.id {
 		v.running = ""
 	}
 	v.pruneLocked()
+}
+
+// persistProgress 把当前页进度落表（每页一次）。作业已非 running 时跳过，
+// 避免取消后又被一次迟到的进度写覆盖计数（phase 本身不受影响）。
+func (v *Verifier) persistProgress(j *verifyJob) {
+	if v.vjobs == nil {
+		return
+	}
+	v.mu.Lock()
+	if j.phase != VerifyPhaseRunning {
+		v.mu.Unlock()
+		return
+	}
+	cursor, checked, inconsistent, total := j.cursor, j.checked, j.inconsistent, j.total
 	v.mu.Unlock()
+	if err := v.vjobs.UpdateVerifyJobProgress(context.Background(), j.id,
+		cursor, checked, inconsistent, total, v.clock.Now().UnixMilli()); err != nil {
+		slog.Warn("cache_verify_progress_persist_failed", "job", j.id, "err", err.Error())
+	}
 }
 
 // pruneLocked 只保留最近 keepFinished 个已结束作业（运行中的永不裁剪）。
@@ -455,17 +717,29 @@ func (v *Verifier) pruneLocked() {
 }
 
 func (v *Verifier) snapshotLocked(j *verifyJob) *VerifySnapshot {
+	return v.etaSnapshot(j.id, j.mode, j.phase, j.checked, j.inconsistent,
+		j.total, j.startedAt, j.finishedAt)
+}
+
+// snapshotFromRecord 把 verify_jobs 行拼成快照（持久化回落 / 取消返回用）。
+func (v *Verifier) snapshotFromRecord(rec *model.VerifyJob) *VerifySnapshot {
+	return v.etaSnapshot(rec.JobID, rec.Mode, rec.Phase, rec.Checked, rec.Inconsistent,
+		rec.Total, rec.StartedAt, rec.FinishedAt)
+}
+
+// etaSnapshot 是快照构造的唯一实现（内存态与持久化态共用，避免 ETA 公式两份）。
+func (v *Verifier) etaSnapshot(jobID, mode, phase string, checked, inconsistent, total, startedAt, finishedAt int64) *VerifySnapshot {
 	now := v.clock.Now().UnixMilli()
 	eta := int64(0)
-	if j.phase == VerifyPhaseRunning && j.checked > 0 && j.total > j.checked {
-		if elapsed := now - j.startedAt; elapsed > 0 {
-			eta = int64(float64(elapsed) / float64(j.checked) * float64(j.total-j.checked))
+	if phase == VerifyPhaseRunning && checked > 0 && total > checked {
+		if elapsed := now - startedAt; elapsed > 0 {
+			eta = int64(float64(elapsed) / float64(checked) * float64(total-checked))
 		}
 	}
 	return &VerifySnapshot{
-		JobID: j.id, Mode: j.mode, Phase: j.phase,
-		Checked: j.checked, Inconsistent: j.inconsistent,
-		Total: j.total, EtaMs: eta,
-		StartedAt: j.startedAt, FinishedAt: j.finishedAt,
+		JobID: jobID, Mode: mode, Phase: phase,
+		Checked: checked, Inconsistent: inconsistent,
+		Total: total, EtaMs: eta,
+		StartedAt: startedAt, FinishedAt: finishedAt,
 	}
 }

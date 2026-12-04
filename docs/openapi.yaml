@@ -4092,7 +4092,12 @@ paths:
 
         `mode` 缺省 `quick`（**不带请求体也等价于 `quick`**——本 requestBody 不是 required）。
         同时只允许一个校验作业：已有作业在跑时返回 409 `SYS_BUSY`。
-        作业为进程内状态，**进程重启后 jobId 失效**（GET 返回 404），重跑即可。
+
+        作业进度**已落表**（`verify_jobs`，迁移 v9），因此**进程重启后 `jobId` 依然有效**：
+        未完成的作业会被识别为 `interrupted` 并从中断处的 `cursor` **自动续传**（不从头重扫），
+        `GET` 继续可查。`interrupted` 是**可取消的终局态**，不是会自动恢复的中间态——
+        启动时只自动续传**最近 1 个**作业（受单作业并发位约束），其余保持 `interrupted`，
+        需 `DELETE` 取消后重新发起。
       requestBody:
         content:
           application/json:
@@ -4124,9 +4129,15 @@ paths:
       description: |
         **实现状态：已实现（2026-12-03，M5 校验作业）**
 
-        `phase` 取值 `running` | `done` | `failed` | `canceled`（维持 string，未加 schema 枚举）；
-        `etaMs` 是预估剩余毫秒，`0` 表示未知或作业已结束。
+        `phase` 取值 `running` | `done` | `failed` | `canceled` | `interrupted`
+        （维持 string，未加 schema 枚举）；
+        `etaMs` 是预估剩余毫秒，`0` 表示未知或作业已结束——**`interrupted` 恒为 `0`**
+        （没在跑的作业不存在"剩余时间"）。
         未知 `jobId` → 404。
+        `phase` 为 `interrupted` 表示「上进程已退出、作业未完成」，进度（`checked`/`inconsistent`）
+        是中断那一刻的落库值，**可能比实际略小**：崩溃窗口内已被判死并纠正的条目，
+        `state` 已转 `corrupt`、不再出现在后续扫描集合里，因此不计入 `checked`
+        （**纠正本身已完成，只是计数偏低**；边界口径见 CONTRACT-DELTA #31）。
       responses:
         "200":
           description: OK
@@ -4152,6 +4163,7 @@ paths:
 
         取消运行中的校验作业：停止扫描、释放句柄、把已发现的 `inconsistent` 结果**保留**
         （不丢弃已完成的纠正动作），作业状态转 `canceled`。
+        **`interrupted` 状态也可取消**（重启留下的作业，用户可以选择放弃而不是等它续跑）。
         作业已结束（done/failed/canceled）时返回 409 `SYS_INVALID_STATE`。
         响应里的 `checked`/`inconsistent` 是**取消那一刻**的计数，之后再 GET 也不会变。
       responses:

@@ -80,6 +80,7 @@ type DB struct {
 	cacheEntries   *cacheEntryStore
 	pinRecords     *pinStore
 	mounts         *mountStore
+	verifyJobs     *verifyJobStore
 }
 
 // Open 打开（必要时创建）索引库，执行自检与迁移，并启动写者 goroutine。
@@ -144,6 +145,7 @@ func Open(ctx context.Context, opts Options) (*DB, error) {
 	db.cacheEntries = &cacheEntryStore{db: db}
 	db.pinRecords = &pinStore{db: db}
 	db.mounts = &mountStore{db: db}
+	db.verifyJobs = &verifyJobStore{db: db}
 	return db, nil
 }
 
@@ -270,6 +272,9 @@ func (d *DB) PinRecords() store.PinStore { return d.pinRecords }
 
 // Mounts 实现 store.Store（表已在 0001 建好，实现供 T-22 使用）。
 func (d *DB) Mounts() store.MountStore { return d.mounts }
+
+// VerifyJobs 实现 store.Store（FR-47 校验作业断点续传，migration v9）。
+func (d *DB) VerifyJobs() store.VerifyJobStore { return d.verifyJobs }
 
 // SchemaVersion 实现 store.Store。
 func (d *DB) SchemaVersion(ctx context.Context) (int, error) {

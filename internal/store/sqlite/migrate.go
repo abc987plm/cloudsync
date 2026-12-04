@@ -32,7 +32,9 @@ import (
 // v8：placeholder_pin 映射表（M3 T-21：CfAPI 的 pin 挂在文件路径上，
 // cache_entries.pin_expire_at 挂在 key_hash 上；切换引擎时双向核对必须能按路径定位 key）。
 // mounts 表已在 0001_init.sql:277 存在，v8 不重复建表（T-22 直接填实现即可）。
-const supportedUserVersion = 8
+// v9：verify_jobs 校验作业进度表（M5 FR-47：作业状态落表、重启可查、从 cursor 断点续传；
+// 此前作业只在内存，重启即丢、GET 404）。
+const supportedUserVersion = 9
 
 // migrationFS 内嵌全部迁移脚本（规则 1：脚本内嵌，文件名单调递增）。
 //

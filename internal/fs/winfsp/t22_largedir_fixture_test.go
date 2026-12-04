@@ -548,11 +548,11 @@ func TestT22_LargeDirA5_MountedReaddir(t *testing.T) {
 	deadline := time.Now().Add(25 * time.Second)
 	for {
 		if time.Now().After(deadline) {
-			t.Fatalf("25s 内 %s 未就绪", root)
+			t.Fatalf("25s 内 %s 未就绪（盘符可能已被占用/是网络盘，或 WinFsp 服务异常）", root)
 		}
 		select {
 		case mErr := <-mountErr:
-			t.Fatalf("挂载循环在就绪前退出（WinFsp 未安装或版本不匹配？）: %v", mErr)
+			t.Fatalf("挂载循环在就绪前退出（盘符 %s 可能已被占用/是网络盘，或 WinFsp 服务异常）: %v", letter, mErr)
 		default:
 		}
 		if _, rErr := os.ReadDir(root); rErr == nil {

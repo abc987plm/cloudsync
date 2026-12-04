@@ -8,8 +8,9 @@
 // Launcher 服务加载 winfsp-x64.dll），于是「挂载/卸载」不再需要人工目视即可验证。
 //
 // 覆盖的验收点（SDD §15 T-22）：
-//   ② 挂载成功后盘符可访问、目录可列举；
-//   ③ 卸载后盘符消失、FUSE 循环正常退出（不留悬挂卷）。
+//
+//	② 挂载成功后盘符可访问、目录可列举；
+//	③ 卸载后盘符消失、FUSE 循环正常退出（不留悬挂卷）。
 //
 // 不覆盖（仍需真机/人工）：
 //   - 资源管理器里的卷标呈现与图标（目视项）；
@@ -24,21 +25,45 @@ import (
 	"time"
 
 	"github.com/cloudsync/drive/internal/driver/mock"
+	"golang.org/x/sys/windows"
 )
 
-// freeDriveLetter 找一个当前不可访问的盘符（已占用的盘符 os.Stat 会成功）。
+// occupiedMask 返回本机已分配的逻辑盘符位图：bit i 对应 'A'+i（Z 是 bit 25）。
+//
+// 为什么不能再用 os.Stat("X:\\") 判空闲：**「路径不可访问」≠「逻辑盘符未被占用」**。
+// 网络盘（DriveType=4，如 \\172.17.27.10\cssyunwei 映射到 Z:）在不可达/超时时
+// os.Stat 同样返回 error，于是被误判为空闲，挂载时撞 `mount point in use`。
+// GetLogicalDrives 读的是内核里的盘符分配表，不受网络可达性影响。
+func occupiedMask() uint32 {
+	m, err := windows.GetLogicalDrives()
+	if err != nil {
+		return 0
+	}
+	return m
+}
+
+// isOccupied 判断盘符是否已被逻辑盘占用（'A'~'Z' 之外一律视为不可用）。
+func isOccupied(mask uint32, letter rune) bool {
+	if letter < 'A' || letter > 'Z' {
+		return true
+	}
+	return mask&(1<<(letter-'A')) != 0
+}
+
+// freeDriveLetter 找一个当前**未被逻辑盘占用**的盘符（位图判据，不是 os.Stat）。
 func freeDriveLetter(t *testing.T, exclude ...string) string {
 	t.Helper()
 	skip := map[string]bool{}
 	for _, e := range exclude {
 		skip[e] = true
 	}
+	mask := occupiedMask() // 只取一次：循环里反复查询既慢又可能看到中间态
 	for c := 'Z'; c >= 'D'; c-- {
 		letter := string(c)
 		if skip[letter] {
 			continue
 		}
-		if _, err := os.Stat(letter + ":\\"); err != nil {
+		if !isOccupied(mask, c) {
 			return letter
 		}
 	}
@@ -95,7 +120,7 @@ func TestT22_MountReaddirUnmount(t *testing.T) {
 	for time.Now().Before(deadline) {
 		select {
 		case mErr := <-mountErr:
-			t.Fatalf("挂载循环在就绪前退出（很可能是 WinFsp 未安装或版本不匹配）: %v", mErr)
+			t.Fatalf("挂载循环在就绪前退出（盘符 %s 可能已被占用/是网络盘，或 WinFsp 服务异常）: %v", letter, mErr)
 		default:
 		}
 		if ents, readErr = os.ReadDir(root); readErr == nil {
@@ -160,20 +185,21 @@ func names(ents []os.DirEntry) []string {
 	return out
 }
 
-// freeDriveLetters 找 n 个当前不可访问的盘符。
+// freeDriveLetters 找 n 个当前**未被逻辑盘占用**的盘符（位图判据，同 freeDriveLetter）。
 func freeDriveLetters(t *testing.T, n int, exclude ...string) []string {
 	t.Helper()
 	skip := map[string]bool{}
 	for _, e := range exclude {
 		skip[e] = true
 	}
+	mask := occupiedMask() // 只取一次
 	var out []string
 	for c := 'Z'; c >= 'D' && len(out) < n; c-- {
 		letter := string(c)
 		if skip[letter] {
 			continue
 		}
-		if _, err := os.Stat(letter + ":\\"); err != nil {
+		if !isOccupied(mask, c) {
 			out = append(out, letter)
 		}
 	}
@@ -244,7 +270,7 @@ func TestT22_EightConcurrentMounts(t *testing.T) {
 			}
 			select {
 			case mErr := <-v.errCh:
-				t.Fatalf("盘符 %s 挂载失败: %v", v.letter, mErr)
+				t.Fatalf("盘符 %s 挂载失败（可能已被占用/是网络盘，或 WinFsp 服务异常）: %v", v.letter, mErr)
 			default:
 			}
 			if _, err := os.ReadDir(v.letter + ":\\"); err == nil {
@@ -269,4 +295,3 @@ func TestT22_EightConcurrentMounts(t *testing.T) {
 		}
 	}
 }
-

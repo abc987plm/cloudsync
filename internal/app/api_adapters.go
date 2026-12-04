@@ -38,6 +38,9 @@ func NewCacheAPIAdapter(cm *cache.Manager, hm *hydrate.Manager, st store.Store) 
 		Now: func() int64 { return time.Now().UnixMilli() }}
 	if cm != nil && st != nil {
 		a.Verifier = cache.NewVerifier(st.CacheEntries(), cm.Layout(), nil)
+		// 作业持久化面（FR-47 断点续传）：装配了它，重启后作业可查、可从 cursor 续传；
+		// 未装配（老测试）则退化为纯内存，行为与 v8 前一致。
+		a.Verifier.SetJobStore(st.VerifyJobs())
 	}
 	return a
 }
