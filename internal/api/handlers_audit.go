@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/service"
 )
 
 // auditItemLimit 是 /audit 单页默认条数（与 store 默认值一致）。
@@ -198,6 +199,20 @@ func auditBatchDeleteDetail(n int, mode string, sample []string) string {
 		detail += " sample=" + strings.Join(sample, ";")
 	}
 	return truncateAuditDetail(detail, auditDetailMaxBytes)
+}
+
+// auditUnbindDetail 组装解绑的 detail：**只记计数与开关，绝不展开 Failed 路径清单**。
+//
+// `UnbindCleanupReport.Failed` 是失败路径清单，一次大批量解绑可能上千条；
+// 用 `%v` 打印整个报告会把 detail 撑成 MB 级（审计行变成半个日志文件，
+// 还能把首屏查询拖垮）。这与批量删除的 detail 同一条纪律：只记"量"，不记"清单"。
+func auditUnbindDetail(cl *service.UnbindCleanupReport) string {
+	if cl == nil {
+		return ""
+	}
+	return truncateAuditDetail(fmt.Sprintf(
+		"deleted=%d trashed=%d failed=%d keptRoot=%v skipped=%v",
+		cl.Deleted, cl.Trashed, len(cl.Failed), cl.KeptRoot, cl.Skipped), auditDetailMaxBytes)
 }
 
 // truncateAuditDetail 按**字节**上限截断，且不切断 UTF-8 字符。

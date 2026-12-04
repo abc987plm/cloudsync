@@ -1136,7 +1136,7 @@ func (s *Server) handleDeleteSyncRoot(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, r, err)
 		return
 	}
-	s.auditWrite(r, model.AuditSyncUnbind, id, fmt.Sprintf("localCleanup=%v", cl))
+	s.auditWrite(r, model.AuditSyncUnbind, id, auditUnbindDetail(cl))
 	// openapi 契约：200 + removed + localCleanup（P0 十五轮增量字段）。
 	WriteOK(w, r, map[string]any{"removed": true, "localCleanup": cl})
 }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/service"
 	"github.com/cloudsync/drive/internal/store"
 )
 
@@ -365,4 +366,101 @@ func mustOK(t *testing.T, rec *httptest.ResponseRecorder) *httptest.ResponseReco
 		t.Fatalf("状态码 = %d，期望 200：%s", rec.Code, rec.Body.String())
 	}
 	return rec
+}
+
+// TestAuditUnbindDetailNeverExpandsFailedPaths 锁住「解绑审计只记计数、不展开失败清单」。
+//
+// 真实缺陷形态：`UnbindCleanupReport.Failed` 上千条时，用 `%v` 打印整个报告会把
+// detail 撑成 MB 级——审计行变成半个日志文件，首屏查询也会被拖垮。这里直接构造
+// 500 条失败路径，断言 detail 有界、只含计数、不含任何路径内容。
+func TestAuditUnbindDetailNeverExpandsFailedPaths(t *testing.T) {
+	failed := make([]string, 0, 500)
+	for i := 0; i < 500; i++ {
+		failed = append(failed, fmt.Sprintf(`D:/sync/root/sub/%04d/被占用.docx`, i))
+	}
+	cl := &service.UnbindCleanupReport{
+		Deleted:  812,
+		Trashed:  3,
+		Failed:   failed,
+		KeptRoot: true,
+	}
+	detail := auditUnbindDetail(cl)
+
+	if len(detail) > auditDetailMaxBytes {
+		t.Fatalf("detail 长度 %d 超过上限 %d（说明把失败清单展开了）", len(detail), auditDetailMaxBytes)
+	}
+	if strings.Contains(detail, `\`) || strings.Contains(detail, "被占用") {
+		t.Fatalf("detail 里出现了路径内容，必须只记计数：%q", detail)
+	}
+	for _, want := range []string{"deleted=812", "trashed=3", "failed=500", "keptRoot=true"} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("detail 缺少 %q：%q", want, detail)
+		}
+	}
+	if got := auditUnbindDetail(nil); got != "" {
+		t.Fatalf("cl 为 nil 时应返回空串，实际 %q", got)
+	}
+}
+
+// TestAuditSyncUnbindCallSiteIsCountOnly 在 **HTTP 层**锁住调用点：
+// 解绑后写进库的 detail 必须是计数形态、有界、不含路径。
+//
+// 为什么不能只测 auditUnbindDetail：只测帮助函数的话，调用点被人改回
+// `fmt.Sprintf("localCleanup=%v", cl)` 时测试依然全绿（函数还在、只是没人调）。
+func TestAuditSyncUnbindCallSiteIsCountOnly(t *testing.T) {
+	a := newHarness(t, harnessOptions{})
+	rec := a.do(http.MethodPost, "/api/v1/sync-roots", map[string]any{
+		"accountId": a.accID, "cloudPath": "docs", "localPath": t.TempDir(),
+		"direction": "down_only",
+	})
+	if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+		t.Fatalf("建盘状态码 = %d：%s", rec.Code, rec.Body.String())
+	}
+	// 建盘响应是影响面 + root 的组合形状，id 在 data.root.id 里。
+	var created struct {
+		Root struct {
+			ID string `json:"id"`
+		} `json:"root"`
+	}
+	data := mustData(t, rec.Body.String())
+	if err := json.Unmarshal(data, &created); err != nil {
+		t.Fatalf("解析建盘响应失败: %v（%s）", err, string(data))
+	}
+	if created.Root.ID == "" {
+		t.Fatalf("建盘响应里没有 root.id：%s", string(data))
+	}
+	rootID := created.Root.ID
+
+	rec = a.do(http.MethodDelete, "/api/v1/sync-roots/"+rootID, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("解绑状态码 = %d：%s", rec.Code, rec.Body.String())
+	}
+
+	rec = mustOK(t, a.do(http.MethodGet, "/api/v1/audit?action="+url.QueryEscape(model.AuditSyncUnbind), nil))
+	var page auditPage
+	if err := json.Unmarshal(mustData(t, mustOK(t, rec).Body.String()), &page); err != nil {
+		t.Fatalf("解析 /audit 响应失败: %v", err)
+	}
+	var row *auditPageItem
+	for i := range page.Items {
+		if page.Items[i].Action == model.AuditSyncUnbind {
+			row = &auditPageItem{
+				ID: page.Items[i].ID, Action: page.Items[i].Action,
+				Target: page.Items[i].Target, Detail: page.Items[i].Detail, At: page.Items[i].At,
+			}
+			break
+		}
+	}
+	if row == nil {
+		t.Fatalf("解绑后没有 sync.unbind 审计行（items=%d）", len(page.Items))
+	}
+	if row.Target != rootID {
+		t.Fatalf("解绑审计 target = %q，期望 %q", row.Target, rootID)
+	}
+	if len(row.Detail) > auditDetailMaxBytes {
+		t.Fatalf("解绑审计 detail 长度 %d 超过上限 %d", len(row.Detail), auditDetailMaxBytes)
+	}
+	if strings.ContainsAny(row.Detail, `/\`) || strings.Contains(row.Detail, "deleted=") == false {
+		t.Fatalf("解绑审计 detail 应为计数形态且不含路径：%q", row.Detail)
+	}
 }
