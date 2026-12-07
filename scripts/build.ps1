@@ -96,17 +96,24 @@ try {
         return
     }
 
+    # git 只用于注入 commit/gitTree，属“锦上添花”：PATH 里没有 git（例如
+    # -NoProfile 子进程、精简安装）时必须退化成 dev/clean，而不是让构建直接失败。
+    # 注意 $ErrorActionPreference = "Stop" 下 `& git ...` 会抛
+    # CommandNotFoundException，所以先探测再用 try 兜住。
     $commit = "dev"
-    if (Test-Path ".git") {
-        $commit = (& git rev-parse --short HEAD 2>$null)
-        if (-not $commit) { $commit = "dev" }
+    $gitTree = "clean"
+    if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path ".git")) {
+        try {
+            $commit = (& git rev-parse --short HEAD 2>$null)
+            if (-not $commit) { $commit = "dev" }
+            $dirty = & git status --porcelain 2>$null
+            if ($dirty) { $gitTree = "dirty" }
+        } catch {
+            $commit = "dev"
+            $gitTree = "clean"
+        }
     }
     $buildTime = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-    $gitTree = "clean"
-    if (Test-Path ".git") {
-        $dirty = & git status --porcelain 2>$null
-        if ($dirty) { $gitTree = "dirty" }
-    }
 
     $ldflags = @(
         "-X github.com/cloudsync/drive/internal/version.Version=$Version",
