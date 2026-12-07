@@ -6,8 +6,10 @@
 //     NotSupport/NotImplement —— 语义明确，直接映射；
 //  2. 业务错误串：alist 驱动把云盘业务码拼进 error 文本（天翼的
 //     InvalidSessionKey / 验证码 / 登录失败…），按子串表匹配；
-//     网络类症状词（超时/重置/DNS）也在这一层显式登记——它们同样只能从
-//     文本里看出来（189pc 的 S3 直传超时由服务端 S3 客户端转述）；
+//     网络类症状词（连接超时/连接被重置/域名解析失败/no such host 等）也在这一层
+//     显式登记——它们同样只能从文本里看出来（189pc 的 S3 直传超时由服务端
+//     S3 客户端转述）。中文侧只用带限定词的短语，与「会话超时」（凭证过期）
+//     严格分开：同样两个字，一边要重新授权，一边只要退避重试。
 //  3. 兜底：未识别一律 CLOUD_BUSINESS_UNMAPPED（原文保留），禁止静默降级。
 //
 // 注意兜底的实际裁决：transport.Decide 把 CLOUD_BUSINESS_UNMAPPED 判为
@@ -49,6 +51,12 @@ var bizRules = []bizRule{
 	{substr: "用户名或密码", code: model.CodeAuthFailed},
 	{substr: "username or password", code: model.CodeAuthFailed},
 	{substr: "login failed", code: model.CodeAuthFailed},
+	// 中文「超时」必须按语义分两侧：会话/登录超时 = 凭证过期（停账号重新授权），
+	// 连接/网络超时 = 可退避重试。这两条必须排在下面的**中文网络规则之前**，
+	// 否则「会话超时」会被当成网络抖动无限退避，把「该重新授权」拖成「一直在试」
+	// （QA 复验 P1）。注意也不能写成裸「超时」，那会把两条的区分彻底抹掉。
+	{substr: "会话超时", code: model.CodeAuthExpired},
+	{substr: "登录超时", code: model.CodeAuthExpired},
 	{substr: "验证码", code: model.CodeAuthCaptchaRequired},
 	{substr: "verify code", code: model.CodeAuthCaptchaRequired},
 	{substr: "captcha", code: model.CodeAuthCaptchaRequired},
@@ -63,10 +71,37 @@ var bizRules = []bizRule{
 	{substr: "storage is full", code: model.CodeParamQuotaExceeded},
 	{substr: "exceed quota", code: model.CodeParamQuotaExceeded},
 	// ---- 资源 ----
+	// 「找不到主机/域名/服务器/网络」是 DNS 症状，**必须先于宽泛的「找不到」**
+	// 命中：具体优先于宽泛（实证 `找不到云端主机: no such host` 曾落
+	// CLOUD_NOT_FOUND 终态失败）。既有的「找不到」保持不变，仍覆盖
+	// 「找不到文件」这类真正的"云端无此条目"。
+	{substr: "找不到主机", code: model.CodeNetDNS},
+	{substr: "找不到域名", code: model.CodeNetDNS},
+	{substr: "找不到服务器", code: model.CodeNetDNS},
+	{substr: "找不到网络", code: model.CodeNetDNS},
+	// 实证原文的用词是「找不到**云端**主机: no such host」，中间夹了两个字，
+	// 上面那四条子串都命中不了，故单列一条（子串匹配不做词法切分）。
+	{substr: "找不到云端主机", code: model.CodeNetDNS},
 	{substr: "已存在", code: model.CodeCloudConflict},
 	{substr: "already exists", code: model.CodeCloudConflict},
 	{substr: "找不到", code: model.CodeCloudNotFound},
 	{substr: "not exist", code: model.CodeCloudNotFound},
+	// ---- 网络抖动：中文症状词（QA 复验 P1：中文文案此前无规则 → unmapped 终态失败）----
+	//
+	// 位置：资源段之后、英文症状词段之前（顺序自检见
+	// TestChineseNetRulesOrdering）。**禁止使用裸「超时」**——「会话超时/登录超时」
+	// 已在前面的认证段捕获，裸词只会让两类语义互相抢；这里只用带限定词的中文短语，
+	// 每个短语都自证"这是传输层症状"。
+	{substr: "连接超时", code: model.CodeNetTimeout},
+	{substr: "操作超时", code: model.CodeNetTimeout},
+	{substr: "请求超时", code: model.CodeNetTimeout},
+	{substr: "网络超时", code: model.CodeNetTimeout},
+	{substr: "响应超时", code: model.CodeNetTimeout},
+	{substr: "连接被重置", code: model.CodeNetReset},
+	{substr: "连接已重置", code: model.CodeNetReset},
+	{substr: "连接被拒绝", code: model.CodeNetReset},
+	{substr: "域名解析失败", code: model.CodeNetDNS},
+	{substr: "无法解析域名", code: model.CodeNetDNS},
 	// ---- 网络抖动：传输层症状（P0：天翼 189pc 的 S3 直传超时被当成 unmapped）----
 	//
 	// 依据：189pc 的直传由**服务端** S3 客户端发起，客户端侧只能看到它转述的
@@ -103,32 +138,50 @@ func mapError(op string, err error) error {
 	}
 	// 第 1 层：上下文取消（引擎据此区分"用户取消"与"网络故障"）。
 	if errors.Is(err, context.Canceled) {
-		return model.E(model.CodeNetCanceled, "%s: %v", op, err)
+		return model.E(model.CodeNetCanceled, "%s", errorMessage(op, err))
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return model.E(model.CodeNetTimeout, "%s: %v", op, err)
+		return model.E(model.CodeNetTimeout, "%s", errorMessage(op, err))
 	}
 	// 第 1 层：alist 哨兵错误（经 errs.NewErr 包装后 Cause 仍可判定）。
 	switch {
 	case alisterrs.IsObjectNotFound(err):
-		return model.E(model.CodeCloudNotFound, "%s: %v", op, err)
+		return model.E(model.CodeCloudNotFound, "%s", errorMessage(op, err))
 	case errors.Is(err, alisterrs.StorageNotFound):
 		// 存储实例丢失说明适配层的内存合成出了问题，归系统内部错误。
-		return model.E(model.CodeSysInternal, "%s: %v", op, err)
+		return model.E(model.CodeSysInternal, "%s", errorMessage(op, err))
 	case alisterrs.IsNotSupportError(err):
-		return model.E(model.CodeDriverUnsupported, "%s: %v", op, err)
+		return model.E(model.CodeDriverUnsupported, "%s", errorMessage(op, err))
 	case alisterrs.IsNotImplement(err):
-		return model.E(model.CodeDriverUnsupported, "%s: %v", op, err)
+		return model.E(model.CodeDriverUnsupported, "%s", errorMessage(op, err))
 	}
 	// 第 2 层：业务错误串匹配。
 	msg := strings.ToLower(err.Error())
 	for _, r := range bizRules {
 		if strings.Contains(msg, r.substr) {
-			return model.E(r.code, "%s: %v", op, err)
+			return model.E(r.code, "%s", errorMessage(op, err))
 		}
 	}
 	// 第 3 层：兜底 —— 未识别一律 unmapped，原文保留供诊断。
-	return model.E(model.CodeCloudBusinessUnmapped, "%s: %v", op, err)
+	return model.E(model.CodeCloudBusinessUnmapped, "%s", errorMessage(op, err))
+}
+
+// errorMessage 拼「操作名 + 底层错误」的诊断文案，并做**前缀去重**。
+//
+// 为什么需要：189pc 的 RespErr.Error() 自己就以 "Upload: code: S3ClientException…"
+// 开头（third_party/alist/drivers/189pc/types.go:53），而调用点已经传了 op="Upload"，
+// 于是线上 error_detail 成了 "Upload: Upload: code: S3ClientException…"（用户可见的
+// 重复前缀，且首个 Upload 之外的上下文信息为零）。这里只在文本已以 "op:" 开头时
+// 不再叠加，其余情形保持原有 "<op>: <err>" 形态（不改变任何调用点的文案契约）。
+func errorMessage(op string, err error) string {
+	s := err.Error()
+	if op != "" && len(s) > len(op) && strings.EqualFold(s[:len(op)], op) && s[len(op)] == ':' {
+		return s
+	}
+	if op == "" {
+		return s
+	}
+	return op + ": " + s
 }
 
 // isUnsupported 判断错误是否"驱动不支持"（上层据此走降级路径）。

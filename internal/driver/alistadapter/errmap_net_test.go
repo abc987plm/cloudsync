@@ -74,6 +74,11 @@ func TestNetRulesDoNotStealBusinessRules(t *testing.T) {
 		{"already exists", "object already exists", model.CodeCloudConflict},
 		{"未找到", "云端路径不存在: not exist", model.CodeCloudNotFound},
 		{"限流", "Too Many Requests", model.CodeLimitRate429},
+		// QA 复验回归：中文宽泛词「找不到」仍须覆盖"云端真的没这个文件"，
+		// 不得被新加的「找不到主机/域名/服务器/网络」抢走；也不是网络症状。
+		{"找不到文件", "找不到文件: a.pdf", model.CodeCloudNotFound},
+		{"空间不足", "空间不足，配额已用尽", model.CodeParamQuotaExceeded},
+		{"验证码", "需要输入验证码", model.CodeAuthCaptchaRequired},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -131,5 +136,104 @@ func TestAdapterUploadTimeoutChainsToBackoff(t *testing.T) {
 	}
 	if d.Code != model.CodeNetTimeout {
 		t.Errorf("裁决回带的错误码 = %s, 期望 %s", d.Code, model.CodeNetTimeout)
+	}
+}
+
+// TestMapErrorChineseNetworkTexts 中文网络症状词（QA 复验 P1）：
+// 中文文案此前一条规则都没有，全部落 CLOUD_BUSINESS_UNMAPPED 终态失败。
+func TestMapErrorChineseNetworkTexts(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  string
+		want model.Code
+	}{
+		{"连接超时", "上传失败：连接超时，请稍后重试", model.CodeNetTimeout},
+		{"操作超时", "操作超时（耗時 30000ms）", model.CodeNetTimeout},
+		{"请求超时", "请求超时，服务端未响应", model.CodeNetTimeout},
+		{"网络超时", "网络超时", model.CodeNetTimeout},
+		{"响应超时", "响应超时：等待 60s 未收到数据", model.CodeNetTimeout},
+		{"连接被重置", "连接被重置 (connection reset)", model.CodeNetReset},
+		{"连接已重置", "连接已重置", model.CodeNetReset},
+		{"连接被拒绝", "连接被拒绝：目标端口未监听", model.CodeNetReset},
+		{"域名解析失败", "域名解析失败: mini189.cn", model.CodeNetDNS},
+		{"无法解析域名", "无法解析域名", model.CodeNetDNS},
+		// P2：宽泛的「找不到」抢走 DNS 症状的真实文案。
+		{"找不到云端主机", "找不到云端主机: no such host", model.CodeNetDNS},
+		{"找不到主机", "找不到主机", model.CodeNetDNS},
+		{"找不到域名", "找不到域名", model.CodeNetDNS},
+		{"找不到服务器", "找不到服务器", model.CodeNetDNS},
+		{"找不到网络", "找不到网络位置", model.CodeNetDNS},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := model.CodeOf(mapError("Upload", errors.New(c.msg)))
+			if got != c.want {
+				t.Fatalf("code = %s, 期望 %s（原文: %s）", got, c.want, c.msg)
+			}
+		})
+	}
+}
+
+// TestChineseNetRulesOrdering 顺序自检（本轮最容易踩的坑）。
+//
+// 「超时」两个字在中文文案里有两种语义，落错的代价完全不同：
+//   - 会话超时 / 登录超时 → AUTH_EXPIRED（停账号、等用户重新授权）；
+//   - 连接超时 / 网络超时 → NET_TIMEOUT（可退避重试）。
+//
+// 「验证码」规则在认证段更靠前，故「验证码超时」必须仍归 CAPTCHA，
+// 不能被后面的中文网络规则抢走。
+func TestChineseNetRulesOrdering(t *testing.T) {
+	cases := []struct {
+		name   string
+		msg    string
+		want   model.Code
+		policy transport.Policy
+	}{
+		{"会话超时→凭证过期", "会话超时，请重新登录", model.CodeAuthExpired, transport.PolicyAccountStop},
+		{"登录超时→凭证过期", "登录超时", model.CodeAuthExpired, transport.PolicyAccountStop},
+		{"验证码超时→验证码", "验证码超时，请重新获取", model.CodeAuthCaptchaRequired, transport.PolicyAccountStop},
+		{"连接超时→网络", "连接超时", model.CodeNetTimeout, transport.PolicyBackoff},
+		{"网络超时→网络", "网络超时", model.CodeNetTimeout, transport.PolicyBackoff},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := mapError("Upload", errors.New(c.msg))
+			if got := model.CodeOf(err); got != c.want {
+				t.Fatalf("code = %s, 期望 %s（原文: %s）", got, c.want, c.msg)
+			}
+			if d := transport.Decide(err, 1); d.Policy != c.policy {
+				t.Fatalf("裁决 = %s, 期望 %s（code=%s）", d.Policy, c.policy, d.Code)
+			}
+		})
+	}
+}
+
+// TestMapErrorMessageNoDuplicateOpPrefix 诊断文案不得出现 "Upload: Upload: …"
+// （线上 error_detail 原文的双前缀）。
+func TestMapErrorMessageNoDuplicateOpPrefix(t *testing.T) {
+	// 189pc 的 RespErr.Error() 自带 "Upload: " 前缀。
+	ae, ok := model.AsAppError(mapError("Upload", errors.New(s3TimeoutText)))
+	if !ok || ae == nil {
+		t.Fatalf("应映射为 AppError")
+	}
+	msg := ae.Msg
+	if strings.Contains(msg, "Upload: Upload:") {
+		t.Fatalf("op 前缀重复: %s", msg)
+	}
+	if !strings.HasPrefix(msg, "Upload: code: S3ClientException") {
+		t.Fatalf("文案应保留一次 op 前缀 + 原始错误: %s", msg)
+	}
+	if strings.Count(ae.Error(), "Upload:") != 1 {
+		t.Fatalf("完整文案只应出现一次 op: %s", ae.Error())
+	}
+	// 非前缀情形仍按 "<op>: <err>" 拼接（不改变其它调用点的文案形态）。
+	plainAE, _ := model.AsAppError(mapError("List", errors.New("连接超时")))
+	if plainAE == nil || !strings.HasPrefix(plainAE.Msg, "List: 连接超时") {
+		t.Fatalf("普通错误应带 op 前缀: %v", plainAE)
+	}
+	// 前缀不是 op 而是别的词（如 "Uploads"）时不得误判为已带前缀。
+	otherAE, _ := model.AsAppError(mapError("Upload", errors.New("Uploads failed")))
+	if otherAE == nil || !strings.HasPrefix(otherAE.Msg, "Upload: Uploads failed") {
+		t.Fatalf("非 \"<op>:\" 前缀应照常拼接: %v", otherAE)
 	}
 }
