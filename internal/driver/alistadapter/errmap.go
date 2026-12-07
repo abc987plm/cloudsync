@@ -83,8 +83,14 @@ var bizRules = []bizRule{
 	// 同理也**不收**「找不到网络位置」——实证原文正是「找不到**网络位置的该项目**」，
 	// 加这条等于把刚修掉的误判原样装回去。要覆盖网络不可达，只收**限定词完整、
 	// 且不会与"某路径下的文件不存在"混读**的短语：`找不到网络路径`（Windows
-	// ERROR_BAD_NETPATH 的原话，指向共享路径本身不可达）与下面两条不含「找不到」
-	// 的表述（无法连接服务器 / 服务器无响应）。
+	// ERROR_BAD_NETPATH 的原话，指向共享路径本身不可达）。
+	//
+	// 顺序不变式：本段的「找不到 X 主机/域名」之所以仍排在宽泛的「找不到」之前，
+	// 是因为**宽泛规则必须让位给指向解析目标的窄规则**——这与「业务码先于症状词」
+	// 并不矛盾：后者约束的是"宽业务词 vs 窄症状词"，前者是"宽症状词 vs 窄症状词"，
+	// 两者各自成立。而不含「找不到」的 `无法连接服务器 / 服务器无响应` 属**症状词**，
+	// 已下移到中文症状词段（须排在业务码「已存在」之后），以免混合文案
+	// `文件已存在；服务器无响应` 被抢判成 NET_DNS。
 	{substr: "找不到主机", code: model.CodeNetDNS},
 	{substr: "找不到域名", code: model.CodeNetDNS},
 	// 实证原文的用词是「找不到**云端**主机: no such host」，中间夹了两个字，
@@ -92,9 +98,6 @@ var bizRules = []bizRule{
 	{substr: "找不到云端主机", code: model.CodeNetDNS},
 	// 网络路径本身不可达（有"路径"限定，不与"路径下的文件"混读）。
 	{substr: "找不到网络路径", code: model.CodeNetDNS},
-	// 服务器不可达的**不含「找不到」**的表述：不会与"文件不存在"混淆。
-	{substr: "无法连接服务器", code: model.CodeNetDNS},
-	{substr: "服务器无响应", code: model.CodeNetDNS},
 	{substr: "已存在", code: model.CodeCloudConflict},
 	{substr: "already exists", code: model.CodeCloudConflict},
 	{substr: "找不到", code: model.CodeCloudNotFound},
@@ -115,6 +118,12 @@ var bizRules = []bizRule{
 	{substr: "连接被拒绝", code: model.CodeNetReset},
 	{substr: "域名解析失败", code: model.CodeNetDNS},
 	{substr: "无法解析域名", code: model.CodeNetDNS},
+	// 服务器不可达的**不含「找不到」**的表述：不会与"文件不存在"混淆。
+	// 但它是**症状词**，必须排在业务码（已存在 / 找不到 / not exist）之后，
+	// 否则混合文案 `文件已存在；服务器无响应` 会被抢判成 NET_DNS（退避重试），
+	// 而非 CLOUD_CONFLICT（终态失败）。故这两条位于本段（宽业务词之后）。
+	{substr: "无法连接服务器", code: model.CodeNetDNS},
+	{substr: "服务器无响应", code: model.CodeNetDNS},
 	// ---- 网络抖动：传输层症状（P0：天翼 189pc 的 S3 直传超时被当成 unmapped）----
 	//
 	// 依据：189pc 的直传由**服务端** S3 客户端发起，客户端侧只能看到它转述的

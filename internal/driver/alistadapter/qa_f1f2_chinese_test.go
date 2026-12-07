@@ -117,10 +117,14 @@ func TestQAF1NotFoundServerFileMixed(t *testing.T) {
 		t.Logf("残留确认：`找不到网络路径上的文件` → NET_DNS（有界退避 5 次后 failed）")
 	}
 
-	// 顺序异味的探针（docs 里"业务码先于症状词"的不变式）：三条新 DNS 规则排在
-	// 「已存在」之前，故冲突语义会被吞。仅记录，交 lead 裁定是否调序。
+	// 正向锁点（docs 里"业务码先于症状词"的不变式）：`无法连接服务器 / 服务器无响应`
+	// 已下移到中文症状词段、排在业务码「已存在」之后，故冲突语义必须被保住。
+	// 一旦有人把这两条 DNS 规则挪回「已存在」之前，这里立刻变红（主理人授权的跨人改测试）。
 	if got := model.CodeOf(mapError("Upload", errors.New("文件已存在；服务器无响应"))); got != model.CodeCloudConflict {
-		t.Logf("顺序异味：`文件已存在；服务器无响应` → %s（期望 CLOUD_CONFLICT；新 DNS 规则排在「已存在」之前）", got)
+		t.Errorf("`文件已存在；服务器无响应` → %s，期望 CLOUD_CONFLICT（DNS 症状词必须在业务码之后）", got)
+	}
+	if d := transport.Decide(mapError("Upload", errors.New("文件已存在；服务器无响应")), 1); d.Policy != transport.PolicyFail {
+		t.Errorf("`文件已存在；服务器无响应` 裁决 = %s，期望 PolicyFail", d.Policy)
 	}
 }
 
