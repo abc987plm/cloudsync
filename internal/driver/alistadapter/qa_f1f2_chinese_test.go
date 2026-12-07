@@ -70,28 +70,57 @@ func TestQAF1OrderingMatrix(t *testing.T) {
 
 // TestQAF1NotFoundServerFileMixed DNS 症状词 + 文件语义的混合文案（挑刺项）。
 //
-// 现状：命中「找不到服务器」→ NET_DNS。量化代价：不是无限退避，而是最多
-// MaxAttempt(5) 次空转后以 NET_DNS 终态失败 —— 码错（用户以为是网络问题）、
-// 观测错（重试 5 次无意义）、且失败被推迟。属语义误判，不是死循环。
+// TestQAF1NotFoundServerFileMixed 「DNS 症状词 + 文件语义」混合文案（第二轮挑刺项）。
+//
+// 历史：c500e96 收了裸「找不到服务器/找不到网络」→ 这两句被判 NET_DNS（码错 + 多耗
+// 7.5s 退避）。cfd7477 收回这两条后，本用例改为**正向锁点**：混读文案必须落
+// CLOUD_NOT_FOUND；一旦有人把裸短语加回去，这里立刻变红。
 func TestQAF1NotFoundServerFileMixed(t *testing.T) {
-	msgs := []string{
+	// 真·文件不存在（含"服务器/网络位置"字样）：必须是未找到，不得判 DNS。
+	for _, m := range []string{
 		"找不到服务器上的文件: qa.pdf",
 		"找不到服务器上的文件",
 		"找不到网络位置的该项目",
-	}
-	for _, m := range msgs {
+	} {
 		err := mapError("Upload", errors.New(m))
-		code := model.CodeOf(err)
-		d := transport.Decide(err, 1)
-		t.Logf("混合文案 %q → code=%s policy=%s", m, code, d.Policy)
-		if code == model.CodeNetDNS && d.Policy != transport.PolicyBackoff {
-			t.Errorf("DNS 码却未退避，策略表不一致")
+		if got := model.CodeOf(err); got != model.CodeCloudNotFound {
+			t.Errorf("混合文案 %q 应判 CLOUD_NOT_FOUND，实际 %s（policy=%s）",
+				m, got, transport.Decide(err, 1).Policy)
+		}
+		if d := transport.Decide(err, 1); d.Policy != transport.PolicyFail {
+			t.Errorf("混合文案 %q 不应重试，实际 %s", m, d.Policy)
 		}
 	}
-	// 对照：语义等价的本地缺失说法（含"文件"字样）落到未找到 —— 说明语义差别
-	// 只由"服务器/网络"这类词决定，用户随手一说的"找不到服务器上的文件"会被判成 DNS。
+
+	// 网络不可达（短语限定完整、不与"某路径下的文件不存在"混读）：仍须 NET_DNS。
+	for _, m := range []string{
+		"找不到网络路径",
+		"无法连接服务器",
+		"服务器无响应",
+	} {
+		if got := model.CodeOf(mapError("Upload", errors.New(m))); got != model.CodeNetDNS {
+			t.Errorf("%q 应判 NET_DNS，实际 %s", m, got)
+		}
+	}
+
+	// 对照：语义等价的本地缺失说法（含"文件"字样）落到未找到。
 	if got := model.CodeOf(mapError("Upload", errors.New("找不到文件: qa.pdf"))); got != model.CodeCloudNotFound {
 		t.Fatalf("「找不到文件」应为 CLOUD_NOT_FOUND，实际 %s", got)
+	}
+
+	// 已知残留（子串匹配不做词法切分，工程师已报备、待 lead 裁定）：
+	// 「找不到网络路径上的文件」仍命中「找不到网络路径」→ NET_DNS。
+	// 这里只记录不判红，避免拦下已裁定"可接受"的取舍；一旦收紧请改成断言 CLOUD_NOT_FOUND。
+	if got := model.CodeOf(mapError("Upload", errors.New("找不到网络路径上的文件: a.pdf"))); got != model.CodeNetDNS {
+		t.Logf("残留已变化：`找不到网络路径上的文件` → %s（现已非 NET_DNS）", got)
+	} else {
+		t.Logf("残留确认：`找不到网络路径上的文件` → NET_DNS（有界退避 5 次后 failed）")
+	}
+
+	// 顺序异味的探针（docs 里"业务码先于症状词"的不变式）：三条新 DNS 规则排在
+	// 「已存在」之前，故冲突语义会被吞。仅记录，交 lead 裁定是否调序。
+	if got := model.CodeOf(mapError("Upload", errors.New("文件已存在；服务器无响应"))); got != model.CodeCloudConflict {
+		t.Logf("顺序异味：`文件已存在；服务器无响应` → %s（期望 CLOUD_CONFLICT；新 DNS 规则排在「已存在」之前）", got)
 	}
 }
 

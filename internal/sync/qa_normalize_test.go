@@ -145,10 +145,13 @@ func TestQANewSyncTaskUploadEmptyCloudPrefix(t *testing.T) {
 // 归一会把 a\b.pdf 视作 a/b.pdf —— 若云端两者同时存在，它们的 sync 键相同。
 //
 // 结论（写进断言只是把风险量化，不是缺陷判定）：
-//   - Windows 本地根本无法表示名字含 "\" 的文件（它是分隔符），
-//     所以「本地→云端」方向不会产生这种名字；
-//   - 只有网页端/其他客户端能造出这种名字，此时归一会让它**被当成子目录路径**，
-//     与真实存在的 a/b.pdf 冲突（nodes / sync_state 键相同，二者互相覆盖）。
+//   - 「本地→云端」方向不会产出这种名字，但**原因不是平台限制**：Windows 本地
+//     表示不了含 "\" 的文件名（它是分隔符），而 Linux/macOS 本地**允许**；
+//     真正的保险是归一时机——本产品在上传/建目录**写云端之前**就已归一，
+//     于是含 "\" 的本地名只会被传到 "a/b.pdf"。
+//   - 因此这种名字只可能由网页端/其他客户端造出；一旦存在，归一会让它
+//     **被当成子目录路径**，与真实存在的 a/b.pdf 同键（nodes / sync_state
+//     互相覆盖）。措辞已与 CONTRACT-DELTA #36（4eb8155 更正）对齐。
 func TestQACloudNameWithBackslashAliasing(t *testing.T) {
 	backslashName := `a\b.pdf`
 	slashPath := "a/b.pdf"
