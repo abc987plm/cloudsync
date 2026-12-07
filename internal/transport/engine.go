@@ -448,7 +448,7 @@ func (e *Engine) runTask(parent context.Context, id string) {
 			err = ctx.Err()
 		}
 		if err == nil {
-			e.finishOK(parent, id, task)
+			e.finishOK(parent, id, task, attempt)
 			return
 		}
 		// 用户取消：落 canceled（用 parent 的"不带取消"副本去写库，否则写不进去）。
@@ -510,9 +510,13 @@ func (e *Engine) execute(ctx context.Context, t *model.TransferTask) error {
 }
 
 // finishOK 落完成态。
-func (e *Engine) finishOK(parent context.Context, id string, t *model.TransferTask) {
+//
+// attempt 是真实尝试次数（第几次才成功）：同样要落库，否则成功任务恒显示
+// "试了 0 次"，与失败任务的口径自相矛盾（见 recordAttempt 的说明）。
+func (e *Engine) finishOK(parent context.Context, id string, t *model.TransferTask, attempt int) {
 	ctx := context.WithoutCancel(parent)
 	now := e.now().UnixMilli()
+	e.recordAttempt(ctx, t, attempt)
 	if err := e.opts.Store.Transfers().SetState(ctx, id, model.TransferDone, "", "", now); err != nil {
 		e.opts.Logger.Warn("transport.finish_failed", "id", id, "err", err)
 	}
@@ -618,8 +622,29 @@ func (e *Engine) applyDecision(taskCtx, parent context.Context, t *model.Transfe
 	return e.fail(ctx, t, d, attempt, now)
 }
 
+// recordAttempt 把真实尝试次数写进 transfer_tasks.attempt（P1：attempt 记账）。
+//
+// 为什么必须单独写：attempt 是 UI/DB 上「这个文件试了几次」的唯一来源。
+// 此前只有 PolicyAccountStop 分支经 SaveProgress 落 attempt，终态失败/成功都
+// 停在插入时的 0——线上任务 error_code=CLOUD_BUSINESS_UNMAPPED 却 attempt=0，
+// 用户根本看不出首轮 + 父目录重试都发生过（也无法判断"再点一次"是否有意义）。
+//
+// 复用 SaveProgress 而不是新增 store 方法：attempt 与 uploaded_bytes /
+// chunk_bitmap / remote_session 同属那一行的一次进度快照，语义一致且不动
+// store 接口；nextRetryAt 传 nil（终态没有下次重试）。
+func (e *Engine) recordAttempt(ctx context.Context, t *model.TransferTask, attempt int) {
+	if attempt <= 0 {
+		return
+	}
+	if err := e.opts.Store.Transfers().SaveProgress(ctx, t.ID, t.UploadedBytes,
+		t.ChunkBitmap, t.RemoteSession, attempt, nil); err != nil {
+		e.opts.Logger.Warn("transport.persist_attempt_failed", "id", t.ID, "err", err)
+	}
+}
+
 // fail 落终态失败。
 func (e *Engine) fail(ctx context.Context, t *model.TransferTask, d Decision, attempt int, now int64) bool {
+	e.recordAttempt(ctx, t, attempt)
 	if err := e.opts.Store.Transfers().SetState(ctx, t.ID, model.TransferFailed,
 		string(d.Code), d.Message, now); err != nil {
 		e.opts.Logger.Warn("transport.fail_state_failed", "id", t.ID, "err", err)
