@@ -161,8 +161,15 @@ func TestMapErrorChineseNetworkTexts(t *testing.T) {
 		{"找不到云端主机", "找不到云端主机: no such host", model.CodeNetDNS},
 		{"找不到主机", "找不到主机", model.CodeNetDNS},
 		{"找不到域名", "找不到域名", model.CodeNetDNS},
-		{"找不到服务器", "找不到服务器", model.CodeNetDNS},
-		{"找不到网络", "找不到网络位置", model.CodeNetDNS},
+		// QA 第二轮实证：「找不到服务器/网络」是**文件不存在**，不是 DNS。
+		// 判成 NET_DNS 会多耗 7.5s 退避才报错，而且码是错的。
+		{"找不到服务器上的文件", "找不到服务器上的文件: qa.pdf", model.CodeCloudNotFound},
+		{"找不到网络位置的该项目", "找不到网络位置的该项目", model.CodeCloudNotFound},
+		// 但要覆盖「路径本身不可达」：用限定词完整的 找不到网络路径。
+		{"找不到网络路径", "找不到网络路径", model.CodeNetDNS},
+		// 服务器不可达用不含「找不到」的短语表达，不会与"文件不存在"混淆。
+		{"无法连接服务器", "无法连接服务器: 10.0.0.9:443", model.CodeNetDNS},
+		{"服务器无响应", "服务器无响应", model.CodeNetDNS},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

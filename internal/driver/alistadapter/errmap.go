@@ -71,17 +71,30 @@ var bizRules = []bizRule{
 	{substr: "storage is full", code: model.CodeParamQuotaExceeded},
 	{substr: "exceed quota", code: model.CodeParamQuotaExceeded},
 	// ---- 资源 ----
-	// 「找不到主机/域名/服务器/网络」是 DNS 症状，**必须先于宽泛的「找不到」**
-	// 命中：具体优先于宽泛（实证 `找不到云端主机: no such host` 曾落
-	// CLOUD_NOT_FOUND 终态失败）。既有的「找不到」保持不变，仍覆盖
-	// 「找不到文件」这类真正的"云端无此条目"。
+	// DNS 症状里只有「找不到主机 / 找不到域名 / 找不到云端主机」这类**明确指向
+	// 解析目标**的短语才可判 NET_DNS，且**必须先于宽泛的「找不到」**命中
+	// （实证 `找不到云端主机: no such host` 曾落 CLOUD_NOT_FOUND 终态失败）。
+	// 既有的「找不到」保持不变，仍覆盖「找不到文件」这类真正的"云端无此条目"。
+	//
+	// 为什么**不收**「找不到服务器 / 找不到网络」：QA 第二轮实证
+	// `找不到服务器上的文件: qa.pdf`、`找不到网络位置的该项目` 是真·文件不存在，
+	// 被它们判成 NET_DNS 后要多耗 7.5s 退避才报错，且错误码是错的。
+	// 子串匹配不做词法切分，这两个宽短语会吃掉所有「找不到网络位置/服务器上的…」；
+	// 同理也**不收**「找不到网络位置」——实证原文正是「找不到**网络位置的该项目**」，
+	// 加这条等于把刚修掉的误判原样装回去。要覆盖网络不可达，只收**限定词完整、
+	// 且不会与"某路径下的文件不存在"混读**的短语：`找不到网络路径`（Windows
+	// ERROR_BAD_NETPATH 的原话，指向共享路径本身不可达）与下面两条不含「找不到」
+	// 的表述（无法连接服务器 / 服务器无响应）。
 	{substr: "找不到主机", code: model.CodeNetDNS},
 	{substr: "找不到域名", code: model.CodeNetDNS},
-	{substr: "找不到服务器", code: model.CodeNetDNS},
-	{substr: "找不到网络", code: model.CodeNetDNS},
 	// 实证原文的用词是「找不到**云端**主机: no such host」，中间夹了两个字，
-	// 上面那四条子串都命中不了，故单列一条（子串匹配不做词法切分）。
+	// 上面两条子串都命中不了，故单列一条（子串匹配不做词法切分）。
 	{substr: "找不到云端主机", code: model.CodeNetDNS},
+	// 网络路径本身不可达（有"路径"限定，不与"路径下的文件"混读）。
+	{substr: "找不到网络路径", code: model.CodeNetDNS},
+	// 服务器不可达的**不含「找不到」**的表述：不会与"文件不存在"混淆。
+	{substr: "无法连接服务器", code: model.CodeNetDNS},
+	{substr: "服务器无响应", code: model.CodeNetDNS},
 	{substr: "已存在", code: model.CodeCloudConflict},
 	{substr: "already exists", code: model.CodeCloudConflict},
 	{substr: "找不到", code: model.CodeCloudNotFound},
