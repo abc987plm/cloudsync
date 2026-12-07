@@ -53,8 +53,20 @@ func AssembleStateInput(existing *model.SyncStateRow, direction model.Direction,
 // 由 transport 补齐（transport.Engine.Submit 契约）。
 //
 // src/dst 语义：upload = 本地绝对路径 → 云端相对路径；download = 反之。
+//
+// 云端路径归一（P1）：cloudRel 恒为云端路径，一律过 normalizeCloudPath；
+// 同时把**属于云端的那一侧**也洗一次（upload/mkdir 的 dst、download 的 src）；
+// 属于本地的那一侧（upload 的 src、download 的 dst）必须原样保留 Windows
+// 反斜杠，谁也别动。归一与 joinCloudPath 共用同一个实现，构造层再兜一次，
+// 防止将来新增调用点绕过 joinCloudPath 把 "\\" 写进云端路径。
 func NewSyncTask(kind model.TransferKind, root *model.SyncRoot, relPath, cloudRel string,
 	node *model.Node, src, dst string, size int64) *model.TransferTask {
+	cloudRel = normalizeCloudPath(cloudRel)
+	if kind == model.TransferDownload {
+		src = normalizeCloudPath(src) // download：src 在云端
+	} else {
+		dst = normalizeCloudPath(dst) // upload/mkdir：dst 在云端
+	}
 	t := &model.TransferTask{
 		Kind:       kind,
 		Priority:   model.PrioritySync,

@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	stdsync "sync"
 	"time"
 
@@ -559,8 +560,40 @@ func cloudHash(n *model.Node) string {
 	return n.HashCloud
 }
 
+// normalizeCloudPath 把云端路径归一（P1：Windows 反斜杠污染云端路径）。
+//
+// 为什么必须有这一处：云端路径的唯一分隔符是 model.PathSeparator（"/"），而
+// 本地路径在 Windows 上由 filepath.Rel/Join 产出 "\"。两者一旦混进同一个
+// 字符串，dst 就成了 "WorkFlow\Work\…/x.pdf"——Nodes().GetByPath 查不到、
+// 云端也建不出这个"名字带反斜杠的目录"，于是首轮 LOST（CLOUD_NOT_FOUND）+
+// 父目录重试，每轮对账重复排同一批任务（线上 58d18f0d 批 4 个任务的出处）。
+//
+// 调用边界：**只用于云端路径**（前缀 / 云内相对路径 / 任务的 dst）。本地路径
+// 必须保留 Windows 原生分隔符（localAbs 的语义），绝不能拿本函数洗。
+//
+// 归一 = 反斜杠转 "/" + 折叠重复 "/"；空段与 "."/".." 仍交给
+// model.ValidateCloudRelPath 拒绝，这里不做语义改写（不吞错）。
+func normalizeCloudPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if !strings.Contains(p, `\`) && !strings.Contains(p, "//") {
+		return p
+	}
+	r := strings.ReplaceAll(p, `\`, model.PathSeparator)
+	for strings.Contains(r, "//") {
+		r = strings.ReplaceAll(r, "//", model.PathSeparator)
+	}
+	return r
+}
+
 // joinCloudPath 把同步盘前缀与相对路径拼成云端路径（斜杠归一，根前缀为空时直接用 relPath）。
+//
+// 归一放在这里而不是各调用点：本函数是「云内相对路径 → 云端路径」的唯一入口
+// （reconcile/engine/conflict/delete/preview 共 20+ 处都经它），改一处即全局生效。
 func joinCloudPath(prefix, relPath string) string {
+	prefix = normalizeCloudPath(prefix)
+	relPath = normalizeCloudPath(relPath)
 	if prefix == "" || prefix == "/" {
 		return relPath
 	}
@@ -569,7 +602,8 @@ func joinCloudPath(prefix, relPath string) string {
 		// 变成 "docs//"，整树列空——T-16 预览/对账实测踩坑）。
 		return prefix
 	}
-	return prefix + "/" + relPath
+	// 前缀可能自带尾部 "/"、relPath 可能自带前导 "/"：拼完再折一次重复分隔符。
+	return normalizeCloudPath(prefix + model.PathSeparator + relPath)
 }
 
 // localAbs 把相对路径转成本地绝对路径（Windows 下使用原生分隔符）。
