@@ -6,9 +6,14 @@
 //     NotSupport/NotImplement —— 语义明确，直接映射；
 //  2. 业务错误串：alist 驱动把云盘业务码拼进 error 文本（天翼的
 //     InvalidSessionKey / 验证码 / 登录失败…），按子串表匹配；
-//  3. 兜底：未识别一律 CLOUD_BUSINESS_UNMAPPED（原文保留），禁止静默降级 ——
-//     与 webdav/errmap 同一原则： unmapped 的错误宁可让上层走保守重试，
-//     也不能伪装成可自动恢复的状态。
+//     网络类症状词（超时/重置/DNS）也在这一层显式登记——它们同样只能从
+//     文本里看出来（189pc 的 S3 直传超时由服务端 S3 客户端转述）；
+//  3. 兜底：未识别一律 CLOUD_BUSINESS_UNMAPPED（原文保留），禁止静默降级。
+//
+// 注意兜底的实际裁决：transport.Decide 把 CLOUD_BUSINESS_UNMAPPED 判为
+// PolicyFail（终态失败、不重试，见 internal/transport/errors.go）。
+// 因此「宁可让上层保守重试」并不成立——可自愈的网络故障必须在第 2 层显式
+// 映射成 NET_*，否则一次存储节点超时就会让任务永久失败（P0 缺陷根因）。
 package alistadapter
 
 import (
@@ -62,6 +67,27 @@ var bizRules = []bizRule{
 	{substr: "already exists", code: model.CodeCloudConflict},
 	{substr: "找不到", code: model.CodeCloudNotFound},
 	{substr: "not exist", code: model.CodeCloudNotFound},
+	// ---- 网络抖动：传输层症状（P0：天翼 189pc 的 S3 直传超时被当成 unmapped）----
+	//
+	// 依据：189pc 的直传由**服务端** S3 客户端发起，客户端侧只能看到它转述的
+	// Go net/http 文案（types.go RespErr.Error() → "code: S3ClientException ,msg:
+	// …Connect to <存储节点>:80 timed out"）。语义等同「存储节点暂不可达」，属
+	// 可自愈的网络抖动：映射成 NET_* 才能落到 Decide 的 PolicyBackoff（退避 +
+	// 最多 MaxAttempt 次），而不是终态失败。
+	//
+	// 位置：**放在业务码之后、兜底之前**。业务码（身份/权限/冲突/未找到）比通用
+	// 症状词更具体、也更可操作，让它先命中；同时已逐条核对与本节文本的包含关系：
+	// "no such host / no such file" 与 "not exist" 互不为子串，"timed out" 不出现在
+	// 任何既有规则文本里（回归断言见 TestNetRulesDoNotStealBusinessRules）。
+	{substr: "timed out", code: model.CodeNetTimeout},
+	{substr: "i/o timeout", code: model.CodeNetTimeout},
+	{substr: "tls handshake timeout", code: model.CodeNetTimeout},
+	{substr: "timeout", code: model.CodeNetTimeout},
+	{substr: "connection reset", code: model.CodeNetReset},
+	{substr: "connection refused", code: model.CodeNetReset},
+	{substr: "broken pipe", code: model.CodeNetReset},
+	{substr: "unexpected eof", code: model.CodeNetReset},
+	{substr: "no such host", code: model.CodeNetDNS},
 }
 
 // mapError 把底层错误映射为 *model.AppError（nil 透传 nil；AppError 透传）。
