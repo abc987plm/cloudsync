@@ -573,6 +573,12 @@ func cloudHash(n *model.Node) string {
 //
 // 归一 = 反斜杠转 "/" + 折叠重复 "/"；空段与 "."/".." 仍交给
 // model.ValidateCloudRelPath 拒绝，这里不做语义改写（不吞错）。
+//
+// **已知边界（不是无损变换）**：本函数不区分「分隔符」与「文件名的字面反斜杠」。
+// 若云端已存在名字里真带 `\` 的条目（只能由网页端/其它客户端造出来，本产品
+// 建不出），归一后会与 "/" 版本同键，存在静默别名/互相覆盖的风险。当前对账
+// 主逻辑不处理这一冲突（属设计决策，见 CONTRACT-DELTA #36 的已知边界），
+// 后续应改为列举时落 conflict 或 excluded，而不是依赖本函数去猜。
 func normalizeCloudPath(p string) string {
 	if p == "" {
 		return ""
