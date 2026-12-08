@@ -36,6 +36,13 @@ func frnOf(absPath string) uint64 {
 	return uint64(bi.FileIndexHigh)<<32 | uint64(bi.FileIndexLow)
 }
 
+// IsOffline 报告路径是否带 FILE_ATTRIBUTE_OFFLINE（L1 稀疏占位/脱水文件标志）。
+//
+// 语义：true 表示"文件元数据在、内容不在本地"——读它只会得到 0 字节内容。
+// 同步引擎与上传链路必须据此把它当"未下载"，否则会把空内容当成用户修改回传云端
+// （第三十三轮数据丢失事故：58MB 占位被 USN 当本地新增上传，覆盖云端原件）。
+func IsOffline(absPath string) bool { return offlineAttr(absPath) }
+
 // offlineAttr 探测文件是否带 FILE_ATTRIBUTE_OFFLINE（L1 稀疏占位/脱水文件标志）。
 // 一次 GetFileAttributesW（约 2µs）；目标不存在/探测失败返回 false（按真实内容处理）。
 func offlineAttr(absPath string) bool {

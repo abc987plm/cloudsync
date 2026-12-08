@@ -72,6 +72,10 @@ type Options struct {
 	Now func() time.Time
 	// OnAccountStatus 可为 nil（此时"停账号"策略只记日志与事件，不改库）。
 	OnAccountStatus AccountStatusHook
+	// IsPlaceholder 报告本地路径是否为"未下载的云端占位"（L1 稀疏 + OFFLINE）。
+	// 这类文件的内容恒为 0，上传它等于用空内容覆盖云端原件，必须拒绝。
+	// nil → local.IsOffline（Windows 走 GetFileAttributesW，约 2µs）。
+	IsPlaceholder func(absPath string) bool
 	// Logger 可为 nil。
 	Logger Logger
 }

@@ -24,6 +24,7 @@ import (
 	stdsync "sync"
 	"time"
 
+	"github.com/cloudsync/drive/internal/fs/local"
 	"github.com/cloudsync/drive/internal/model"
 	"github.com/cloudsync/drive/internal/store"
 )
@@ -60,6 +61,11 @@ type StateEngineOptions struct {
 	// InlineDownloadMaxFn 返回 L1 阈值预下载上限（字节；0 = 关闭）。
 	// 由上层注入（读设置项 sync.l1.inline_download_max_mb），实时生效（P0 十三轮）。
 	InlineDownloadMaxFn func() int64
+	// IsPlaceholder 报告本地路径是否为"未下载的云端占位"（L1 稀疏 + OFFLINE）。
+	// 占位的内容恒为 0，必须按"本地不存在"参与判定，否则会被 USN 当成本地新增
+	// 上传、用空内容覆盖云端原件（第三十三轮数据丢失事故）。
+	// nil → local.IsOffline（Windows 走 GetFileAttributesW，约 2µs）。
+	IsPlaceholder func(absPath string) bool
 	// Conflicts 是冲突服务（T-15）；nil = 不做冲突副本生成（dry-run/兼容测试）。
 	// 配置后：recalc 以 conflicts 表的 open 态记录作为 ConflictOpen 输入；
 	// Compute 判出 conflict 且无 open 记录时触发 Detect（副本生成/降级）。
@@ -209,6 +215,14 @@ func (e *StateEngine) processOne(ctx context.Context, root *model.SyncRoot, ch S
 //
 // localExists/size/mtime 来自 T-12 的稳定采样（upsert）或删除语义（delete）；
 // 云端侧从 nodes 表按 (account, cloudRelPath) 读取。
+// isPlaceholder 判定本地路径是否为未下载的云端占位（注入优先，默认平台探测）。
+func (e *StateEngine) isPlaceholder(absPath string) bool {
+	if e.opts.IsPlaceholder != nil {
+		return e.opts.IsPlaceholder(absPath)
+	}
+	return local.IsOffline(absPath)
+}
+
 func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath string,
 	localExists bool, size, mtime int64, hashLocal string) error {
 
@@ -219,6 +233,23 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 	//（P0 十四轮：下载 .part 曾被 USN 引擎当普通上传，污染云端）。
 	if IsBuiltinTempRel(relPath) {
 		return nil
+	}
+
+	// ---- 占位识别（第三十三轮数据丢失事故）----
+	// L1 稀疏占位（FILE_ATTRIBUTE_OFFLINE）的元数据在、内容不在本地：USN 只知道
+	// "文件存在/被改过"，不区分占位与真实内容。若按 localExists=true 进 Compute，
+	// 会被判成「本地新增/本地变更」→ 提交上传 → 用全零覆盖云端原件（实测事故：
+	// 58MB 占位 14:42:17 创建、14:42:19 上传 done、云端原件被 0 覆写）。
+	// 修法：按「本地不存在」处理，并置 PlaceholderFirstSync 让它落 cloud_only
+	//（保持占位、不排队整文件下载），与对账路径 localExists := le != nil && !le.Offline
+	// 同口径。用户真正改过的文件（Word 保存会清除 OFFLINE）不受影响，照常上传。
+	placeholder := false
+	if localExists {
+		abs := filepath.Join(root.LocalPath, filepath.FromSlash(relPath))
+		if e.isPlaceholder(abs) {
+			placeholder = true
+			localExists, size, mtime = false, 0, 0
+		}
 	}
 
 	// ---- 组装 StateInput ----
@@ -241,6 +272,13 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 	}
 	in := AssembleStateInput(existing, root.Direction, root.DeletePolicy,
 		localExists, size, mtime, hashLocal, node)
+	if placeholder {
+		// 本地已存在占位（只是内容未下载）：与对账的 T-19 口径一致，落 cloud_only
+		// 而不是 pending_download——避免 USN 每次重扫都重新排队整文件下载。
+		// 若云端条目已消失，Compute 会走 local_only/删除分支，占位应被清掉，
+		// 因此只在 cloudExists 时置位。
+		in.PlaceholderFirstSync = in.CloudExists
+	}
 	// ConflictOpen 输入：conflicts 表里该路径是否有 open 记录（T-15）。
 	// 有 open 记录时 Compute 短路到 conflict——防止冲突期间的后续事件
 	//（如 keep_both 副本改名引发的原始路径删除事件）触发删除传播。

@@ -21,8 +21,17 @@ import (
 	"syscall"
 
 	"github.com/cloudsync/drive/internal/driver"
+	"github.com/cloudsync/drive/internal/fs/local"
 	"github.com/cloudsync/drive/internal/model"
 )
+
+// isPlaceholder 判定本地路径是否为未下载的云端占位（注入优先，默认走平台探测）。
+func (e *Engine) isPlaceholder(absPath string) bool {
+	if e.opts.IsPlaceholder != nil {
+		return e.opts.IsPlaceholder(absPath)
+	}
+	return local.IsOffline(absPath)
+}
 
 // mapLocalErr 把本地文件系统错误映射为 AppError（上传/下载共用）。
 //
@@ -62,6 +71,16 @@ func isSharingViolation(err error) bool {
 
 // runUpload 执行一次上传尝试（不含重试循环——那是 runTask 的事）。
 func (e *Engine) runUpload(ctx context.Context, t *model.TransferTask) error {
+	// ---- 占位护栏（第三十三轮数据丢失事故）----
+	// L1 稀疏占位（OFFLINE）的 metadata 在、内容不在：读它得 0 字节，但文件大小
+	// 与云端一致，所以 size 校验拦不住。此前 USN 实时路径把它当"本地新增"提交上传，
+	// 结果用 58MB 全零覆盖了云端原件（transfer_tasks 可查：14:42:19 upload done）。
+	// 这里是最后一道防线：任何路径想把占位当内容上传，一律终态失败、给出明确原因。
+	// 放在最前：不依赖驱动装配，也不浪费一次云端会话。
+	if e.isPlaceholder(t.SrcPath) {
+		return model.E(model.CodeSysInvalidState,
+			"源文件是未下载的云端占位（仅云端，内容不在本地），拒绝上传空内容：%s", t.SrcPath)
+	}
 	dst, err := model.ParseCloudPath(t.DstPath)
 	if err != nil {
 		return err
