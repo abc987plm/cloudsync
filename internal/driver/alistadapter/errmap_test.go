@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/cloudsync/drive/internal/model"
+	"github.com/cloudsync/drive/internal/transport"
 	alisterrs "github.com/cloudsync/drive/third_party/alist/core/errs"
 )
 
@@ -148,5 +149,65 @@ func TestCredKeyAliasesQRCodeTokens(t *testing.T) {
 		if got[k] != v {
 			t.Fatalf("别名映射错误 %s: got=%q want=%q（全表=%v）", k, got[k], v, got)
 		}
+	}
+}
+
+// TestMapErrorIncompleteUploadIsRetryable 上传会话不完整（2026-12-10 线上 1448 条）：
+//
+// 原文（天翼 189pc，D://script 下 0 字节文件）：
+//
+//	Upload: code: IncompleteUpload ,msg: sessionKey=9a7e355d-…, uploaded part
+//	number less than total slice part number, please continue uploaded! requestId=…
+//
+// 三条断言：
+//  1. 归 CLOUD_UPLOAD_INCOMPLETE（专属码，不是兜底 UNMAPPED）；
+//  2. Decide → PolicyBackoff（可续传/可重试，不是 PolicyFail 终态）；
+//  3. 文案里那个 sessionKey 是**账号级**会话键，不能被认证段规则抢走成 AUTH_*。
+func TestMapErrorIncompleteUploadIsRetryable(t *testing.T) {
+	const text = `Upload: code: IncompleteUpload ,msg: sessionKey=9a7e355d-698b-495f-958d-261e8d98f3db, ` +
+		`uploaded part number less than total slice part number, please continue uploaded! ` +
+		`requestId=0f5a2b16-1b1b-4d3c-9a4e-1f0f0f0f0f0f`
+	err := mapError("Upload", errors.New(text))
+	if got := model.CodeOf(err); got != model.CodeCloudUploadIncomplete {
+		t.Fatalf("code = %s，期望 %s（原文: %s）", got, model.CodeCloudUploadIncomplete, text)
+	}
+	if !strings.Contains(err.Error(), "uploaded part number less than total slice") {
+		t.Fatalf("原文必须保留（诊断要能看出是分片没收全）: %v", err)
+	}
+	if d := transport.Decide(err, 1); d.Policy != transport.PolicyBackoff {
+		t.Fatalf("裁决 = %s，期望 PolicyBackoff（可续传，不是终态）", d.Policy)
+	}
+	// 反方向：兜底码在 Decide 里是 PolicyFail —— 这正是本规则的修复目标。
+	if d := transport.Decide(model.E(model.CodeCloudBusinessUnmapped, "x"), 1); d.Policy != transport.PolicyFail {
+		t.Fatalf("兜底码应仍为 PolicyFail（用于证明本用例确实修到了点上），实际 %s", d.Policy)
+	}
+
+	// 只有 msg 片段（无 IncompleteUpload 码）也必须命中。
+	if got := model.CodeOf(mapError("Upload", errors.New(
+		"uploaded part number less than total slice part number, please continue uploaded!"))); got != model.CodeCloudUploadIncomplete {
+		t.Fatalf("仅 msg 片段也应命中 %s，实际 %s", model.CodeCloudUploadIncomplete, got)
+	}
+}
+
+// TestMapErrorCopyrightLimitedTerminal 版权限制：独立终态业务码（不是 PERM_DENIED，
+// 也不会被顺带出现的网络症状词抢走）。
+func TestMapErrorCopyrightLimitedTerminal(t *testing.T) {
+	cases := []string{
+		"Link: res_code: DownloadFileMD5ErrorCode ,res_msg: 由于版权限制，该文件暂时不支持下载",
+		"由于版权限制，该文件暂时无法下载",
+		"DownloadFileMD5ErrorCode=9421",
+	}
+	for _, msg := range cases {
+		err := mapError("Link", errors.New(msg))
+		if got := model.CodeOf(err); got != model.CodePermCopyrightLimited {
+			t.Fatalf("code = %s，期望 %s（原文: %s）", got, model.CodePermCopyrightLimited, msg)
+		}
+		if d := transport.Decide(err, 1); d.Policy != transport.PolicyFail {
+			t.Fatalf("版权限制必须终态失败，实际 %s（原文: %s）", d.Policy, msg)
+		}
+	}
+	// 文案可读性：UI 直接展示的默认码本文案必须说清"版权限制不可下载"。
+	if ae := model.E(model.CodePermCopyrightLimited); !strings.Contains(ae.Msg, "版权限制") {
+		t.Fatalf("默认文案必须点明版权限制: %q", ae.Msg)
 	}
 }

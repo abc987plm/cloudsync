@@ -362,6 +362,11 @@ func TestDecideTable(t *testing.T) {
 		{model.CodeSysBusy, PolicyBackoff},
 		{model.CodeDriverPanic, PolicyRetry},
 		{model.CodeDriverUnsupported, PolicyFail},
+		// 2026-12-10：新增码必须各有唯一落点（上传会话不完整=可续传；
+		// 版权限制/空文件不支持=终态）。
+		{model.CodeCloudUploadIncomplete, PolicyBackoff},
+		{model.CodePermCopyrightLimited, PolicyFail},
+		{model.CodeParamEmptyFileUnsupported, PolicyFail},
 	}
 	for _, c := range cases {
 		d := Decide(model.E(c.code, "测试"), 1)

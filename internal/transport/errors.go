@@ -77,6 +77,10 @@ func Decide(err error, attempt int) Decision {
 	// ---- 网络抖动：值得再试 ----
 	case model.CodeNetTimeout, model.CodeNetReset, model.CodeNetDNS:
 		d.Policy = PolicyBackoff
+	// 上传会话不完整（云端判定"已传分片数 < 总分片数"）：属于可续传的中间态，
+	// 退避后重建会话再传即可；绝不能像兜底码那样一次判死（2026-12-10）。
+	case model.CodeCloudUploadIncomplete:
+		d.Policy = PolicyBackoff
 	case model.CodeLocalFileLocked:
 		// 本地文件被占用（杀毒/索引器）：等一会儿大概率就好。
 		d.Policy = PolicyBackoff
@@ -120,9 +124,11 @@ func Decide(err error, attempt int) Decision {
 		d.Policy = PolicyFail
 	case model.CodeParamQuotaExceeded, model.CodeParamFileTooLarge, model.CodeParamNameInvalid,
 		model.CodeParamNameReserved, model.CodeParamIllegalName, model.CodeParamPathTooLong,
-		model.CodeParamInvalid, model.CodeParamOutOfRange, model.CodeParamCloudNotDir:
+		model.CodeParamInvalid, model.CodeParamOutOfRange, model.CodeParamCloudNotDir,
+		// 存储不支持空文件：重试 1000 次也建不出来，直接终态并给出可操作提示。
+		model.CodeParamEmptyFileUnsupported:
 		d.Policy = PolicyFail
-	case model.CodePermDenied, model.CodePermReadonly:
+	case model.CodePermDenied, model.CodePermReadonly, model.CodePermCopyrightLimited:
 		d.Policy = PolicyFail
 
 	// ---- 系统繁忙：退避 ----

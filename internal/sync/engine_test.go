@@ -398,6 +398,41 @@ func (m *activeAwareMock) ActiveFileKeys(_ context.Context, _ string) (map[strin
 	return m.active, nil
 }
 
+// TestEngineActiveKeySkipsEnqueue 队列里确有该 FileKey（活动任务）时不再入队。
+//
+// 与 TestEngineSubmitIdempotent 的区别：那条走的是"提交器未实现 ActiveKeySource →
+// 保守视为在途"的兜底分支，**不验证按键判定**。本条给出真实键集合：
+//   - 键在集合里 → 0 个新任务（2026-12-10 重复入队的正向闸门）；
+//   - 键不在集合里 → 自愈重提交（见 TestEngineStaleActivitySelfHeal）。
+func TestEngineActiveKeySkipsEnqueue(t *testing.T) {
+	engine, db, _, _, _ := newEngineFixture(t, func(o *StateEngineOptions) {
+		o.Transfers = &activeAwareMock{active: map[string]bool{"r1:inflight.txt": true}}
+	})
+	ctx := context.Background()
+	root, err := db.SyncRoots().Get(ctx, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SyncStates().Upsert(ctx, &model.SyncStateRow{
+		SyncRootID: "r1", RelPath: "inflight.txt", SyncState: model.StatePendingUpload,
+		TransferState: model.SubQueued, CacheState: model.CacheUncached, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root.LocalPath, "inflight.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cs := ChangeSet{SyncRootID: "r1", Changes: []StableChange{
+		{SyncRootID: "r1", Kind: ChangeUpsert, RelPath: "inflight.txt", Size: 5, Mtime: 200},
+	}}
+	if err := engine.Submit(ctx, cs); err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+	if n := engine.opts.Transfers.(*activeAwareMock).count(model.TransferUpload); n != 0 {
+		t.Fatalf("在途任务已存在时不得重复入队，实际 %d 个新任务", n)
+	}
+}
+
 // TestEngineStaleActivitySelfHeal 陈旧 queued 行（任务已终态/提交失败遗留）自愈：
 // 队列里没有对应活动任务时，重新提交（P0 十轮）。
 func TestEngineStaleActivitySelfHeal(t *testing.T) {

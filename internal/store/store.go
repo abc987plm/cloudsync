@@ -398,6 +398,23 @@ type TransferTaskStore interface {
 	Delete(ctx context.Context, id string) error
 }
 
+// TransferActiveKeyStore 是 TransferTaskStore 的**可选扩展**：一次问完
+// 「该账号有哪些 FileKey 正处于活动态（queued/running）」。
+//
+// 为什么不复用 List：List 是队列视图，带 1000 行上限且按
+// `priority DESC, created_at ASC` 截断。而同步层的在途判定需要**完整集合**——
+// 一旦截断，「队列里明明有任务」就会被看成「队列里没有」，进而触发
+// taskFor 的「陈旧活动态自愈」重复入队。2026-12-10 线上实测：
+// 11,313 个文件被重复入队成 297,544 条 queued（单文件最多 33 条，跨 26 轮），
+// 正是这个截断造成的（详见 CONTRACT-DELTA #38）。
+//
+// 做成可选接口而不是加进 TransferTaskStore：避免所有既有实现/测试假存储
+// 被一次性打散（未实现时 transport 退回旧的 List 路径，语义不变）。
+type TransferActiveKeyStore interface {
+	// ActiveFileKeys 返回该账号活动态任务的**全部** FileKey（去重、忽略空键）。
+	ActiveFileKeys(ctx context.Context, accountID string) ([]string, error)
+}
+
 // TransferChunkStore 是 transfer_chunks 表的读写接口。
 type TransferChunkStore interface {
 	// PutChunks 批量写入分片明细（按 (task_id, part_no) 覆盖写）。

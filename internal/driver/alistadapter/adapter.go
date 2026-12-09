@@ -570,6 +570,11 @@ func (a *Adapter) Upload(ctx context.Context, sess driver.UploadSession, r io.Re
 		return nil, model.E(model.CodeParamInvalid, "上传目标不得为目录根")
 	}
 	fs := buildFileStream(ctx, name, sess.Size, r, a.now())
+	// 2026-12-10：驱动可能把整文件缓存到临时文件（old / rapid 上传路径就是这么
+	// 做的，0 字节文件现在也走这里）。alist 的 FileStream 只有在 Close 时才删除
+	// 自己的 tmpFile —— 不关就等于每次上传都在 TempDir 留一个孤儿文件
+	// （实测 0 字节用例的 TempDir 清理直接失败）。
+	defer func() { _ = fs.Close() }()
 	var progress alistdriver.UpdateProgress
 	if sess.Progress != nil {
 		pfn := progressFn(sess.Size, sess.Progress)

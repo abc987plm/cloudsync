@@ -5118,14 +5118,23 @@ components:
               **`AUTH_CAPTCHA_REQUIRED`（1.3.0 新增）** **`AUTH_SSE_TOKEN_INVALID`（1.3.0 新增）**
             - `LIMIT_*` → 429：`LIMIT_RATE_429` **`LIMIT_TEMP_BLOCKED`（1.3.0 新增）**
             - `PERM_*` → 403：`PERM_READONLY`（子码 `space_readonly`）`PERM_DENIED`
+              **`PERM_COPYRIGHT_LIMITED`（2026-12-10 新增：云端以**版权限制**拒绝提供
+              文件内容，永久性、不可重试；文案固定为「该文件受版权限制不可下载」。
+              此前与 `PERM_DENIED` 共用，用户被误导去「检查账号权限」，见 CONTRACT-DELTA #37）**
             - `PARAM_*` → 400：`PARAM_INVALID` `PARAM_NAME_INVALID` `PARAM_NAME_RESERVED`
               `PARAM_PATH_TOO_LONG` `PARAM_QUOTA_EXCEEDED` `PARAM_FILE_TOO_LARGE`
               `PARAM_LOCAL_NESTED` **`PARAM_CLOUD_NESTED`（1.3.0 新增）**
               `PARAM_MOVE_INTO_SELF` **`PARAM_OUT_OF_RANGE`（1.3.0 补登记）**
               **`PARAM_FAMILY_RO`（1.3.0 新增：家庭云只读空间方向非法）**
+              **`PARAM_EMPTY_FILE_UNSUPPORTED`（2026-12-10 新增：该存储建不出 0 字节
+              文件。0 字节没有任何分片可传，需在网页端/客户端建空文件）**
               （旧的驱动未知码与 PARAM 前缀确认码已**删除**，见 SDD §12.1 新旧对照表）
             - `CLOUD_*` → 4xx/5xx 透传：`CLOUD_NOT_FOUND`（**驱动未知亦用此码，404**）
               `CLOUD_CONFLICT` `CLOUD_BUSINESS_UNMAPPED`（兜底码，附 `bizCode`）
+              **`CLOUD_UPLOAD_INCOMPLETE`（2026-12-10 新增，502，`retryable=true`：
+              云端判定「已传分片数 < 总分片数」，属可续传的中间态——退避重建会话后重试，
+              不得当作终态失败。天翼原文 `code: IncompleteUpload ,msg: … uploaded part
+              number less than total slice part number, please continue uploaded!`）**
             - `LOCAL_*` → 507/500：`LOCAL_DISK_FULL` `LOCAL_FILE_LOCKED`
             - `DRIVER_*` → **503**：`DRIVER_PROTOCOL_CHANGED`（400 语义的特殊子类，按 503 返回）
               **`DRIVER_PANIC`** **`DRIVER_PANIC_DISABLED`**（1.3.0 新增，见 `responses/DriverPanic`）

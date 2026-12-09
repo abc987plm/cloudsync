@@ -82,6 +82,21 @@ modifications:
       白名单第⑤类（T-36 裁决的最小上游补丁，附 init_token_test.go 回归）。
     files: [drivers/189pc/meta.go, drivers/189pc/driver.go, drivers/189pc/utils.go]
 
+  - kind: zero_byte_upload_patch
+    desc: 【P0，2026-12-10】drivers/189pc 0 字节文件上传修复：上游 Put 把空文件
+      导向 FastUpload/StreamUpload 的分片协议（initMultiUpload → 逐片 PUT →
+      commitMultiUploadFile），而空文件没有任何分片可传（count=0），commit 时
+      云端判定 `IncompleteUpload: uploaded part number less than total slice part
+      number, please continue uploaded!` —— 表现为"天翼云盘 0 字节文件全部上传
+      失败"，且错误落到本项目兜底码（终态、不重试）。
+      改动：driver.go 的 Put 在 `stream.GetSize() == 0` 时改走 v1 简单上传
+      （OldUpload：createUploadFile + commitUploadFile，零次 PUT），与网页端
+      手动上传空文件的形态一致；utils.go 的 UPLOAD_URL 由 const 改为包级变量
+      （与 P0 六轮把 API_URL 改为变量的同一手法，供 httptest 覆写，生产默认值
+      不变），以便回归用例在 HTTP 层断言"0 字节绝不打 /person/initMultiUpload"。
+      白名单第⑤类（T-36 裁决的最小上游补丁，附 httptest 回归 emptyfile_test.go）。
+    files: [drivers/189pc/driver.go, drivers/189pc/utils.go]
+
 # 语义适配的落点：所有"alist 行为适配本项目契约"的代码都在适配层，
 # 不写入本树（铁律 §3.8.1）。
 adapter: internal/driver/alistadapter

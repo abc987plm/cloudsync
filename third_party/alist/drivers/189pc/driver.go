@@ -438,6 +438,26 @@ func (y *Cloud189PC) Put(ctx context.Context, dstDir model.Obj, stream model.Fil
 		}()
 	}
 
+	// [CloudSync 本地补丁，2026-12-10] 0 字节文件必须走旧版"创建 + 提交"上传。
+	//
+	// 上游缺陷：三条现代上传路径（StreamUpload / FastUpload，rapid 与 stream 两种
+	// method 都算）都是"initMultiUpload 建会话 → 逐片 PUT → commitMultiUploadFile"，
+	// 而空文件**没有任何分片可传**（count = 0），于是 commit 时云端判定
+	// `IncompleteUpload: uploaded part number less than total slice part number,
+	// please continue uploaded!`。上游对此的处理是 stream→FastUpload，但 Fast 同样
+	// 零分片，等于换了个函数继续失败（实测：2026-12-10 起 D:\script 下所有 0 字节
+	// 文件全部报错，且错误落到 CLOUD_BUSINESS_UNMAPPED 终态、attempt=1 不重试）。
+	//
+	// 为什么选 OldUpload（v1 createUploadFile + commitUploadFile）：它不依赖分片，
+	// 会话由 create 阶段声明大小与 md5，commit 阶段服务端据已上传字节建模；空文件
+	// 天然"零字节即完整"（OldUpload 的循环条件 status.GetSize() < file.GetSize()
+	// 在 size==0 时立刻为假 → 零次 PUT → 直接 commit），与"手动上传空文件"的结果
+	// 一致（云端出现 0 字节文件、大小/MD5 由云端回包确认）。家庭云走
+	// createFamilyFile.action / UploadFileId 头，同一函数即可覆盖。
+	if stream.GetSize() == 0 {
+		return y.OldUpload(ctx, dstDir, stream, up, isFamily, overwrite)
+	}
+
 	switch uploadMethod {
 	case "rapid":
 		return y.FastUpload(ctx, dstDir, stream, up, isFamily, overwrite)

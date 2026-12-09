@@ -295,8 +295,30 @@ func (e *Engine) Stop(ctx context.Context) error {
 // Submit 入队一个新任务。
 // ActiveFileKeys 实现 sync.ActiveKeySource：返回该账号在队列中真正活跃
 // （queued/running）的任务 FileKey 集合（P0 十轮陈旧活动态自愈的判断依据）。
+//
+// 2026-12-10 修复（重复入队 33 倍）：旧实现走 `Transfers().List(Limit: 1000)`，
+// 而 List 是**队列视图**（`priority DESC, created_at ASC LIMIT 1000`）——活动态行
+// 超过 1000 条后，后面那些任务的键根本不在返回集合里，同步层于是把它们当成
+// 「陈旧活动态」重新入队（每轮一次，实测单文件累积 33 条 / 11,313 文件 → 297,544 行）。
+// 改为优先走 store 的 DISTINCT 查询（键数只与文件数同阶，不截断）；
+// 存储未实现该扩展（测试假存储）时保留旧的 List 兜底，语义不变。
 func (e *Engine) ActiveFileKeys(ctx context.Context, accountID string) (map[string]bool, error) {
-	tasks, err := e.opts.Store.Transfers().List(ctx, store.TransferQuery{
+	ts := e.opts.Store.Transfers()
+	if ks, ok := ts.(store.TransferActiveKeyStore); ok {
+		fileKeys, err := ks.ActiveFileKeys(ctx, accountID)
+		if err != nil {
+			return nil, err
+		}
+		keys := make(map[string]bool, len(fileKeys))
+		for _, k := range fileKeys {
+			if k != "" {
+				keys[k] = true
+			}
+		}
+		return keys, nil
+	}
+	// 兜底（旧路径，限 1000 行）：仅用于未实现扩展的假存储。
+	tasks, err := ts.List(ctx, store.TransferQuery{
 		AccountID: accountID,
 		States:    []model.TransferState{model.TransferQueued, model.TransferRunning},
 		Limit:     1000,

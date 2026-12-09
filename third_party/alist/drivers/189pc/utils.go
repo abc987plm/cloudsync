@@ -48,9 +48,8 @@ const (
 	CLIENT_TYPE  = "10020"
 	VERSION      = "6.2"
 
-	WEB_URL    = "https://cloud.189.cn"
-	AUTH_URL   = "https://open.e.189.cn"
-	UPLOAD_URL = "https://upload.cloud.189.cn"
+	WEB_URL  = "https://cloud.189.cn"
+	AUTH_URL = "https://open.e.189.cn"
 
 	RETURN_URL = "https://m.cloud.189.cn/zhuanti/2020/loginErrorPc/index.html"
 
@@ -61,6 +60,12 @@ const (
 // [CloudSync 本地补丁，P0 六轮] API 面 base URL 改为包级变量（httptest 覆写；
 // 生产默认值不变）。
 var API_URL = "https://api.cloud.189.cn"
+
+// [CloudSync 本地补丁，2026-12-10] 上传面 base URL 同样改为包级变量：
+// 空文件上传的回归用例（emptyfile_test.go）要断言"0 字节绝不走
+// /person/initMultiUpload"，必须在 HTTP 层计数真实请求，因此需要可覆写的
+// base URL。生产默认值不变（https://upload.cloud.189.cn）。
+var UPLOAD_URL = "https://upload.cloud.189.cn"
 
 const (
 	CHANNEL_ID = "web_cloud.189.cn"

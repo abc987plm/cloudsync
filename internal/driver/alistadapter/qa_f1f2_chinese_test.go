@@ -41,9 +41,9 @@ func TestQAF1OrderingMatrix(t *testing.T) {
 		{"找不到网络→DNS", "找不到网络路径", model.CodeNetDNS, transport.PolicyBackoff},
 		{"找不到文件→未找到", "找不到文件: /a/b.pdf", model.CodeCloudNotFound, transport.PolicyFail},
 		{"not exist→未找到", "云端路径不存在: not exist", model.CodeCloudNotFound, transport.PolicyFail},
-		{"找不到+版权限制→权限", "找不到下载链接：由于版权限制", model.CodePermDenied, transport.PolicyFail},
+		{"找不到+版权限制→版权码", "找不到下载链接：由于版权限制", model.CodePermCopyrightLimited, transport.PolicyFail},
 
-		{"版权限制+连接超时→PERM_DENIED", "版权限制，连接超时", model.CodePermDenied, transport.PolicyFail},
+		{"版权限制+连接超时→版权码", "版权限制，连接超时", model.CodePermCopyrightLimited, transport.PolicyFail},
 		{"空间不足→配额", "空间不足，请稍后重试", model.CodeParamQuotaExceeded, transport.PolicyFail},
 		{"文件已存在→冲突", "文件已存在", model.CodeCloudConflict, transport.PolicyFail},
 		{"请求过于频繁→限流", "请求过于频繁，操作超时", model.CodeLimitRate429, transport.PolicyAccountStop},

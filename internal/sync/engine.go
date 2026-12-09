@@ -298,9 +298,12 @@ func (e *StateEngine) recalc(ctx context.Context, root *model.SyncRoot, relPath 
 	// USN 实时路径同样适用：云端新文件/占位重扫时，≤ 阈值的直接排队完整下载，
 	// 不做稀疏占位（双击即可打开）。永久失败（PERM_DENIED，如版权限制）不重试。
 	if res.State == model.StateCloudOnly {
-		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
-		// PERM_DENIED 永久失败 → failed 终态（P0 十四轮，与对账同口径）。
+		permFailed := existing != nil && model.IsPermanentCloudReject(model.Code(existing.ErrorCode))
+		// 云端永久拒绝（PERM_DENIED / PERM_COPYRIGHT_LIMITED 如版权限制）→ failed
+		// 终态（P0 十四轮，与对账同口径；判定收在 model.IsPermanentCloudReject）。
 		if permFailed {
+			// 不可达说明：Compute(statecalc.go:107) 对 LastError!="" 一律判 failed，故本分支当前恒假；
+			// 保留为口径防御，前置假设由 TestQA_V37_LastErrorDominatesCompute 锁定。
 			res = StateResult{State: model.StateFailed}
 		} else if e.opts.InlineDownloadMaxFn != nil {
 			maxBytes := e.opts.InlineDownloadMaxFn()

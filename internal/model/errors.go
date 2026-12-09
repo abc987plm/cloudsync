@@ -96,6 +96,15 @@ const (
 	// ---- PERM_（403）----
 	CodePermReadonly Code = "PERM_READONLY"
 	CodePermDenied   Code = "PERM_DENIED"
+	// CodePermCopyrightLimited 表示云端明确以**版权限制**拒绝提供文件内容
+	// （天翼 189pc 实测：`res_code: DownloadFileMD5ErrorCode` /
+	// 「由于版权限制，该文件暂时不支持下载」）。
+	//
+	// 为什么单列一码：此前它与「权限不足」共用 PERM_DENIED，用户看到的建议是
+	// 「检查账号权限」——而这类文件重试/改权限都没用（永久业务拒绝）。归 PERM_
+	// 族（403）而不是 CLOUD_ 族，是因为 CLOUD_ 族只允许 404/409/502
+	// （SDD §12.1 + TestCodeTableComplete 的族表），而版权拒绝语义上就是 403。
+	CodePermCopyrightLimited Code = "PERM_COPYRIGHT_LIMITED"
 
 	// ---- PARAM_（400）----
 	CodeParamInvalid          Code = "PARAM_INVALID"
@@ -117,11 +126,26 @@ const (
 	CodeParamLetterInUse      Code = "PARAM_LETTER_IN_USE"
 	CodeParamAliasDuplicate   Code = "PARAM_ALIAS_DUPLICATE"
 	CodeParamCloudNotDir      Code = "PARAM_CLOUD_NOT_DIR"
+	// CodeParamEmptyFileUnsupported 表示该存储/该路径不允许创建 0 字节文件。
+	//
+	// 为什么必须单列：0 字节文件没有任何分片可传，走分片协议时云端只会回
+	// IncompleteUpload 这类"协议层症状"，若继续落 CLOUD_BUSINESS_UNMAPPED，
+	// 用户看到的是"云端返回未映射的业务错误"——既不可操作也不可诊断。
+	// 这个码把"空文件建不出来"这件事说清楚（详见 internal/transport/upload.go
+	// 的空文件护栏）。
+	CodeParamEmptyFileUnsupported Code = "PARAM_EMPTY_FILE_UNSUPPORTED"
 
 	// ---- CLOUD_（404 / 409 / 透传）----
 	CodeCloudNotFound         Code = "CLOUD_NOT_FOUND"
 	CodeCloudConflict         Code = "CLOUD_CONFLICT"
 	CodeCloudBusinessUnmapped Code = "CLOUD_BUSINESS_UNMAPPED"
+	// CodeCloudUploadIncomplete 表示云端判定"已传分片数 < 总分片数"，上传会话
+	// 尚未完成（天翼 189pc 原文：`code: IncompleteUpload ,msg: … uploaded part
+	// number less than total slice part number, please continue uploaded!`）。
+	//
+	// 语义是可续传的中间态，**不是**终态业务拒绝：落到 Backoff 才会重试重建
+	// 会话；此前未登记规则 → 兜底 UNMAPPED → PolicyFail，任务一次即死。
+	CodeCloudUploadIncomplete Code = "CLOUD_UPLOAD_INCOMPLETE"
 
 	// ---- LOCAL_（507 / 500）----
 	CodeLocalDiskFull   Code = "LOCAL_DISK_FULL"
@@ -206,6 +230,8 @@ var codeTable = map[Code]codeMeta{
 	// ---- PERM_ ----
 	CodePermReadonly: {403, false, ClassPerm, "目标为只读", "改用可写目标或取消只读标记"},
 	CodePermDenied:   {403, false, ClassPerm, "权限不足", "检查账号权限"},
+	CodePermCopyrightLimited: {403, false, ClassPerm,
+		"该文件受版权限制不可下载", "该文件无法通过本程序下载，请在网页端/客户端手动处理"},
 
 	// ---- PARAM_ ----
 	CodeParamInvalid:          {400, false, ClassParam, "参数非法", "检查请求参数"},
@@ -227,11 +253,15 @@ var codeTable = map[Code]codeMeta{
 	CodeParamLetterInUse:      {400, false, ClassParam, "盘符已被占用", "换一个盘符"},
 	CodeParamAliasDuplicate:   {400, false, ClassParam, "账号别名重复", "换一个别名"},
 	CodeParamCloudNotDir:      {400, false, ClassParam, "云端目标不是目录", "选择目录"},
+	CodeParamEmptyFileUnsupported: {400, false, ClassParam,
+		"该存储不支持创建 0 字节文件", "在网页端/客户端创建空文件，或先在本地写入内容再同步"},
 
 	// ---- CLOUD_ ----
 	CodeCloudNotFound:         {404, false, ClassParam, "云端对象不存在（或驱动未知）", "刷新目录后重试"},
 	CodeCloudConflict:         {409, false, ClassCloudBusiness, "云端已存在同名对象", "改名或选择覆盖策略"},
 	CodeCloudBusinessUnmapped: {502, false, ClassCloudBusiness, "云端返回未映射的业务错误", "查看诊断与日志"},
+	CodeCloudUploadIncomplete: {502, true, ClassCloudBusiness,
+		"云端上传会话未完成（缺失分片）", "重试上传；若持续出现请提交诊断包"},
 
 	// ---- LOCAL_ ----
 	CodeLocalDiskFull:   {507, false, ClassLocal, "本地磁盘空间不足", "清理磁盘后重试"},
@@ -482,6 +512,27 @@ func MetaOf(code Code) (http int, retryable bool, class ErrClass, ok bool) {
 		return 0, false, ClassUnknown, false
 	}
 	return meta.http, meta.retryable, meta.class, true
+}
+
+// IsPermanentCloudReject 判断错误码是否属于「云端永久拒绝」（重试无益）。
+//
+// 用途：同步/对账层遇到这类失败时必须落 failed 终态，而不是把条目继续留在
+// pending_download 反复撞同一堵墙（P0 十四轮的原始缺陷）。
+//
+// 为什么集中成一个判定：2026-12-10 起「版权限制」从 PERM_DENIED 拆出独立码
+// PERM_COPYRIGHT_LIMITED，而判定点散落在 sync/engine.go 与 sync/reconcile.go
+// 两处 —— 继续各写 `== CodePermDenied` 就会漏掉新码，表现为"版权限制文件
+// 无限重排"。新增同类码时只需改这里。
+//
+// 生效边界（2026-12-10 QA 定调）：同步层用它做兜底口径，但实际拦截点是
+// Compute 的 LastError 判定（statecalc.go:107，LastError!="" 直接 failed）；
+// 两处调用点在当前链路上恒假，保留为防御，勿据此认为判定在此生效。
+func IsPermanentCloudReject(code Code) bool {
+	switch code {
+	case CodePermDenied, CodePermReadonly, CodePermCopyrightLimited:
+		return true
+	}
+	return false
 }
 
 // 预定义哨兵错误。驱动实现直接返回它们，上层用 errors.Is 判定。

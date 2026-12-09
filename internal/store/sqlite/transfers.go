@@ -130,6 +130,37 @@ func (t *transferStore) List(ctx context.Context, q store.TransferQuery) ([]mode
 	return out, nil
 }
 
+// ActiveFileKeys 实现 store.TransferActiveKeyStore（可选扩展）。
+//
+// 用 DISTINCT 直接取键：活动态**行数**可达数十万，而**键数**只与文件数同阶
+// （2026-12-10 线上实测 297,544 行走 11,313 键），因此这里不能用「取回全部行
+// 再在内存去重」。走 idx_tt_account（account_id, state）索引，无临时表、不分页、
+// 不截断——截断正是重复入队的根因（见 store.TransferActiveKeyStore 注释）。
+func (t *transferStore) ActiveFileKeys(ctx context.Context, accountID string) ([]string, error) {
+	const q = `SELECT DISTINCT file_key FROM transfer_tasks
+		WHERE account_id = ? AND state IN (?, ?) AND file_key <> ''
+		ORDER BY file_key`
+	rows, err := t.db.read.QueryContext(ctx, q,
+		accountID, string(model.TransferQueued), string(model.TransferRunning))
+	if err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "查询活动任务 FileKey 失败")
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]string, 0, 64)
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			return nil, model.Wrap(model.CodeStoreIO, err, "遍历活动任务 FileKey 失败")
+		}
+		out = append(out, k)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, model.Wrap(model.CodeStoreIO, err, "遍历活动任务 FileKey 失败")
+	}
+	return out, nil
+}
+
 // NextQueued 实现 store.TransferTaskStore。
 func (t *transferStore) NextQueued(ctx context.Context, now int64) (*model.TransferTask, error) {
 	row := t.db.read.QueryRowContext(ctx,

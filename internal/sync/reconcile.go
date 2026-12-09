@@ -1116,9 +1116,12 @@ func (r *Reconciler) diffAndApply(ctx context.Context, root *model.SyncRoot,
 			requeued = true
 		}
 
-		// 永久性失败终态（P0 十四轮）：PERM_DENIED（如天翼版权限制）是云端永久
-		// 拒绝 → 转 failed 终态（UI 显示明确原因），不再留在下载队列反复重试。
-		permFailed := existing != nil && existing.ErrorCode == string(model.CodePermDenied)
+		// 永久性失败终态（P0 十四轮）：云端永久拒绝（PERM_DENIED 如天翼版权限制、
+		// 2026-12-10 拆出的 PERM_COPYRIGHT_LIMITED、只读空间）→ 转 failed 终态
+		// （UI 显示明确原因），不再留在下载队列反复重试。
+		permFailed := existing != nil && model.IsPermanentCloudReject(model.Code(existing.ErrorCode))
+		// 不可达说明：Compute(statecalc.go:107) 对 LastError!="" 一律判 failed，故本分支当前恒假；
+		// 保留为口径防御，前置假设由 TestQA_V37_LastErrorDominatesCompute 锁定。
 		if permFailed && (res.State == model.StateCloudOnly || res.State == model.StatePendingDownload) {
 			res = StateResult{State: model.StateFailed}
 		}

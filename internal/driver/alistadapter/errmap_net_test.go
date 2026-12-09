@@ -26,6 +26,14 @@ func TestMapErrorNetworkTexts(t *testing.T) {
 		want model.Code
 	}{
 		{"线上原文S3直传超时", s3TimeoutText, model.CodeNetTimeout},
+		// 2026-12-10：原文可能只报前缀 + "failed"/无 "timed out"（服务端 S3 客户端
+		// 转述的形态不止一种）——"Unable to execute HTTP request" 单列一条兜住。
+		{"S3直传无timed out片段", `code: S3ClientException ,msg: Unable to execute HTTP request: Connect to node.mini189.cn:80 failed`, model.CodeNetTimeout},
+		// 前缀只是"传输失败"的固定壳，不表示方向：混有更具体症状词时必须由具体词判。
+		// 旧的排序把前缀放在 connection reset 之前，会把下面这条吸成 NET_TIMEOUT。
+		{"S3直传前缀+connection reset", `code: S3ClientException ,msg: Unable to execute HTTP request: read tcp 10.0.0.1:443: connection reset by peer`, model.CodeNetReset},
+		{"S3直传前缀+timed out", `code: S3ClientException ,msg: Unable to execute HTTP request: Connect to node.mini189.cn:80 timed out`, model.CodeNetTimeout},
+		{"S3直传只有前缀无具体症状", `Upload: code: S3ClientException ,msg: Unable to execute HTTP request, requestId=abc`, model.CodeNetTimeout},
 		{"连接超时短文案", "Connect to storage.example:80 timed out", model.CodeNetTimeout},
 		{"timeout", "net/http: request canceled (Client.Timeout exceeded while awaiting headers)", model.CodeNetTimeout},
 		{"i/o timeout", "dial tcp 10.0.0.1:443: i/o timeout", model.CodeNetTimeout},
@@ -53,6 +61,43 @@ func TestMapErrorNetworkTexts(t *testing.T) {
 	}
 }
 
+// TestNetPrefixRuleIsLastSymptom 顺序不变式：
+// "unable to execute http request" 只是 S3 转述的固定前缀、不含故障方向，
+// 必须排在所有具体症状词**之后**且位于 bizRules 末尾——否则
+// "…: connection reset by peer" 会被它吸成 NET_TIMEOUT（同为 Backoff，
+// 但诊断文案指错方向，排障结论会从"连接被重置"漂成"网络超时"）。
+func TestNetPrefixRuleIsLastSymptom(t *testing.T) {
+	idx := func(sub string) int {
+		for i, r := range bizRules {
+			if r.substr == sub {
+				return i
+			}
+		}
+		return -1
+	}
+	prefix := idx("unable to execute http request")
+	if prefix < 0 {
+		t.Fatal("缺少规则 \"unable to execute http request\"（无具体症状的 S3 直传失败会落 unmapped 终态）")
+	}
+	for _, sub := range []string{
+		"timed out", "i/o timeout", "tls handshake timeout", "timeout",
+		"connection reset", "connection refused", "broken pipe", "unexpected eof",
+		"no such host",
+	} {
+		i := idx(sub)
+		if i < 0 {
+			t.Fatalf("缺少具体症状规则 %q", sub)
+		}
+		if i > prefix {
+			t.Errorf("规则 %q（index %d）必须排在前缀兜底 %q（index %d）之前",
+				sub, i, "unable to execute http request", prefix)
+		}
+	}
+	if want := len(bizRules) - 1; prefix != want {
+		t.Errorf("前缀兜底规则应在 bizRules 末尾（index %d，末尾 %d）：放在中间会抢走后续更具体的症状词", prefix, want)
+	}
+}
+
 // TestNetRulesDoNotStealBusinessRules 回归：网络词组不得抢走既有业务码。
 //
 // 锁两个方向：
@@ -68,8 +113,8 @@ func TestNetRulesDoNotStealBusinessRules(t *testing.T) {
 	}{
 		{"会话失效", "InvalidSessionKey: SessionKey已失效", model.CodeAuthExpired},
 		{"IP绑定", "check ip error - curIp=1.1.1.1, cookiesIp=2.2.2.2", model.CodeAuthInvalidGrant},
-		{"版权限制", "由于版权限制，该文件暂时无法下载", model.CodePermDenied},
-		{"版权限制顺带超时词", "由于版权限制，该文件暂时无法下载 (timeout)", model.CodePermDenied},
+		{"版权限制", "由于版权限制，该文件暂时无法下载", model.CodePermCopyrightLimited},
+		{"版权限制顺带超时词", "由于版权限制，该文件暂时无法下载 (timeout)", model.CodePermCopyrightLimited},
 		{"已存在", "文件已存在", model.CodeCloudConflict},
 		{"already exists", "object already exists", model.CodeCloudConflict},
 		{"未找到", "云端路径不存在: not exist", model.CodeCloudNotFound},

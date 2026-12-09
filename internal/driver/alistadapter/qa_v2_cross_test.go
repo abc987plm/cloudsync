@@ -21,9 +21,9 @@ func TestQACrossMatrixBusinessVsSymptom(t *testing.T) {
 		msg  string
 		want model.Code
 	}{
-		{"版权限制+timeout", "由于版权限制，该文件暂时无法下载: context deadline timeout", model.CodePermDenied},
-		{"版权限制+timed out", "由于版权限制，该文件暂时无法下载 (timed out)", model.CodePermDenied},
-		{"downloadFileMd5ErrorCode+connection reset", "resp: downloadFileMd5ErrorCode=9421, connection reset by peer", model.CodePermDenied},
+		{"版权限制+timeout", "由于版权限制，该文件暂时无法下载: context deadline timeout", model.CodePermCopyrightLimited},
+		{"版权限制+timed out", "由于版权限制，该文件暂时无法下载 (timed out)", model.CodePermCopyrightLimited},
+		{"downloadFileMd5ErrorCode+connection reset", "resp: downloadFileMd5ErrorCode=9421, connection reset by peer", model.CodePermCopyrightLimited},
 		{"InvalidSessionKey+timed out", "InvalidSessionKey: sessionKey 已过期, retry timed out", model.CodeAuthExpired},
 		{"IP绑定+broken pipe", "check ip error (与登录 IP 绑定不一致), broken pipe", model.CodeAuthInvalidGrant},
 		{"会话过期+unexpected EOF", "Session过期，请重新登录; unexpected EOF", model.CodeAuthExpired},

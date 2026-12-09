@@ -579,32 +579,41 @@ func TestConflictStaysWhenContentDiffers(t *testing.T) {
 	}
 }
 
-// TestPermDeniedMarksTerminal PERM_DENIED 的文件转 failed 终态，不再排队下载
+// TestPermDeniedMarksTerminal 云端永久拒绝的文件转 failed 终态，不再排队下载
 // （P0 十四轮：小王子.txt 版权限制应显示明确失败而非反复 pending_download）。
+//
+// 2026-12-10：版权限制从 PERM_DENIED 拆出独立码 PERM_COPYRIGHT_LIMITED，两个码
+// 都必须命中"永久拒绝"判定（model.IsPermanentCloudReject）——漏掉新码的表现是
+// 版权限制文件无限重排 pending_download（变异验证：从判定里删掉新码本用例即红）。
 func TestPermDeniedMarksTerminal(t *testing.T) {
-	rc, fc, mock, _, _ := newReconcileFixture(t, nil)
-	ctx := context.Background()
-	const mtime = 1700000000000
-	fc.addFile("", "blocked.txt", 100, mtime)
-	if err := rc.opts.Store.SyncStates().Upsert(ctx, &model.SyncStateRow{
-		SyncRootID: "r1", RelPath: "blocked.txt", SyncState: model.StateCloudOnly,
-		TransferState: model.SubIdle, CacheState: model.CacheUncached,
-		ErrorCode: string(model.CodePermDenied), ErrorDetail: "版权限制", UpdatedAt: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rc.Run(ctx, "r1", ModeFull); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
-	row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "blocked.txt")
-	if row == nil || row.SyncState != model.StateFailed {
-		t.Fatalf("PERM_DENIED 应转 failed 终态: %+v", row)
-	}
-	if row.ErrorCode != string(model.CodePermDenied) {
-		t.Fatalf("应保留错误码: %+v", row)
-	}
-	if n := mock.count(model.TransferDownload); n != 0 {
-		t.Fatalf("终态文件不得再排队下载: %d", n)
+	for _, code := range []model.Code{model.CodePermDenied, model.CodePermCopyrightLimited} {
+		code := code
+		t.Run(string(code), func(t *testing.T) {
+			rc, fc, mock, _, _ := newReconcileFixture(t, nil)
+			ctx := context.Background()
+			const mtime = 1700000000000
+			fc.addFile("", "blocked.txt", 100, mtime)
+			if err := rc.opts.Store.SyncStates().Upsert(ctx, &model.SyncStateRow{
+				SyncRootID: "r1", RelPath: "blocked.txt", SyncState: model.StateCloudOnly,
+				TransferState: model.SubIdle, CacheState: model.CacheUncached,
+				ErrorCode: string(code), ErrorDetail: "版权限制", UpdatedAt: 1,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rc.Run(ctx, "r1", ModeFull); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			row, _ := rc.opts.Store.SyncStates().Get(ctx, "r1", "blocked.txt")
+			if row == nil || row.SyncState != model.StateFailed {
+				t.Fatalf("%s 应转 failed 终态: %+v", code, row)
+			}
+			if row.ErrorCode != string(code) {
+				t.Fatalf("应保留错误码: %+v", row)
+			}
+			if n := mock.count(model.TransferDownload); n != 0 {
+				t.Fatalf("终态文件不得再排队下载: %d", n)
+			}
+		})
 	}
 }
 

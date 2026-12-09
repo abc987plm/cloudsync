@@ -60,10 +60,28 @@ var bizRules = []bizRule{
 	{substr: "验证码", code: model.CodeAuthCaptchaRequired},
 	{substr: "verify code", code: model.CodeAuthCaptchaRequired},
 	{substr: "captcha", code: model.CodeAuthCaptchaRequired},
+	// ---- 天翼上传会话未完成（2026-12-10 P0：0 字节文件 + 会话丢分片）----
+	// 原文：`code: IncompleteUpload ,msg: sessionKey=<uuid>, uploaded part number
+	// less than total slice part number, please continue uploaded!`
+	// 语义是「分片没收全，可以继续传」，属可续传的中间态：必须落到
+	// CLOUD_UPLOAD_INCOMPLETE → PolicyBackoff（重试重建会话）。
+	// 此前无规则 → 兜底 UNMAPPED → PolicyFail，attempt=1 就判死、永不重试。
+	//
+	// 位置：**业务码段最前**（先于「版权限制」等一切规则）。逐条核对过：这里的
+	// 文本与既有规则（invalidsessionkey / 会话超时 / 找不到 / 超时…）互不包含，
+	// 不会互相抢匹配；而它是窄业务码，必须让位给它的只有更窄的码，不存在。
+	//
+	// 注意 "sessionkey=" 是**账号级**会话键（同一账号的所有文件都相同），
+	// 不要用它做"同一上传会话"的判据（线上曾据此误判为"多文件共用上传会话"）。
+	{substr: "incompleteupload", code: model.CodeCloudUploadIncomplete},
+	{substr: "uploaded part number less than total slice", code: model.CodeCloudUploadIncomplete},
 	// ---- 天翼（189pc）云端拒发下载链接（P0 十三轮实测：小王子.txt）----
 	// "由于版权限制，该文件暂时无法下载"：云端明确拒绝，属永久性（重试无益）。
-	{substr: "版权限制", code: model.CodePermDenied},
-	{substr: "downloadfilemd5errorcode", code: model.CodePermDenied},
+	// 2026-12-10 起改用专属码（此前与"权限不足"共用 PERM_DENIED，建议文案
+	// 误导用户去"检查账号权限"）。仍必须排在**中文网络规则之前**：混合文案
+	// `版权限制 (timeout)` 里 timeout 只是顺带出现，真正的裁决依据是版权。
+	{substr: "版权限制", code: model.CodePermCopyrightLimited},
+	{substr: "downloadfilemd5errorcode", code: model.CodePermCopyrightLimited},
 	// ---- 限流与配额 ----
 	{substr: "too many requests", code: model.CodeLimitRate429},
 	{substr: "请求过于频繁", code: model.CodeLimitRate429},
@@ -136,6 +154,7 @@ var bizRules = []bizRule{
 	// 症状词更具体、也更可操作，让它先命中；同时已逐条核对与本节文本的包含关系：
 	// "no such host / no such file" 与 "not exist" 互不为子串，"timed out" 不出现在
 	// 任何既有规则文本里（回归断言见 TestNetRulesDoNotStealBusinessRules）。
+	//
 	{substr: "timed out", code: model.CodeNetTimeout},
 	{substr: "i/o timeout", code: model.CodeNetTimeout},
 	{substr: "tls handshake timeout", code: model.CodeNetTimeout},
@@ -145,6 +164,17 @@ var bizRules = []bizRule{
 	{substr: "broken pipe", code: model.CodeNetReset},
 	{substr: "unexpected eof", code: model.CodeNetReset},
 	{substr: "no such host", code: model.CodeNetDNS},
+	// 2026-12-10 补 "unable to execute http request"：这是 189pc 把**服务端 S3
+	// 客户端**的传输失败转述过来时的固定前缀（`Unable to execute HTTP request:
+	// Connect to <节点>:80 timed out`）。收益：原文只有该前缀、没有 "timed out"
+	// 等具体症状时仍能判成网络抖动，不至于落 unmapped 终态失败。
+	//
+	// 位置：**症状词段最末**。它只是前缀、不表示故障方向——"Unable to execute
+	// HTTP request: … connection reset by peer" 若排在 reset 之前会被吸成
+	// NET_TIMEOUT（同为 Backoff，但诊断文案指错方向）。故所有具体症状词
+	// （timed out / i/o timeout / connection reset / no such host …）都必须先命中；
+	// 只有"带前缀但无任何具体症状词"时才由本条兜成 NET_TIMEOUT。
+	{substr: "unable to execute http request", code: model.CodeNetTimeout},
 }
 
 // mapError 把底层错误映射为 *model.AppError（nil 透传 nil；AppError 透传）。

@@ -110,6 +110,10 @@ func TestCodeSemantics(t *testing.T) {
 		{CodeSysMaxMounts, 400, false},
 		{CodeSysIdempotencyConflict, 409, false},
 		{CodeSysDBVersionTooNew, 500, false},
+		// 2026-12-10：0 字节上传修复引入的三个码（族/状态/可重试语义）。
+		{CodeCloudUploadIncomplete, 502, true},
+		{CodePermCopyrightLimited, 403, false},
+		{CodeParamEmptyFileUnsupported, 400, false},
 	}
 	for _, c := range cases {
 		err := E(c.code)
@@ -252,5 +256,27 @@ func TestSentinelErrors(t *testing.T) {
 		// DRIVER_UNSUPPORTED 属"不重试"，这里显式断言以免将来被误改为可重试。
 	} else {
 		t.Fatal("DRIVER_UNSUPPORTED 不应可重试")
+	}
+}
+
+// TestIsPermanentCloudReject 「云端永久拒绝」判定必须覆盖同族全部码。
+//
+// 2026-12-10：版权限制从 PERM_DENIED 拆出 PERM_COPYRIGHT_LIMITED 后，判定点
+// （sync/engine.go、sync/reconcile.go）改为统一走本函数。漏登记的后果是
+// "版权限制文件无限重排 pending_download"（P0 十四轮的老病复发）。
+func TestIsPermanentCloudReject(t *testing.T) {
+	yes := []Code{CodePermDenied, CodePermReadonly, CodePermCopyrightLimited}
+	for _, c := range yes {
+		if !IsPermanentCloudReject(c) {
+			t.Errorf("%s 应判为云端永久拒绝", c)
+		}
+	}
+	// 反面：可重试/可自愈的码绝不能被误判成永久拒绝（会掐掉退避重试）。
+	no := []Code{CodeNetTimeout, CodeNetReset, CodeCloudUploadIncomplete,
+		CodeCloudBusinessUnmapped, CodeCloudConflict, CodeParamEmptyFileUnsupported, CodeSysBusy}
+	for _, c := range no {
+		if IsPermanentCloudReject(c) {
+			t.Errorf("%s 不应判为云端永久拒绝", c)
+		}
 	}
 }
